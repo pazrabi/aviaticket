@@ -63,6 +63,15 @@ def complete_empty_snapshot() -> Snapshot:
     return Snapshot(url=PAGE_URL, text=LOADING_TEXT, json_payloads=[(API_URL, _chunk(None, 20, 20))])
 
 
+def complete_after_chunks_snapshot() -> Snapshot:
+    """Как настоящая завершённая выдача: ранние порции с cont не null и последняя с cont null, рейсов 0."""
+    return Snapshot(
+        url=PAGE_URL,
+        text=LOADING_TEXT,
+        json_payloads=[(API_URL, _chunk(1, 6, 20)), (API_URL.replace("cont=0", "cont=1"), _chunk(None, 20, 20))],
+    )
+
+
 def error_page_snapshot() -> Snapshot:
     """Страница ошибки Яндекса: 492 символа, без JSON (2 из 8 свежих снимков)."""
     text = ("Ошибка. Что-то пошло не так, попробуйте обновить страницу. " * 9)[:492]
@@ -89,6 +98,8 @@ def test_results_pending_yandex():
     """results_pending: True только при явном признаке незавершённой выдачи."""
     assert results_pending(pending_snapshot()) is True
     assert results_pending(complete_empty_snapshot()) is False
+    # последняя порция пришла — ранние порции с cont не null уже не признак
+    assert results_pending(complete_after_chunks_snapshot()) is False
     assert results_pending(error_page_snapshot()) is False
     assert results_pending(None) is False
     # опрос партнёров не закончен, cont уже null
@@ -150,6 +161,16 @@ async def test_complete_zero_flights_is_format_with_snapshot(tmp_path, flag):
     assert len(files) == 1 and files[0].name.startswith("yandex_travel_empty_")
     saved = json.loads(files[0].read_text(encoding="utf-8"))
     assert saved["url"] == PAGE_URL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", [False, True])
+async def test_complete_after_earlier_chunks_is_format_with_snapshot(tmp_path, flag):
+    """Завершённая выдача из нескольких порций (ранние с cont не null), рейсов 0 → «формат изменился» со снимком."""
+    with pytest.raises(ParserEmptyError) as ei:
+        await _process_snapshot(yandex_site(), complete_after_chunks_snapshot(), QUERY, _settings(tmp_path, flag))
+    assert str(ei.value) == FORMAT_ERROR
+    assert len(_debug_files(tmp_path)) == 1
 
 
 @pytest.mark.asyncio

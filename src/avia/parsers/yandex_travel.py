@@ -337,6 +337,50 @@ def results_complete(snapshot: Snapshot | None) -> bool:
     return False
 
 
+_PARTNERS_PROGRESS = re.compile(r"Опрашиваем\s+партн[её]ров:\s*(\d+)\s+из\s+(\d+)")
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def results_pending(snapshot: Snapshot | None) -> bool:
+    """Явный признак, что выдача ещё грузится: опрос партнёров не закончен.
+
+    True, если выдача не завершена (results_complete False) и при этом в тексте
+    «Опрашиваем партнёров: N из M» при N < M или среди ответов '/api/avia/search/results'
+    есть порция (справочник или варианты, не ошибка) с cont не null или progress.current < progress.all.
+    Без JSON или при чужом формате ответа — False: это «выдача не распознана», а не «ещё грузится»
+    (в отличие от not results_complete).
+    """
+    if not snapshot or getattr(snapshot, "blocked", False) or results_complete(snapshot):
+        return False
+
+    m = _PARTNERS_PROGRESS.search(getattr(snapshot, "text", "") or "")
+    if m and int(m.group(1)) < int(m.group(2)):
+        return True
+
+    for url, body in snapshot.json_payloads or []:
+        if "/api/avia/search/results" not in url:
+            continue
+        try:
+            data = _unwrap_payload(json.loads(body))
+        except Exception:
+            continue
+        if not isinstance(data, dict) or data.get("status") == "error":
+            continue
+        if "variants" not in data and "reference" not in data:
+            continue
+        if data.get("cont") is not None:
+            return True
+        progress = data.get("progress")
+        if isinstance(progress, dict):
+            cur, total = progress.get("current"), progress.get("all")
+            if _is_number(cur) and _is_number(total) and cur < total:
+                return True
+    return False
+
+
 def _parse_leg(
     flight_keys: tuple[str, ...],
     flights_ref: dict[str, Any],
@@ -1165,3 +1209,4 @@ def parse_yandex_travel(snapshot: Snapshot, query: Query) -> list[Offer]:
 
 # Привязываем results_complete к функции парсера для pipeline.py
 parse_yandex_travel.results_complete = results_complete  # type: ignore[attr-defined]
+parse_yandex_travel.results_pending = results_pending  # type: ignore[attr-defined]

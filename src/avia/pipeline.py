@@ -55,6 +55,8 @@ _CLOCK_TIME = re.compile(r"(?:[01]?\d|2[0-3]):[0-5]\d")
 _ISO_MINUTE = re.compile(r"\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d")
 # Сколько символов короткой страницы показать в ошибке «сайт не отдал выдачу»
 SHORT_PAGE_EXCERPT_CHARS = 60
+# PARTIAL_NOT_FORMAT: выдача ещё грузилась и билетов нет — не «формат выдачи мог измениться»
+PARTIAL_NO_OFFERS_ERROR = "неполная выдача без офферов"
 
 
 def _attempt_role(role: str | None, attempt_tracker: list[int] | None) -> str:
@@ -372,6 +374,25 @@ async def resolve_extra(site: SiteConfig, q: Query) -> dict[str, str] | None:
     return extra
 
 
+def _results_pending(parser: Callable, snap: Snapshot) -> bool:
+    """Парсер видит явный признак, что выдача ещё грузится (results_pending у функции или модуля).
+
+    Нет такой функции или она упала — False: пустая выдача остаётся «формат мог измениться».
+    """
+    pending = getattr(parser, "results_pending", None)
+    if pending is None and hasattr(parser, "__module__"):
+        import sys
+        mod = sys.modules.get(parser.__module__)
+        if mod:
+            pending = getattr(mod, "results_pending", None)
+    if not callable(pending):
+        return False
+    try:
+        return bool(pending(snap))
+    except Exception:
+        return False
+
+
 async def _process_snapshot(
     site: SiteConfig,
     snap: Snapshot,
@@ -382,6 +403,7 @@ async def _process_snapshot(
 ) -> tuple[list[Offer], str | None, bool]:
     """Разбор полученного снимка страницы: парсер, результаты, даты и сортировка."""
     offers: list[Offer] = []
+    parser_incomplete = False
     parser = PARSERS.get(site.parser)
     if site.parser and parser is None:
         raise RuntimeError(f"парсер {site.parser!r} не зарегистрирован")
@@ -418,6 +440,7 @@ async def _process_snapshot(
             try:
                 if not checker(snap):
                     partial = True
+                    parser_incomplete = True
             except Exception:
                 pass
     if not offers and site.use_llm:
@@ -430,6 +453,13 @@ async def _process_snapshot(
         text_stripped = snap.text.strip()
         is_captcha = snap.blocked
         if len(text_stripped) > 200 and not is_captcha:
+            if (
+                getattr(settings, "partial_not_format", False)
+                and parser_incomplete
+                and _results_pending(parser, snap)
+            ):
+                # выдача не готова по словам самого парсера: это не смена формата, снимок не нужен
+                raise ParserEmptyError(PARTIAL_NO_OFFERS_ERROR, page_url=snap.url)
             snap_path = _save_empty_snapshot(site, snap, settings)
             raise ParserEmptyError(
                 "формат выдачи мог измениться, 0 вариантов при непустой странице",
