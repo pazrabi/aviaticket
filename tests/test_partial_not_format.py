@@ -72,6 +72,22 @@ def complete_after_chunks_snapshot() -> Snapshot:
     )
 
 
+GARBAGE_FINAL_CHUNKS = {
+    "not_json": "<html>502</html>",
+    "renamed_keys": json.dumps({"data": {"items": [], "next": None}}),
+    "status_error": json.dumps({"status": "error", "variants": {"fares": []}, "cont": None}),
+}
+
+
+def early_then_garbage_snapshot(final_body: str) -> Snapshot:
+    """Ранняя порция (cont 1, 6/20), а последняя порция — в незнакомом виде: так выглядит смена формата."""
+    return Snapshot(
+        url=PAGE_URL,
+        text=LOADING_TEXT,
+        json_payloads=[(API_URL, _chunk(1, 6, 20)), (API_URL.replace("cont=0", "cont=1"), final_body)],
+    )
+
+
 def error_page_snapshot() -> Snapshot:
     """Страница ошибки Яндекса: 492 символа, без JSON (2 из 8 свежих снимков)."""
     text = ("Ошибка. Что-то пошло не так, попробуйте обновить страницу. " * 9)[:492]
@@ -173,6 +189,41 @@ async def test_complete_after_earlier_chunks_is_format_with_snapshot(tmp_path, f
     assert len(_debug_files(tmp_path)) == 1
 
 
+@pytest.mark.parametrize("kind", sorted(GARBAGE_FINAL_CHUNKS))
+def test_results_pending_false_when_last_chunk_unrecognised(kind):
+    """Последняя порция выдачи не распознана — это не «грузится», даже если раньше была порция с cont 1."""
+    assert results_pending(early_then_garbage_snapshot(GARBAGE_FINAL_CHUNKS[kind])) is False
+
+
+def test_results_pending_garbage_last_chunk_beats_page_text():
+    """Текст «Опрашиваем партнёров: 6 из 20», но последняя порция не распознана — не «грузится»."""
+    snap = early_then_garbage_snapshot(GARBAGE_FINAL_CHUNKS["renamed_keys"])
+    snap = Snapshot(url=snap.url, text="Опрашиваем партнёров: 6 из 20. " + LOADING_TEXT, json_payloads=snap.json_payloads)
+    assert results_pending(snap) is False
+
+
+def test_results_pending_false_when_final_chunk_came_before_late_repeat():
+    """Завершающая порция уже была, а последней пришёл повтор ранней (cont 1) — выдача готова, не «грузится»."""
+    snap = Snapshot(
+        url=PAGE_URL,
+        text=LOADING_TEXT,
+        json_payloads=[(API_URL, _chunk(None, 20, 20)), (API_URL.replace("cont=0", "cont=1"), _chunk(1, 6, 20))],
+    )
+    assert results_complete(snap) is True
+    assert results_pending(snap) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", sorted(GARBAGE_FINAL_CHUNKS))
+async def test_flag_on_unrecognised_last_chunk_is_format_with_snapshot(tmp_path, kind):
+    """Флаг 1, ранняя порция и нераспознанная последняя → «формат изменился» со снимком (смена формата не прячется)."""
+    snap = early_then_garbage_snapshot(GARBAGE_FINAL_CHUNKS[kind])
+    with pytest.raises(ParserEmptyError) as ei:
+        await _process_snapshot(yandex_site(), snap, QUERY, _settings(tmp_path, True))
+    assert str(ei.value) == FORMAT_ERROR
+    assert len(_debug_files(tmp_path)) == 1
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("flag", [False, True])
 async def test_error_page_without_json_stays_format(tmp_path, flag):
@@ -193,6 +244,25 @@ async def test_parser_without_pending_signal_stays_format(tmp_path, monkeypatch)
     empty_parser.results_complete = lambda snap: False
     monkeypatch.setitem(PARSERS, "empty_incomplete", empty_parser)
     site = SiteConfig("other_site", "https://other.test/{origin}", parser="empty_incomplete")
+    settings = Settings(sites=[site], debug_dir=tmp_path / "debug", storage_dir=tmp_path, partial_not_format=True)
+    snap = Snapshot(url="https://other.test/r", text=LOADING_TEXT, json_payloads=[])
+    with pytest.raises(ParserEmptyError) as ei:
+        await _process_snapshot(site, snap, QUERY, settings)
+    assert str(ei.value) == FORMAT_ERROR
+    assert len(_debug_files(tmp_path)) == 1
+
+
+@pytest.mark.asyncio
+async def test_pending_without_incomplete_verdict_stays_format(tmp_path, monkeypatch):
+    """Флаг 1: «грузится» без вердикта results_complete == False не считается — нужны оба, иначе снимок."""
+
+    def empty_parser(snap, q):
+        return []
+
+    empty_parser.results_complete = lambda snap: True
+    empty_parser.results_pending = lambda snap: True
+    monkeypatch.setitem(PARSERS, "empty_complete_pending", empty_parser)
+    site = SiteConfig("other_site", "https://other.test/{origin}", parser="empty_complete_pending")
     settings = Settings(sites=[site], debug_dir=tmp_path / "debug", storage_dir=tmp_path, partial_not_format=True)
     snap = Snapshot(url="https://other.test/r", text=LOADING_TEXT, json_payloads=[])
     with pytest.raises(ParserEmptyError) as ei:

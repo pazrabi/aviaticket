@@ -344,40 +344,47 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _results_chunk(body: str) -> dict[str, Any] | None:
+    """Распознанная порция выдачи (справочник или варианты, не ошибка) или None."""
+    try:
+        data = _unwrap_payload(json.loads(body))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("status") == "error":
+        return None
+    if "variants" not in data and "reference" not in data:
+        return None
+    return data
+
+
 def results_pending(snapshot: Snapshot | None) -> bool:
     """Явный признак, что выдача ещё грузится: опрос партнёров не закончен.
 
-    True, если выдача не завершена (results_complete False) и при этом в тексте
-    «Опрашиваем партнёров: N из M» при N < M или среди ответов '/api/avia/search/results'
-    есть порция (справочник или варианты, не ошибка) с cont не null или progress.current < progress.all.
-    Без JSON или при чужом формате ответа — False: это «выдача не распознана», а не «ещё грузится»
-    (в отличие от not results_complete).
+    True, если выдача не завершена (results_complete False) и последняя порция
+    '/api/avia/search/results' распознана (справочник или варианты, не ошибка) и в ней cont не null
+    или progress.current < progress.all; без порций — если в тексте «Опрашиваем партнёров: N из M»
+    при N < M. Последняя порция не распознана, JSON нет или формат чужой — False:
+    это «выдача не распознана», а не «ещё грузится» (в отличие от not results_complete).
     """
     if not snapshot or getattr(snapshot, "blocked", False) or results_complete(snapshot):
+        return False
+
+    bodies = [body for url, body in snapshot.json_payloads or [] if "/api/avia/search/results" in url]
+    last = _results_chunk(bodies[-1]) if bodies else None
+    if bodies and last is None:
         return False
 
     m = _PARTNERS_PROGRESS.search(getattr(snapshot, "text", "") or "")
     if m and int(m.group(1)) < int(m.group(2)):
         return True
-
-    for url, body in snapshot.json_payloads or []:
-        if "/api/avia/search/results" not in url:
-            continue
-        try:
-            data = _unwrap_payload(json.loads(body))
-        except Exception:
-            continue
-        if not isinstance(data, dict) or data.get("status") == "error":
-            continue
-        if "variants" not in data and "reference" not in data:
-            continue
-        if data.get("cont") is not None:
-            return True
-        progress = data.get("progress")
-        if isinstance(progress, dict):
-            cur, total = progress.get("current"), progress.get("all")
-            if _is_number(cur) and _is_number(total) and cur < total:
-                return True
+    if last is None:
+        return False
+    if last.get("cont") is not None:
+        return True
+    progress = last.get("progress")
+    if isinstance(progress, dict):
+        cur, total = progress.get("current"), progress.get("all")
+        return _is_number(cur) and _is_number(total) and cur < total
     return False
 
 
