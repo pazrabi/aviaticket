@@ -240,6 +240,9 @@ OZ_T1, OZ_T4, OZ_TRT = ("text_only_oneway_kuf_evn_0112_page.txt", "text_only_one
                         "text_rt_kuf_evn_0112_0812_page.txt")
 YA_T, YA_TRT = "text_only_oneway_mow_led_1012_page.txt", "../yandex_rt_text_kuf_evn.json"
 YA_RT_HEAD = "С\xa016\xa0декабря до\xa020\xa0декабря"  # строка 2 текста снимка, пробелы неразрывные
+YA_RT_NEW_YEAR = "С\xa031\xa0декабря до\xa04\xa0января"
+OZ_RT_HEAD = "1 — 8 декабря, 1 пасс, эконом и комфорт"
+OZ_RT_NEW_YEAR = "31 декабря — 7 января, 1 пасс, эконом и комфорт"
 Q_OZ = _q("KUF", "EVN", D(2026, 12, 1))
 Q_OZ_RT = _q("KUF", "EVN", D(2026, 12, 1), D(2026, 12, 8))
 Q_YA = _q("MOW", "LED", D(2026, 12, 10))
@@ -268,10 +271,15 @@ PAGE_LATER = [
      Q_YA_RT, "2026-12-17", "2026-12-20"),
     ("yandex_travel", YA_TRT, lambda b: _yandex_rt_text(YA_RT_HEAD, "С\xa016\xa0декабря до\xa021\xa0декабря"),
      Q_YA_RT, "2026-12-16", "2026-12-21"),
+    # заголовок с двумя месяцами через Новый год: страница 31.12, запрос 30.12
+    ("ozon_travel", OZ_TRT, lambda b: _replace_line(b, OZ_RT_HEAD, OZ_RT_NEW_YEAR),
+     _q("KUF", "EVN", D(2026, 12, 30), D(2027, 1, 7)), "2026-12-31", "2027-01-07"),
+    ("yandex_travel", YA_TRT, lambda b: _yandex_rt_text(YA_RT_HEAD, YA_RT_NEW_YEAR),
+     _q("KUF", "EVN", D(2026, 12, 30), D(2027, 1, 4), 4), "2026-12-31", "2027-01-04"),
 ]
 PAGE_LATER_IDS = ["ozon_json_ow", "ozon_json_rt_there", "ozon_json_rt_back", "ozon_text_0112", "ozon_text_0412",
                   "ozon_text_rt_there", "ozon_text_rt_back", "yandex_text_ow", "yandex_text_rt_there",
-                  "yandex_text_rt_back"]
+                  "yandex_text_rt_back", "ozon_text_rt_new_year", "yandex_text_rt_new_year"]
 
 
 @pytest.mark.parametrize(("site", "name", "edit", "q", "there", "back"), PAGE_LATER, ids=PAGE_LATER_IDS)
@@ -357,6 +365,39 @@ def test_no_date_on_page_keeps_query_date(flag, site, name, edit, q, shift):
     assert filter_wrong_dates(offers, q)[1] == 0
 
 
+@pytest.mark.parametrize(("site", "name", "edit", "q"), [
+    ("ozon_travel", OZ_TRT, lambda b: _replace_line(b, OZ_RT_HEAD, OZ_RT_NEW_YEAR),
+     _q("KUF", "EVN", D(2026, 12, 31), D(2027, 1, 7))),
+    ("yandex_travel", YA_TRT, lambda b: _yandex_rt_text(YA_RT_HEAD, YA_RT_NEW_YEAR),
+     _q("KUF", "EVN", D(2026, 12, 31), D(2027, 1, 4), 4)),
+], ids=["ozon_text_rt", "yandex_text_rt"])
+def test_header_across_new_year_right_date_kept(flag, site, name, edit, q):
+    """Заголовок «31 декабря — 7 января» при запросе на эти даты: год обратно — следующий, офферы те же и не отброшены."""
+    snap = _snapshot(site, name, q, edit(_body(site, name)))
+
+    flag("0")
+    before = _canon(_parse(site, snap, q))
+    flag("1")
+    offers = _parse(site, snap, q)
+
+    assert offers and _canon(offers) == before
+    assert {(o.depart_at[:10], o.back.depart_at[:10]) for o in offers} == {
+        (q.depart.isoformat(), q.return_date.isoformat())}
+    assert filter_wrong_dates(offers, q)[1] == 0
+
+
+@pytest.mark.parametrize("value", ["abc", "2", "да"])
+def test_bad_flag_value_in_parser_means_off(flag, value):
+    """Неверное значение бот не пропустит при старте; парсер без load_settings() с ним разбирает как при 0."""
+    earlier = _shift(Q_OZ, -1)
+    snap = _snapshot("ozon_travel", OZ_OW, earlier)
+
+    flag("0")
+    off = _canon(_parse("ozon_travel", snap, earlier))
+    flag(value)
+    assert _canon(_parse("ozon_travel", snap, earlier)) == off
+
+
 @pytest.mark.parametrize(("text", "near", "expected"), [
     ("1 декабря", D(2026, 12, 1), D(2026, 12, 1)),
     ("2 января", D(2026, 12, 31), D(2027, 1, 2)),
@@ -364,7 +405,7 @@ def test_no_date_on_page_keeps_query_date(flag, site, name, edit, q, shift):
     ("20\xa0ноября", D(2026, 11, 20), D(2026, 11, 20)),
 ])
 def test_page_day_month_gets_year_nearest_to_query(text, near, expected):
-    """Год на странице не пишут: берётся ближайший к дате запроса (правило City Travel)."""
+    """Год на странице не пишут: год запроса, через Новый год — соседний (правило City Travel)."""
     from avia.parsers.page_dates import ru_day_month
 
     day, month = text.split()
