@@ -244,8 +244,13 @@ async def test_accumulation_from_last_notification(tmp_path):
     assert len(sent) == 2
     assert "упала на 1600 ₽ (5%)" in sent[0]
     assert "упала на 1000 ₽ (3%)" in sent[1]  # 1000 ₽ от 30 000, а не 500 ₽ от 29 500
-    sub = store.get(sid)
-    assert sub.last_notified_price == 29_000 and sub.min_price == 29_500  # молчание цену записало, опору не сдвинуло
+    assert store.get(sid).last_notified_price == 29_000
+
+    # после молчаливой проверки 29 500: цена записана (минимум 29 500), опора осталась 30 000
+    silent, store3, sid3 = await run_prices(tmp_path / "c", [31_600, 30_000, 29_500], lambda: NotifyRules(min_pct=3))
+    assert len(silent) == 1
+    sub = store3.get(sid3)
+    assert sub.min_price == 29_500 and sub.last_notified_price == 30_000
 
     sent0, _, _ = await run_prices(tmp_path / "b", [31_600, 30_000, 29_500, 29_000], lambda: NotifyRules(min_pct=0))
     assert len(sent0) == 3
