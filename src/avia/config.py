@@ -15,6 +15,26 @@ SPEED_PAIR_WINDOW_DEFAULT = 30
 SPEED_PAIR_WINDOW_MIN = 5
 
 
+SUB_NOTIFY_MIN_PCT_MAX = 50.0  # SUB_NOTIFY_MIN_PCT: процент падения от опоры, 0–50
+
+
+def parse_sub_notify_min_pct(raw: str | None) -> float:
+    """SUB_NOTIFY_MIN_PCT: пусто или нет — 0 (выключено); иначе число от 0 до 50, иначе ошибка при старте."""
+    text = (raw or "").strip()
+    if not text:
+        return 0.0
+    try:
+        value = float(text)
+    except ValueError:
+        value = float("nan")
+    if not 0.0 <= value <= SUB_NOTIFY_MIN_PCT_MAX:  # nan и inf сюда же
+        raise ValueError(
+            f"SUB_NOTIFY_MIN_PCT={raw!r}: нужно число от 0 до 50 — на сколько % цена ниже прошлого "
+            "уведомления, чтобы сообщить «упала» или «новый минимум» (0 или пусто — выключено)"
+        )
+    return value
+
+
 def normalize_pair_window(value: object) -> int:
     """Окно доли успехов пары: целое не меньше 5; мусор, пусто или меньше 5 — 30 (как было)."""
     try:
@@ -199,6 +219,8 @@ class Settings:
     sub_prefilter: bool = False
     sub_prefilter_pct: float = 5.0  # кэш отличается от последней собранной цены на столько % — собираем
     sub_prefilter_full_hours: float = 0.0  # страховочный сбор не реже; 0 — 2 интервала опроса подписки
+    # КТ6, работа 1: «новый минимум» и «упала на» — только при падении от опоры на столько % (0 — как раньше)
+    sub_notify_min_pct: float = 0.0
 
     def __post_init__(self) -> None:
         if self.backup_dir is None:
@@ -454,6 +476,7 @@ def load_settings(path: Path | None = None) -> Settings:
         sub_prefilter_full_hours = 0.0
     if not 0 <= sub_prefilter_full_hours < float("inf"):  # минус, nan и inf — 0: 2 интервала опроса подписки
         sub_prefilter_full_hours = 0.0
+    sub_notify_min_pct = parse_sub_notify_min_pct(os.getenv("SUB_NOTIFY_MIN_PCT"))
 
     try:
         search_budget_per_hour = max(0, int(os.getenv("SEARCH_BUDGET_PER_HOUR", "0")))
@@ -572,6 +595,7 @@ def load_settings(path: Path | None = None) -> Settings:
         sub_prefilter=sub_prefilter,
         sub_prefilter_pct=sub_prefilter_pct,
         sub_prefilter_full_hours=sub_prefilter_full_hours,
+        sub_notify_min_pct=sub_notify_min_pct,
     )
 
 

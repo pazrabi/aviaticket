@@ -580,6 +580,9 @@ class NotifyRules:
     pause_seconds: float = 3 * 3600.0
     median_window_seconds: float = 14 * 86400.0
     rise_pct: float = 10.0
+    # КТ6, работа 1 (SUB_NOTIFY_MIN_PCT): при известной опоре «новый минимум» и «упала на» —
+    # только если цена ниже опоры не меньше чем на min_pct %; 0 — как раньше
+    min_pct: float = 0.0
 
 
 _DEFAULT_RULES = NotifyRules()
@@ -653,5 +656,16 @@ def evaluate(
         pct = (diff / ref) * 100.0
         if (price * 100) >= round(ref * (100.0 + active_rules.rise_pct), 6):
             reasons.append(f"подорожала на {diff} ₽ ({round(pct)}%)")
+
+    # 6. SUB_NOTIFY_MIN_PCT: опора ref известна, а цена ниже неё меньше чем на min_pct % — без «новый минимум»
+    # и «упала на»; опора (last_notified_price) не сдвигается, мелкие падения копятся до порога.
+    # После правила 5: «подорожала» по-прежнему смотрит на сам новый минимум, а не на его фильтр.
+    if (
+        active_rules.min_pct > 0
+        and ref is not None
+        and ref > 0
+        and (ref - price) * 100 < round(ref * active_rules.min_pct, 6)
+    ):
+        reasons = [r for r in reasons if r != "новый минимум" and not r.startswith("упала на ")]
 
     return reasons

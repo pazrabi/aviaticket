@@ -64,7 +64,7 @@ from .pipeline import search
 from .scheduler import Scheduler
 from .statedb import db_path, db_single_enabled
 from .store import ResultStore
-from .subscriptions import SubscriptionStore
+from .subscriptions import NotifyRules, SubscriptionStore
 from .tg_text import html_to_plain, split_html
 from .tp_preview import missing_token, preview_enabled, preview_metrics, run_preview, stop_preview
 from .sub_prefilter import SubPrefilter
@@ -2532,6 +2532,9 @@ class Bot:
                     }
             except Exception as e:
                 log.warning("Ошибка вычисления trial_sites для Scheduler: %s", e)
+            # КТ6, работа 1: SUB_NOTIFY_MIN_PCT > 0 — свои правила, иначе Scheduler берёт NotifyRules() сам
+            notify_min_pct = getattr(self.s, "sub_notify_min_pct", 0.0)
+            rules_kw = {"rules": NotifyRules(min_pct=notify_min_pct)} if notify_min_pct > 0 else {}
             scheduler = Scheduler(
                 self.subs,
                 self._scheduler_search,
@@ -2539,6 +2542,7 @@ class Bot:
                 history=self.history,
                 trial_sites=trial_sites,
                 prefilter=getattr(self, "sub_prefilter", None),
+                **rules_kw,
             )
             self._scheduler_task = asyncio.create_task(scheduler.run_forever())
         if self.s.bg_collect:
