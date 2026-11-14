@@ -173,6 +173,8 @@ class Settings:
     short_page_fail: bool = False
     # сколько отладочных снимков пустой выдачи держать в debug_dir (0 — без предела)
     debug_snapshots_max: int = 100
+    # незавершённая выдача без офферов — «неполная выдача без офферов» без снимка (0 — «формат выдачи мог измениться»)
+    partial_not_format: bool = False
     stop_stable_seconds: float = 8.0
     stop_calibrate: bool = True
     preempt: bool = True
@@ -366,6 +368,7 @@ def load_settings(path: Path | None = None) -> Settings:
     fast_stop_env = os.getenv("FAST_STOP", "1").strip().lower()
     fast_stop = fast_stop_env not in ("0", "false", "False", "no", "off")
     short_page_fail = os.getenv("SHORT_PAGE_FAIL", "0").strip().lower() in ("1", "true", "yes", "on")
+    partial_not_format = os.getenv("PARTIAL_NOT_FORMAT", "0").strip().lower() in ("1", "true", "yes", "on")
     try:
         debug_snapshots_max = int(os.getenv("DEBUG_SNAPSHOTS_MAX", "100"))
     except ValueError:
@@ -547,6 +550,7 @@ def load_settings(path: Path | None = None) -> Settings:
         fast_stop=fast_stop,
         short_page_fail=short_page_fail,
         debug_snapshots_max=debug_snapshots_max,
+        partial_not_format=partial_not_format,
         stop_stable_seconds=stop_stable_seconds,
         stop_calibrate=stop_calibrate,
         preempt=preempt,
