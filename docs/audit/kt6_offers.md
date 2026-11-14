@@ -12,7 +12,7 @@
 
 ## 1. Разбор по 7 боевым сайтам
 
-Номера строк — по коду `a1fbd8b` (до правки). «Страница» — поле или строка неизменённого снимка из `tests/fixtures`.
+Номера строк — по коду `a1fbd8b` (до правки). «Страница» — поле или строка неизменённого снимка из `tests/fixtures`. Разбор aviasales, kupibilet, tutu, ttravel и City Travel делали два агента (только чтение). Их ссылки на строки, пути в JSON снимков и пример ссылки kupibilet я сверил вручную (`sed -n`, разбор JSON), расхождений нет. Парсеры этих пяти сайтов на ветке не менялись.
 
 ### Дата вылета и прилёта
 
@@ -25,7 +25,7 @@
 | **yandex_travel, текст** | **запрос** | туда — `yandex_travel.py:772` (`base_date = query.depart`); туда-обратно — `:719-720` (`_leg_iso(query.depart, …)`, `_leg_iso(query.return_date, …)`) | строка под заголовком маршрута: `text_only_oneway_mow_led_1012_page.txt:2` «10 декабря»; `yandex_rt_text_kuf_evn.json`, `text`, строка 2: «С 16 декабря до 20 декабря» (пробелы неразрывные) |
 | **ozon_travel, JSON** | **запрос** | `ozon_travel.py:492` (`_parse_leg(…, query.depart)`), обратно — `:500` (`query.return_date`) | `$.state.flights[i].cardClickAction.link`, параметр `dates=`: `d2026-12-01` в одну сторону, `d2026-12-01d2026-12-08` туда-обратно — у всех 30 карточек обоих снимков |
 | **ozon_travel, текст** | **запрос** | `ozon_travel.py:336` (`base_date = query.depart`), обратно — `:344` | 2-я строка всех 4 текстовых снимков: «1 декабря, 1 пасс, эконом и комфорт», туда-обратно — «1 — 8 декабря, 1 пасс, …» |
-| ttravel | страница | `ttravel.py:141-147` (`flightSegments[0].departure.time` / `[-1].arrival.time`), обратно — `:331-338` | `search_ow_kuf_mow_1210.json`: `payload.flights[216]…departure.time = "2026-12-10T20:50:00+0400"` |
+| ttravel | страница | `ttravel.py:141-147` (`flightSegments[0].departure.time` / `[-1].arrival.time`), обратно — `:331-338` | `search_ow_kuf_mow_1210.json`: `payload.flights[216].flightSegments[0].departure.time = "2026-12-10T20:50:00+0400"` |
 | city_travel | день и месяц — страница, год — запрос | `city_travel.py:203-204, 226, 229` (строка «20 дек» под временем); год — `:111-115` от `q.depart` (`:311`), обратно — от `q.return_date` (`:320`) | снимков нет; текст внутри `tests/test_city_travel.py`, строки 20-21: `10:15` / `20 дек`. Год на странице не пишут |
 
 Проверил и дополнил находки приёмщика:
@@ -91,7 +91,7 @@
 - Время, цена, ссылка, порядок офферов, `filter_wrong_dates`, текст карточки — без изменений. Меняется только день в `depart_at`/`arrive_at` (и `offer_id`, который от них считается), когда день на странице не совпал с запросом. Такие офферы `filter_wrong_dates` тут же отбрасывает. Если все отброшены, сайт получает исход `wrong_dates`, как сейчас у yandex JSON.
 
 **Как флаг доходит до парсера.**
-- Парсер зовут как `parser(snap, q)` без настроек в пяти местах:
+- Парсер зовут как `parser(snap, q)` без настроек в пяти местах `src` (это все вызовы `parser(` по grep):
   - основной путь `pipeline._process_snapshot` (`pipeline.py:415-424`);
   - быстрый `pipeline._quick_parse_offers` (`:513-515`);
   - `phone_check.run_site_pass` (`phone_check.py:234`);
@@ -124,6 +124,7 @@ zsh prod_flag.sh unset OFFER_DATE_FROM_PAGE
 - `tests/fixtures` не менялись: копии снимков правятся в памяти, и только в поле или строке, которые в снимке уже есть.
 - Новые функции импортируются внутри тестов. Поэтому на базе модуль собирается и падают только нужные тесты.
 - Каждый тест сам ставит или убирает `OFFER_DATE_FROM_PAGE` и не зависит от значения в окружении прогона.
+- «Все снимки» — 27 файлов с выдачей. Не входят три файла без офферов: `aviasales/start_mow_ala.json` (ответ старта поиска, парсер даёт 0 офферов), `ozon_travel/widget_url.txt` (адрес виджета) и `tutu/suggest_moskva.json` (подсказки городов).
 
 | Тест | Что проверяет |
 |---|---|
@@ -181,11 +182,11 @@ dc46355: tests/test_offer_date_from_page.py  142 passed ×3; и при OFFER_DAT
 | `8bde5f3` | 0 | `1756 passed, 3 skipped, 6 xfailed in 67.04s` |
 | `8bde5f3` | 1 | `1756 passed, 3 skipped, 6 xfailed in 67.30s` |
 
-При флаге 1 ни один тест владельца не упал. Стоп-правило (снимок на одну дату, запрос в тесте на другую) не сработало: тесты владельца, которые гоняют снимки ozon и текст yandex через `filter_wrong_dates`, берут запрос на дату снимка.
+При флаге 1 ни один тест владельца не упал. Стоп-правило (снимок на одну дату, запрос в тесте на другую) не сработало. Значит, ни один тест владельца не гоняет снимок ozon или текст yandex через `filter_wrong_dates` с запросом на другую дату. Это вывод из прогона, тесты по одному я не перебирал. Прогон при 1 настоящий: `tests/conftest.py` подменяет из окружения только `DROIDHUB_*` и `PHONES_*` (`_no_real_droidhub`), `OFFER_DATE_FROM_PAGE` доходит до тестов владельца как есть.
 
 ### gate --profile quick
 
-Из `kt0-up` (не менялся: `8f92434`, чисто до и после), результаты — `kt6-offers/.sim_results` (не в git). База повторно — из локального клона в scratchpad на `a1fbd8b` (без `worktree add` и без `reset`). Все 9 запусков — код 0 с первого раза, повторов П22 не было, `netguard` — 0 обращений.
+Из `kt0-up` (не менялся: `8f92434`, чисто до и после), результаты — `kt6-offers/.sim_results` (не в git). База повторно — из локального клона в scratchpad на `a1fbd8b`, без `worktree add` и без `reset`. Внутри этого своего клона я переключал коммиты `git checkout -f --detach` (`a1fbd8b` → `b2f6d13` для проверки тестов → `a1fbd8b`). Это не `reset` и не защищённый каталог. Все 9 запусков — код 0 с первого раза, повторов П22 не было, `netguard` — 0 обращений.
 
 | Тег | Код | Флаг | A 10/2: n, p95, max, sites | A 50/4: n, p95, max, sites |
 |---|---|---|---|---|
@@ -247,4 +248,11 @@ dc46355: tests/test_offer_date_from_page.py  142 passed ×3; и при OFFER_DAT
 - `url_is_direct=True` у ссылки на выдачу ttravel и City Travel при пустом `snap.url` (подпись «купить билет») — не чинил, только описал.
 - City Travel: снимков нет, всё по тексту внутри `tests/test_city_travel.py` и коду.
 - Мутации не прогонял.
+- `test_flag_off_matches_base_on_all_fixtures` — постоянная проверка по sha256. Она покраснеет при любой будущей правке полей `Offer`, шаблонов `sites.yaml` или шести парсеров и покажет только несовпавшие ключи, без дифа. Пересобрать эталон (на коде, который принят за новую базу, флаг выключен):
+
+  ```bash
+  cd ~/avia-scale/kt6-offers && env -u OFFER_DATE_FROM_PAGE PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src:tests python -B -c "import json, pathlib, tempfile; import test_offer_date_from_page as t; print(json.dumps(t.flag0_digests(pathlib.Path(tempfile.mkdtemp())), ensure_ascii=False, indent=1, sort_keys=True))" > tests/offer_date_from_page_flag0.json
+  ```
+
+  Оставлять ли этот тест после приёмки — решение приёмщика. Полный вывод для дифа пишет `offers_dump.py full` (в `kt6-offers-guard/` общей папки заметок).
 - В рабочем каталоге остались `.sim_results/` (не в git). Скрипты прогонов, A/B и клон базы — в scratchpad (временные); копия скриптов — в общей папке заметок, `kt6-offers-guard/`.
