@@ -1,7 +1,7 @@
 """Парсер выдачи Озон Тревел (ozon.ru/travel) по ответам виджета aviaSearchResult."""
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import date, timedelta
 import json
 import logging
 import re
@@ -9,9 +9,11 @@ from typing import Any
 import urllib.parse
 
 from ..collector import Snapshot
+from ..config import offer_date_from_page_enabled
 from ..models import Leg, Offer, Query
 from ..offers import compute_offer_id
 from . import ParsedOffers, register_parser
+from .page_dates import ru_day_month
 from .travelpayouts import format_duration
 
 logger = logging.getLogger(__name__)
@@ -22,6 +24,13 @@ OZON_BASE_URL = "https://www.ozon.ru"
 TIME_RE = re.compile(r"^\d{1,2}:\d{2}\s*[-–—]\s*\d{1,2}:\d{2}$")
 PRICE_RE = re.compile(r"^\d+₽$")
 LAYOVER_RE = re.compile(r",\s*\d+(\.\d+)?\s*(?:ч|м|д)")
+# OFFER_DATE_FROM_PAGE: даты выдачи на странице — dates=d2026-12-01[d2026-12-08] в ссылке карточки (JSON)
+# и строка «1 декабря, 1 пасс, …» / «1 — 8 декабря, 1 пасс, …» под заголовком маршрута (текст)
+LINK_DATE_RE = re.compile(r"d(\d{4}-\d{2}-\d{2})")
+TEXT_DATES_OW_RE = re.compile(r"^(\d{1,2})\s+([а-яё]+),\s*\d+\s*пасс", re.IGNORECASE)
+TEXT_DATES_RT_RE = re.compile(
+    r"^(\d{1,2})(?:\s+([а-яё]+))?\s*[—–-]\s*(\d{1,2})\s+([а-яё]+),\s*\d+\s*пасс", re.IGNORECASE
+)
 
 
 def _parse_duration(text: str | None) -> str | None:
@@ -154,6 +163,46 @@ def _parse_leg(details: Any, base_date: Any) -> dict[str, Any]:
     }
 
 
+def _link_dates(link: Any) -> list[date]:
+    """Даты из параметра dates= ссылки карточки: d2026-12-01 (туда) или d2026-12-01d2026-12-08 (туда и обратно)."""
+    if not isinstance(link, str):
+        return []
+    try:
+        raw = urllib.parse.parse_qs(urllib.parse.urlsplit(link.strip()).query).get("dates", [""])[0]
+        return [date.fromisoformat(d) for d in LINK_DATE_RE.findall(raw)]
+    except ValueError:
+        return []
+
+
+def _card_dates(card: dict[str, Any], query: Query | None, from_page: bool) -> tuple[Any, Any]:
+    """Даты плеч карточки: из запроса; при OFFER_DATE_FROM_PAGE — из dates= ссылки карточки, если они там есть."""
+    depart = query.depart if query is not None else None
+    back = query.return_date if query is not None else None
+    if not from_page:
+        return depart, back
+    click = card.get("cardClickAction")
+    page = _link_dates(click.get("link") if isinstance(click, dict) else None)
+    return (page[0] if page else depart), (page[1] if len(page) > 1 else back)
+
+
+def _text_dates(lines: list[str], query: Query | None) -> tuple[Any, Any]:
+    """Даты выдачи из текста страницы; флаг выключен, строки нет или она не разобралась — даты запроса, как раньше."""
+    depart = query.depart if query is not None else None
+    back = query.return_date if query is not None else None
+    if query is None or not offer_date_from_page_enabled():
+        return depart, back
+    for line in lines:
+        m_rt = TEXT_DATES_RT_RE.match(line)
+        if m_rt:
+            there = ru_day_month(m_rt.group(1), m_rt.group(2) or m_rt.group(4), query.depart)
+            ret = ru_day_month(m_rt.group(3), m_rt.group(4), query.return_date or query.depart)
+            return there or depart, ret or back
+        m_ow = TEXT_DATES_OW_RE.match(line)
+        if m_ow:
+            return ru_day_month(m_ow.group(1), m_ow.group(2), query.depart) or depart, back
+    return depart, back
+
+
 def _split_flight_numbers(numbers: list[str] | None, first_count: int) -> tuple[list[str] | None, list[str] | None]:
     """Делит общий список рейсов на туда и обратно по числу сегментов туда (пересадки + 1)."""
     if not numbers:
@@ -283,6 +332,7 @@ def _parse_ozon_travel_text(text: str | None, query: Query | None) -> list[Offer
         return []
 
     round_trip = query is not None and query.return_date is not None
+    depart_base, back_base = _text_dates(lines, query)
     offers: list[Offer] = []
     i = 0
 
@@ -333,16 +383,14 @@ def _parse_ozon_travel_text(text: str | None, query: Query | None) -> list[Offer
         baggage = _parse_baggage(baggage_line) if baggage_line else None
         carry_on = _parse_carry_on(baggage_line) if baggage_line else None
 
-        base_date = query.depart if query is not None else None
-        leg1, j = _parse_text_leg(lines, time_idx, base_date)
+        leg1, j = _parse_text_leg(lines, time_idx, depart_base)
         if not leg1:
             i += 1
             continue
 
         back_leg: Leg | None = None
         if j < n and TIME_RE.match(lines[j]):
-            back_date = query.return_date if query is not None else None
-            leg2, j = _parse_text_leg(lines, j, back_date)
+            leg2, j = _parse_text_leg(lines, j, back_base)
             if leg2:
                 back_leg = Leg(
                     depart_time=leg2["depart_time"],
@@ -406,6 +454,7 @@ def parse_ozon_travel(snapshot: Snapshot, query: Query) -> list[Offer]:
         return []
 
     round_trip = query is not None and query.return_date is not None
+    from_page = offer_date_from_page_enabled()
 
     # Одни и те же виджет-ответы приходят несколько раз с обновлением;
     # выбираем ответ с наибольшим числом карточек (при равенстве более поздний).
@@ -489,7 +538,8 @@ def parse_ozon_travel(snapshot: Snapshot, query: Query) -> list[Offer]:
                     if a_text and isinstance(a_text, str):
                         airline = a_text.strip() or None
 
-                there = _parse_leg(card.get("wayThereDetails"), query.depart if query is not None else None)
+                depart_base, return_base = _card_dates(card, query, from_page)
+                there = _parse_leg(card.get("wayThereDetails"), depart_base)
                 if there["bad_time"]:
                     continue
                 back_info = None
@@ -497,7 +547,7 @@ def parse_ozon_travel(snapshot: Snapshot, query: Query) -> list[Offer]:
                     back_details = card.get("wayBackDetails")
                     if not isinstance(back_details, dict):
                         continue
-                    back_info = _parse_leg(back_details, query.return_date)
+                    back_info = _parse_leg(back_details, return_base)
                     if back_info["bad_time"]:
                         continue
 

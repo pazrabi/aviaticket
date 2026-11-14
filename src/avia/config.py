@@ -35,6 +35,32 @@ def parse_sub_notify_min_pct(raw: str | None) -> float:
     return value
 
 
+OFFER_DATE_FROM_PAGE_ON = ("1", "true", "yes", "on")
+OFFER_DATE_FROM_PAGE_OFF = ("", "0", "false", "no", "off")
+
+
+def parse_offer_date_from_page(raw: str | None) -> bool:
+    """OFFER_DATE_FROM_PAGE: 1/true/yes/on — включено; 0/false/no/off, пусто или нет — выключено; иначе ошибка при старте."""
+    text = (raw or "").strip().lower()
+    if text in OFFER_DATE_FROM_PAGE_ON:
+        return True
+    if text in OFFER_DATE_FROM_PAGE_OFF:
+        return False
+    raise ValueError(
+        f"OFFER_DATE_FROM_PAGE={raw!r}: нужно 0 или 1 — брать дату вылета со страницы сайта (1) "
+        "или из запроса, как раньше (0 или пусто)"
+    )
+
+
+def offer_date_from_page_enabled() -> bool:
+    """Флаг OFFER_DATE_FROM_PAGE для парсеров: их зовут как parser(snap, q), без настроек.
+
+    Значение — из окружения процесса: load_settings() кладёт туда .env (load_dotenv) и проверяет его при старте,
+    поэтому основной разбор, быстрый (_quick_parse_offers) и phone_check видят одно и то же значение.
+    """
+    return parse_offer_date_from_page(os.getenv("OFFER_DATE_FROM_PAGE"))
+
+
 def normalize_pair_window(value: object) -> int:
     """Окно доли успехов пары: целое не меньше 5; мусор, пусто или меньше 5 — 30 (как было)."""
     try:
@@ -221,6 +247,8 @@ class Settings:
     sub_prefilter_full_hours: float = 0.0  # страховочный сбор не реже; 0 — 2 интервала опроса подписки
     # КТ6, работа 1: «новый минимум» и «упала на» — только при падении от опоры на столько % (0 — как раньше)
     sub_notify_min_pct: float = 0.0
+    # КТ6, работа 2: дата вылета со страницы у ozon_travel и текстового разбора yandex_travel (0 — из запроса)
+    offer_date_from_page: bool = False
 
     def __post_init__(self) -> None:
         if self.backup_dir is None:
@@ -477,6 +505,7 @@ def load_settings(path: Path | None = None) -> Settings:
     if not 0 <= sub_prefilter_full_hours < float("inf"):  # минус, nan и inf — 0: 2 интервала опроса подписки
         sub_prefilter_full_hours = 0.0
     sub_notify_min_pct = parse_sub_notify_min_pct(os.getenv("SUB_NOTIFY_MIN_PCT"))
+    offer_date_from_page = parse_offer_date_from_page(os.getenv("OFFER_DATE_FROM_PAGE"))
 
     try:
         search_budget_per_hour = max(0, int(os.getenv("SEARCH_BUDGET_PER_HOUR", "0")))
@@ -596,6 +625,7 @@ def load_settings(path: Path | None = None) -> Settings:
         sub_prefilter_pct=sub_prefilter_pct,
         sub_prefilter_full_hours=sub_prefilter_full_hours,
         sub_notify_min_pct=sub_notify_min_pct,
+        offer_date_from_page=offer_date_from_page,
     )
 
 

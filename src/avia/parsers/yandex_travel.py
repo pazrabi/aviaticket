@@ -62,9 +62,11 @@ import re
 from typing import Any
 
 from ..collector import Snapshot
+from ..config import offer_date_from_page_enabled
 from ..models import Leg, Offer, Query
 from ..offers import compute_offer_id
 from . import ParsedOffers, register_parser
+from .page_dates import ru_day_month
 from .travelpayouts import format_duration
 
 logger = logging.getLogger(__name__)
@@ -642,6 +644,34 @@ def _read_text_leg(lines: list[str], i: int) -> tuple[dict[str, Any], int] | Non
     )
 
 
+# OFFER_DATE_FROM_PAGE: дата выдачи — строка над «N пассажир…»: «10 декабря» или «С 16 декабря до 20 декабря».
+# Строки «17 дек» в карточках — дата прилёта на следующий день (только у плеч через полночь), их не берём.
+_TEXT_DATE_OW_RE = re.compile(r"^(\d{1,2}) ([а-яё]+)$", re.IGNORECASE)
+_TEXT_DATE_RT_RE = re.compile(r"^с (\d{1,2}) ([а-яё]+) до (\d{1,2}) ([а-яё]+)$", re.IGNORECASE)
+_PASSENGERS_RE = re.compile(r"^\d+ пассажир", re.IGNORECASE)
+
+
+def _text_dates(lines: list[str], query: Query | None) -> tuple[Any, Any]:
+    """Даты выдачи из текста страницы; флаг выключен, строки нет или она не разобралась — даты запроса, как раньше."""
+    depart = query.depart if query is not None else None
+    back = query.return_date if query is not None else None
+    if query is None or not offer_date_from_page_enabled():
+        return depart, back
+    for head, nxt in zip(lines, lines[1:]):
+        if not _PASSENGERS_RE.match(nxt):
+            continue
+        m_rt = _TEXT_DATE_RT_RE.match(head)
+        if m_rt:
+            there = ru_day_month(m_rt.group(1), m_rt.group(2), query.depart)
+            ret = ru_day_month(m_rt.group(3), m_rt.group(4), query.return_date or query.depart)
+            return there or depart, ret or back
+        m_ow = _TEXT_DATE_OW_RE.match(head)
+        if m_ow:
+            return ru_day_month(m_ow.group(1), m_ow.group(2), query.depart) or depart, back
+        break
+    return depart, back
+
+
 def _leg_iso(base: Any, info: dict[str, Any]) -> tuple[str | None, str | None]:
     if base is None:
         return None, None
@@ -661,6 +691,7 @@ def _parse_yandex_travel_text_rt(text: str, query: Query) -> list[Offer]:
     offers: list[Offer] = []
     seen: set[tuple[Any, ...]] = set()
     currency = str(query.currency or "RUB").upper()
+    depart_base, back_base = _text_dates(lines, query)
 
     i = 0
     while i < n:
@@ -716,8 +747,8 @@ def _parse_yandex_travel_text_rt(text: str, query: Query) -> list[Offer]:
             continue
         seen.add(key)
 
-        dep_at, arr_at = _leg_iso(query.depart, leg1)
-        bdep_at, barr_at = _leg_iso(query.return_date, leg2)
+        dep_at, arr_at = _leg_iso(depart_base, leg1)
+        bdep_at, barr_at = _leg_iso(back_base, leg2)
         offer = Offer(
             site="yandex_travel",
             price=price,
@@ -769,7 +800,7 @@ def _parse_yandex_travel_text(text: str | None, query: Query | None) -> list[Off
     offers: list[Offer] = []
     seen_cards: set[tuple[str | None, str, str, str, str, int]] = set()
 
-    base_date = query.depart if query is not None else None
+    base_date, _ = _text_dates(lines, query)
     currency = str(query.currency or "RUB").upper() if query is not None else "RUB"
 
     i = 0
