@@ -182,7 +182,7 @@ def _card_dates(card: dict[str, Any], query: Query | None, from_page: bool) -> t
         return depart, back
     click = card.get("cardClickAction")
     page = _link_dates(click.get("link") if isinstance(click, dict) else None)
-    return (page[0] if page else depart), (page[1] if len(page) > 1 else back)
+    return (page[0] if page else depart), (page[1] if len(page) == 2 else back)
 
 
 def _text_dates(lines: list[str], query: Query | None) -> tuple[Any, Any]:

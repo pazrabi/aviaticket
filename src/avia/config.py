@@ -57,8 +57,10 @@ def offer_date_from_page_enabled() -> bool:
 
     Значение — из окружения процесса: load_settings() кладёт туда .env (load_dotenv) и проверяет его при старте,
     поэтому основной разбор, быстрый (_quick_parse_offers) и phone_check видят одно и то же значение.
+    Здесь — только «включено ли» (1/true/yes/on), без исключений: неверное значение бот не пропустит при старте,
+    а инструменты без load_settings() с ним разбирают, как раньше (флаг выключен).
     """
-    return parse_offer_date_from_page(os.getenv("OFFER_DATE_FROM_PAGE"))
+    return (os.getenv("OFFER_DATE_FROM_PAGE") or "").strip().lower() in OFFER_DATE_FROM_PAGE_ON
 
 
 def normalize_pair_window(value: object) -> int:
