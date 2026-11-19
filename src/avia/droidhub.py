@@ -729,9 +729,17 @@ def _is_retryable_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     if "401" in msg or "403" in msg or "авторизац" in msg:
         return False
-    if status in (502, 429):
+    if status in (502, 503, 504, 429):
         return True
-    if "502" in msg or "429" in msg or "таймаут" in msg or "сетевая ошибка" in msg or "timeout" in msg:
+    if (
+        "502" in msg
+        or "503" in msg
+        or "504" in msg
+        or "429" in msg
+        or "таймаут" in msg
+        or "сетевая ошибка" in msg
+        or "timeout" in msg
+    ):
         return True
     return False
 

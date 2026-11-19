@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from datetime import date, datetime
 from html import escape
 import inspect
+import json
 import logging
 import math
 import secrets
@@ -12,6 +14,7 @@ from pathlib import Path
 import shutil
 import time
 from typing import Any
+import uuid
 
 import httpx
 
@@ -254,6 +257,108 @@ def _history_is_enough(series: list[tuple[float, int]] | None) -> bool:
         return (max(times) - min(times)) >= HISTORY_CHART_MIN_SPAN_SECONDS
     except Exception:
         return False
+
+
+TECH_FAILURE_USER_MESSAGE = (
+    "К сожалению, поиск сейчас недоступен по техническим причинам. "
+    "Приносим извинения за неудобства. Попробуйте позже."
+)
+
+
+def is_unsupported_error(error: str | None) -> bool:
+    """True, если сайт отклонил поиск из-за неподдерживаемого направления/аэропорта/типа билета."""
+    if not error:
+        return False
+    err_low = error.lower()
+    return (
+        "не ищет по отдельному аэропорту" in err_low
+        or "обратные билеты пока не поддерживаются" in err_low
+        or "пока не поддерживается" in err_low
+    )
+
+
+def is_total_technical_failure(results: Sequence[SiteResult]) -> bool:
+    """True, если ни один поддерживаемый сервис не смог быть проверен из-за техошибок.
+
+    Не путать с:
+    - успешным поиском без билетов (any(r.ok) == True, но билетов нет);
+    - фильтрами (билеты были, но скрыты фильтрами человека);
+    - неподдерживаемыми аэропортами/маршрутами (все сайты вернули ошибку несовместимости направления).
+    """
+    if not results:
+        return True
+    if any(r.ok for r in results):
+        return False
+    supported = [r for r in results if not is_unsupported_error(r.error)]
+    if not supported:
+        return False
+    return True
+
+
+def classify_site_error_type(r: SiteResult) -> str:
+    """Классифицирует ошибку сайта в стандартизованный тип ошибки без утечки секретов и персональных данных."""
+    if r.captcha:
+        return "captcha"
+    err = (r.error or "").lower()
+    if not err:
+        return "unknown_error"
+    if "502" in err:
+        return "http_502"
+    if "503" in err:
+        return "http_503"
+    if "504" in err:
+        return "http_504"
+    if "таймаут" in err or "timeout" in err:
+        return "timeout"
+    if "нет сети" in err or "transport" in err or "connection" in err:
+        return "network_error"
+    if "капч" in err or "блокировк" in err:
+        return "captcha"
+    if "недоступен" in err:
+        return "unavailable"
+    if "0 вариантов" in err or "empty" in err or "неполная выдача" in err:
+        return "empty_result"
+    if "не ищет по отдельному аэропорту" in err:
+        return "unsupported_airport"
+    if "обратные билеты пока не поддерживаются" in err:
+        return "unsupported_roundtrip"
+    if "пока не поддерживается" in err:
+        return "unsupported_destination"
+    return "technical_error"
+
+
+def log_total_technical_failure(
+    search_id: str,
+    q: Query,
+    results: Sequence[SiteResult],
+    source: str,
+    settings: Any = None,
+) -> dict[str, Any]:
+    """Формирует структурированный лог полного технического отказа без токенов, URL с секретами и ПДн."""
+    sites_sources: dict[str, str] = {}
+    if settings and hasattr(settings, "sites"):
+        sites_sources = {s.name: getattr(s, "source", "browser") for s in settings.sites}
+
+    site_errors = {}
+    for r in results:
+        site_errors[r.site] = {
+            "error_type": classify_site_error_type(r),
+            "source": sites_sources.get(r.site, getattr(r, "source", "unknown")),
+        }
+
+    log_data = {
+        "event": "total_search_technical_failure",
+        "search_id": search_id,
+        "route": f"{q.origin}-{q.destination}",
+        "origin": q.origin,
+        "destination": q.destination,
+        "depart": q.depart.isoformat(),
+        "return_date": q.return_date.isoformat() if q.return_date else None,
+        "source": source,
+        "site_errors": site_errors,
+    }
+    log.warning("Полный технический отказ пользовательского поиска: %s", json.dumps(log_data, ensure_ascii=False))
+    return log_data
 
 
 class Bot:
@@ -720,6 +825,7 @@ class Bot:
             search_task: asyncio.Task | None = None
             early: EarlyCard | None = None
             preview_task: asyncio.Task | None = None  # П32: строка кэша Aviasales в сообщении ожидания
+            search_id = uuid.uuid4().hex[:8]
             try:
                 search_task = asyncio.create_task(
                     _search_call(
@@ -727,6 +833,7 @@ class Bot:
                         q,
                         self.s,
                         priority=0,
+                        search_id=search_id,
                         samples_dir=self.s.storage_dir / "samples",
                         on_site_done=updater.on_site_done if watch is None else watch.on_site_done,
                         fresh_cache=getattr(self, "fresh_cache", None),
@@ -808,14 +915,31 @@ class Bot:
                 await asyncio.to_thread(self.history.annotate, q, results)
             except Exception:
                 log.exception("история цен недоступна")
-            view = await self._compact_view(req, results)
-            if early is None:
+            if is_total_technical_failure(results):
+                log_total_technical_failure(search_id, q, results, source="live", settings=self.s)
                 session = self._card_session(chat_id, req)
-                reply_markup = to_reply_markup(compact_keyboard(session.dialog_id, has_more=view.has_more))
-                await self._send_chunks(chat_id, view.chunks, reply_markup)
+                reply_markup = to_reply_markup([[("🔎 Новый поиск", f"new:{session.dialog_id}")]])
+                await self.send(chat_id, TECH_FAILURE_USER_MESSAGE, reply_markup=reply_markup)
+                self.store.put(
+                    chat_id,
+                    req.query,
+                    results,
+                    req.baggage_mode,
+                    [],
+                    criteria=req.criteria,
+                    pool=[],
+                    shown=0,
+                    view="compact",
+                )
             else:
-                await self._finish_early_card(chat_id, early, view)
-            self._put_view(chat_id, req, view)
+                view = await self._compact_view(req, results)
+                if early is None:
+                    session = self._card_session(chat_id, req)
+                    reply_markup = to_reply_markup(compact_keyboard(session.dialog_id, has_more=view.has_more))
+                    await self._send_chunks(chat_id, view.chunks, reply_markup)
+                else:
+                    await self._finish_early_card(chat_id, early, view)
+                self._put_view(chat_id, req, view)
         except Exception as e:
             keep_charge = False
             log.exception("search failed")
@@ -1155,6 +1279,7 @@ class Bot:
             t_search0 = time.monotonic()
             timed_out = False
             search_task: asyncio.Task | None = None
+            search_id = uuid.uuid4().hex[:8]
             try:
                 search_task = asyncio.create_task(
                     _search_call(
@@ -1163,6 +1288,7 @@ class Bot:
                         self.s,
                         priority=0,
                         deep=True,
+                        search_id=search_id,
                         samples_dir=self.s.storage_dir / "samples",
                         on_site_done=updater.on_site_done,
                         fresh_cache=getattr(self, "fresh_cache", None),
@@ -1239,52 +1365,84 @@ class Bot:
             except Exception:
                 log.exception("история цен недоступна")
 
-            filtered_crit, dropped_criteria = apply_criteria(results, criteria)
-            filtered, dropped_baggage = filter_by_baggage(filtered_crit, baggage_mode)
-            chunks, full_flat = build_report(
-                q,
-                filtered,
-                baggage_mode=baggage_mode,
-                dropped=dropped_baggage,
-                title="🔬 Глубокий поиск: полная выдача",
-            )
-
-            session = self.dialog.sessions.get(chat_id)
-            if session is None or not session.dialog_id:
-                session = Session(
-                    step=Step.DONE,
-                    origin=q.origin,
-                    destination=q.destination,
-                    depart=q.depart,
-                    return_date=q.return_date,
-                    adults=q.adults,
-                    baggage_mode=baggage_mode,
+            if is_total_technical_failure(results):
+                log_total_technical_failure(search_id, q, results, source="deep", settings=self.s)
+                session = self.dialog.sessions.get(chat_id)
+                if session is None or not session.dialog_id:
+                    session = Session(
+                        step=Step.DONE,
+                        origin=q.origin,
+                        destination=q.destination,
+                        depart=q.depart,
+                        return_date=q.return_date,
+                        adults=q.adults,
+                        baggage_mode=baggage_mode,
+                        criteria=criteria,
+                        dialog_id=secrets.token_hex(2),
+                    )
+                    self.dialog.sessions[chat_id] = session
+                else:
+                    session.step = Step.DONE
+                reply_markup = to_reply_markup([[("🔎 Новый поиск", f"new:{session.dialog_id}")]])
+                await self.send(chat_id, TECH_FAILURE_USER_MESSAGE, reply_markup=reply_markup)
+                self.store.put(
+                    chat_id,
+                    q,
+                    results,
+                    baggage_mode,
+                    [],
                     criteria=criteria,
-                    dialog_id=secrets.token_hex(2),
+                    pool=[],
+                    shown=0,
+                    view="full",
                 )
-                self.dialog.sessions[chat_id] = session
             else:
-                session.step = Step.DONE
+                filtered_crit, dropped_criteria = apply_criteria(results, criteria)
+                filtered, dropped_baggage = filter_by_baggage(filtered_crit, baggage_mode)
+                chunks, full_flat = build_report(
+                    q,
+                    filtered,
+                    baggage_mode=baggage_mode,
+                    dropped=dropped_baggage,
+                    title="🔬 Глубокий поиск: полная выдача",
+                )
 
-            kb = full_keyboard(session.dialog_id)
-            reply_markup = to_reply_markup(kb)
-            for i, chunk in enumerate(chunks):
-                rm = reply_markup if i == len(chunks) - 1 else None
-                await self.send(chat_id, chunk, reply_markup=rm)
+                session = self.dialog.sessions.get(chat_id)
+                if session is None or not session.dialog_id:
+                    session = Session(
+                        step=Step.DONE,
+                        origin=q.origin,
+                        destination=q.destination,
+                        depart=q.depart,
+                        return_date=q.return_date,
+                        adults=q.adults,
+                        baggage_mode=baggage_mode,
+                        criteria=criteria,
+                        dialog_id=secrets.token_hex(2),
+                    )
+                    self.dialog.sessions[chat_id] = session
+                else:
+                    session.step = Step.DONE
 
-            self.store.put(
-                chat_id,
-                q,
-                filtered,
-                baggage_mode,
-                full_flat,
-                criteria=criteria,
-                pool=full_flat,
-                shown=len(full_flat),
-                view="full",
-                dropped_baggage=dropped_baggage,
-                dropped_criteria=dropped_criteria,
-            )
+                kb = full_keyboard(session.dialog_id)
+                reply_markup = to_reply_markup(kb)
+                for i, chunk in enumerate(chunks):
+                    rm = reply_markup if i == len(chunks) - 1 else None
+                    await self.send(chat_id, chunk, reply_markup=rm)
+
+                self.store.put(
+                    chat_id,
+                    q,
+                    filtered,
+                    baggage_mode,
+                    full_flat,
+                    criteria=criteria,
+                    pool=full_flat,
+                    shown=len(full_flat),
+                    view="full",
+                    dropped_baggage=dropped_baggage,
+                    dropped_criteria=dropped_criteria,
+                )
         except Exception as e:
             keep_charge = False
             log.exception("deep search failed")

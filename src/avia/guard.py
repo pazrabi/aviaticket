@@ -21,6 +21,15 @@ RETRYABLE_EXCEPTIONS = (
 )
 
 
+def is_transient_error(exc: BaseException) -> bool:
+    """True для доказуемо временных ошибок: таймаут, разрыв связи, явный HTTP 502/503/504."""
+    if isinstance(exc, RETRYABLE_EXCEPTIONS):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in (502, 503, 504)
+    return False
+
+
 class _InFlight:
     """Состояние запроса в полёте для схлопывания одновременных одинаковых вызовов."""
 
@@ -149,9 +158,12 @@ class SearchGuard:
                 # Реальный поиск с одним повтором при сетевой ошибке
                 try:
                     result = await factory()
-                except RETRYABLE_EXCEPTIONS:
-                    await self._do_sleep(delay)
-                    result = await factory()
+                except BaseException as exc:
+                    if is_transient_error(exc):
+                        await self._do_sleep(delay)
+                        result = await factory()
+                    else:
+                        raise
 
                 # Кэшируем только успешный результат (ошибки не кэшируются)
                 if cache_if is None or cache_if(result):
@@ -170,9 +182,11 @@ class SearchGuard:
     async def _run_live(self, factory: Callable[[], Awaitable[T]], delay: float) -> T:
         try:
             return await factory()
-        except RETRYABLE_EXCEPTIONS:
-            await self._do_sleep(delay)
-            return await factory()
+        except BaseException as exc:
+            if is_transient_error(exc):
+                await self._do_sleep(delay)
+                return await factory()
+            raise
 
     def clear(self) -> None:
         """Очистить кэш, состояние ожиданий и блокировки."""
