@@ -39,7 +39,7 @@ def test_report_has_ozon_link_with_offers_and_fits():
     assert len(flat) > 0
 
 
-def test_failed_site_gets_link():
+def test_failed_site_explains_retry():
     from avia.formatting import build_compact_report
     from avia.criteria import SearchCriteria
     from avia.models import SiteResult
@@ -48,7 +48,8 @@ def test_failed_site_gets_link():
     chunks, _, _ = build_compact_report(_q(), [r], SearchCriteria(), baggage_mode="any",
                                         dropped_baggage=0, dropped_criteria=0)
     text = "\n".join(chunks)
-    assert 'href="https://tutu.ru/x?a=1&amp;b=2"' in text
+    assert "поиск сейчас недоступен по техническим причинам" in text
+    assert "Попробуйте позже" in text
 
 
 def test_no_ozon_footer_when_ozon_searched():

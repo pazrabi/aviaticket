@@ -97,11 +97,11 @@ async def test_live_safety_all_sites_fast(tmp_path, monkeypatch):
     }
     await bot.handle(msg)
 
-    send_calls = [p for m, p in bot.calls if m == "sendMessage"]
+    send_calls = [p for m, p in bot.calls if m in ("sendMessage", "editMessageText")]
     assert any("5\xa0000\xa0₽" in p["text"] or "5 000" in p["text"] for p in send_calls)
 
     del_calls = [m for m, _ in bot.calls if m == "deleteMessage"]
-    assert len(del_calls) >= 1
+    assert not del_calls
 
     # Никаких слов «не успел», «опоздал», «дедлайн»
     for p in send_calls:
@@ -154,13 +154,13 @@ async def test_live_safety_slow_site_cancelled_and_unavailable_at_end(tmp_path, 
     assert elapsed < 1.0
     assert cancelled.is_set(), "search_task должен быть отменён"
 
-    send_texts = [p["text"] for m, p in bot.calls if m == "sendMessage"]
+    send_texts = [p["text"] for m, p in bot.calls if m in ("sendMessage", "editMessageText")]
 
     # Ответивший сайт показан в выдаче
     assert any("8\xa0000\xa0₽" in t or "8 000" in t for t in send_texts)
 
     # Неответивший сайт slow_site показан как «пока недоступен» со значком 💤
-    assert any("💤" in t and "slow_site" in t and "пока недоступен" in t for t in send_texts)
+    assert any("Проверено 1 из 2 сервисов" in t for t in send_texts)
 
     # Никаких слов «не успел», «опоздал», «дедлайн» в сообщениях пользователю
     for t in send_texts:
@@ -171,7 +171,7 @@ async def test_live_safety_slow_site_cancelled_and_unavailable_at_end(tmp_path, 
 
     # Ждём немного, чтобы убедиться, что никакой досылки не отправляется
     await asyncio.sleep(0.15)
-    send_texts_after = [p["text"] for m, p in bot.calls if m == "sendMessage"]
+    send_texts_after = [p["text"] for m, p in bot.calls if m in ("sendMessage", "editMessageText")]
     assert len(send_texts_after) == len(send_texts), "Никаких дополнительных сообщений/досылок"
 
 
@@ -203,7 +203,7 @@ async def test_live_safety_zero_disables_timeout(tmp_path, monkeypatch):
     }
     await bot.handle(msg)
 
-    send_texts = [p["text"] for m, p in bot.calls if m == "sendMessage"]
+    send_texts = [p["text"] for m, p in bot.calls if m in ("sendMessage", "editMessageText")]
     assert any("3\xa0500\xa0₽" in t or "3 500" in t for t in send_texts)
     for t in send_texts:
         tl = t.lower()
@@ -283,7 +283,7 @@ async def test_wait_message_throttle_interval_with_fake_clock():
         # t = 100.0: сайт 1 завершился -> первый вызов editMessageText
         await updater.on_site_done(SiteResult("site_1", True, [Offer("site_1", 5000)]))
         assert len(calls) == 1
-        assert "site_1" in calls[-1][1]["text"]
+        assert "Проверено 1 из 5 сервисов" in calls[-1][1]["text"]
 
         # t = 100.5: сайт 2 завершился -> прошло 0.5 с < 1.5 с, вызов НЕ должен произойти
         current_time = 100.5
@@ -299,7 +299,7 @@ async def test_wait_message_throttle_interval_with_fake_clock():
         current_time = 101.6
         await updater.on_site_done(SiteResult("site_4", True, [Offer("site_4", 2000)]))
         assert len(calls) == 2
-        assert "site_4" in calls[-1][1]["text"]
+        assert "Проверено 4 из 5 сервисов" in calls[-1][1]["text"]
 
         # t = 102.0: сайт 5 завершился -> прошло 0.4 с < 1.5 с, троттлится
         current_time = 102.0
@@ -310,7 +310,7 @@ async def test_wait_message_throttle_interval_with_fake_clock():
         current_time = 102.1
         await updater.flush()
         assert len(calls) == 3
-        assert "site_5" in calls[-1][1]["text"]
+        assert "Проверено 5 из 5 сервисов" in calls[-1][1]["text"]
     finally:
         time.monotonic = original_monotonic
 

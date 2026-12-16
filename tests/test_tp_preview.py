@@ -48,7 +48,6 @@ LIVE = ("aviasales", "kupibilet", "tutu", "yandex_travel", "ozon_travel")
 NEVER = 10_000.0  # не отвечает до конца поиска
 PRICES = {"aviasales": 9000, "kupibilet": 10100, "tutu": 10200, "yandex_travel": 10300, "ozon_travel": 10400}
 NOTE = "по кэшу Aviasales, цена может отличаться"
-PENDING = "⏳ {} ещё ищет"
 TP_FETCH = "avia.parsers.travelpayouts.fetch_travelpayouts"
 
 
@@ -268,6 +267,10 @@ def card_edits(bot: TimedBot) -> list[Call]:
     return [c for c in bot.calls if c.method == "editMessageText" and is_card(c)]
 
 
+def final_cards(bot: TimedBot) -> list[Call]:
+    return [c for c in bot.calls if is_card(c) and "поиск продолжается" not in c.params["text"]]
+
+
 def card_texts(bot: TimedBot) -> list[str]:
     return [html_to_plain(c.params["text"]) for c in bot.calls if is_card(c)]
 
@@ -385,7 +388,9 @@ def assert_search_closed(bot: TimedBot) -> None:
     assert bot.dialog.sessions[PERSON_ID].step != Step.SEARCHING
     assert today_count(bot) == 1
     assert not any(t.startswith("⚠️") for t in texts(bot))
-    assert bot.calls[-1].method == "deleteMessage" and bot.calls[-1].params["message_id"] == WAIT_MSG_ID
+    final = bot.calls[-1]
+    assert final.params["message_id"] == WAIT_MSG_ID
+    assert final.method == "deleteMessage" or (final.method == "editMessageText" and is_card(final))
     assert pending_tasks() == []
 
 
@@ -441,9 +446,9 @@ async def test_flag_off_no_request_texts_as_kt2_card(tmp_path, monkeypatch):
 
     assert cache.calls == []
     assert not any("кэш" in t.lower() for t in texts(bot))
-    for c in wait_calls(bot):  # под шапкой (2 строки) — пустая строка, как в kt2-card
-        assert c.params["text"].split("\n")[2] == ""
-    cards = cards_sent(bot)
+    assert "Сравниваю цены" in wait_calls(bot)[0].params["text"]
+    assert all("Проверено" in c.params["text"] for c in wait_calls(bot)[1:])
+    cards = final_cards(bot)
     assert [c.params["text"] for c in cards] == full_chunks(search)
     assert cards[0].t >= 45
     assert puts == [sorted(LIVE)]
@@ -489,14 +494,14 @@ async def test_cache_in_1s_line_under_header_before_first_site(tmp_path, monkeyp
     assert shown, "строки кэша в сообщении ожидания нет"
     t, lines, i = shown[0]
     assert 1 <= t < PLAN["kupibilet"].at  # раньше ответа первого сайта
-    assert "→" in lines[i - 1]  # строка — сразу под шапкой (маршрут и дата)
+    assert "→" in lines[1] and lines[i - 1] == "Проверено 0 из 5 сервисов"
     line = lines[i]
     assert money(CACHE_MIN, "RUB") in line and "DP" in line and "23:40" in line
-    assert lines[i + 1] == ""  # дальше — как было: пустая строка и сайты
+    assert i == len(lines) - 1
     assert all(NOTE in s[1][s[2]] for s in shown)  # пометка — в каждой правке со строкой
 
     # карточка, снимок, история и метрики сайтов — без кэша
-    cards = cards_sent(bot)
+    cards = final_cards(bot)
     assert [c.params["text"] for c in cards] == full_chunks(search)
     for text in card_texts(bot):
         assert money(CACHE_MIN, "RUB") not in text and "кэш" not in text.lower()
@@ -528,7 +533,7 @@ async def test_no_line_when_cache_late_failed_or_empty(tmp_path, monkeypatch, ca
     assert len(cache.calls) == 1
     assert preview_shown(bot) == []
     assert not any("кэш" in t.lower() for t in texts(bot))
-    assert [c.params["text"] for c in cards_sent(bot)] == full_chunks(search)  # поиск дошёл до конца
+    assert [c.params["text"] for c in final_cards(bot)] == full_chunks(search)
     assert puts == [sorted(LIVE)]
     assert any("кэш" in r.getMessage().lower() for r in caplog.records)  # почему строки нет — в лог
     if cache.at > 3:
@@ -557,7 +562,7 @@ async def test_cache_slower_than_search_cancelled_no_tasks_left(
 
     assert cache.cancelled  # задачу кэша сняли в конце поиска
     assert preview_shown(bot) == []
-    cards = cards_sent(bot)
+    cards = final_cards(bot)
     assert len(cards) == 1 and card_from <= cards[0].t < card_to  # поиск кэш не ждал
     assert_search_closed(bot)  # в том числе висящих задач нет
 
@@ -571,7 +576,7 @@ async def test_wait_edit_failed_no_line_later(tmp_path, monkeypatch):
     failed = [c for c in bot.calls if not c.ok]
     assert len(failed) == 1 and NOTE in html_to_plain(failed[0].params["text"])  # правка со строкой была
     assert preview_shown(bot) == []  # строку не показали — и в правках сайтов её нет
-    assert [c.params["text"] for c in cards_sent(bot)] == full_chunks(search)
+    assert [c.params["text"] for c in final_cards(bot)] == full_chunks(search)
     row = last_search_row(tmp_path)
     assert row["preview_seconds"] is None and row["preview_min_price"] is None
     assert_search_closed(bot)
@@ -625,7 +630,7 @@ async def test_with_card_early_early_card_as_in_kt2_card(tmp_path, monkeypatch):
     assert len(cards) == 1
     assert 6 <= cards[0].t < 30 and cards[0].busy
     early_text = html_to_plain(cards[0].params["text"])
-    assert PENDING.format("Aviasales") in early_text
+    assert "Проверено 4 из 5 сервисов · поиск продолжается" in early_text
     assert money(PRICES["kupibilet"], "RUB") in early_text
     edits = card_edits(bot)
     assert len(edits) == 1 and edits[0].t >= 45
@@ -680,7 +685,7 @@ async def test_filters_leave_nothing_in_cache_no_line(tmp_path, monkeypatch):
     search = await run(bot, monkeypatch, PLAN, FakeCache(at=1), criteria=night)
 
     assert preview_shown(bot) == []
-    assert search.results is not None and len(cards_sent(bot)) == 1  # у живых сайтов время неизвестно — проходят
+    assert search.results is not None and len(final_cards(bot)) == 1  # у живых сайтов время неизвестно — проходят
     row = last_search_row(tmp_path)
     assert row["preview_seconds"] is None and row["preview_min_price"] is None
     assert_search_closed(bot)

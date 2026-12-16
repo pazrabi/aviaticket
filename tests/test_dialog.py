@@ -31,7 +31,7 @@ def test_dialog_one_way_success():
     rep = dialog.on_text(chat_id, "/start")
     assert len(rep) == 1
     assert rep[0].keyboard is not None
-    assert rep[0].keyboard[0][0] == ("🔎 Найти билет", "menu:go")
+    assert rep[0].keyboard[0][0] == ("Найти билеты", "menu:go")
 
     # 2. Нажатие «🔎 Найти билет»
     rep = dialog.on_callback(chat_id, "menu:go")
@@ -67,17 +67,18 @@ def test_dialog_one_way_success():
     assert len(rep) == 1
     assert session.step == Step.BAGGAGE
     assert session.return_date is None
-    assert "Багаж" in rep[0].text
+    assert "Любой багаж" in rep[0].text
 
-    # 7. Изменение пассажиров счётчиком: 1 -> 2
-    rep = dialog.on_callback(chat_id, f"pax:{d_id}:+")
+    # 7. Выбор двух пассажиров
+    rep = dialog.on_callback(chat_id, f"pax:{d_id}:2")
     assert len(rep) == 1
     assert rep[0].edit is True
     assert session.adults == 2
     assert session.step == Step.BAGGAGE
 
-    # 8. Выбор багажа «С багажом» -> запуск поиска SearchRequest
-    res = dialog.on_callback(chat_id, f"bag:{d_id}:with")
+    # 8. Выбор багажа и отдельная кнопка запуска поиска
+    dialog.on_callback(chat_id, f"bagopt:{d_id}:with")
+    res = dialog.on_callback(chat_id, f"search:{d_id}")
     assert len(res) == 1
     assert isinstance(res[0], SearchRequest)
     sr = res[0]
@@ -167,7 +168,7 @@ def test_dialog_cancel_on_each_step_and_command():
     d_id = dialog.sessions[chat_id].dialog_id
     rep = dialog.on_callback(chat_id, f"cancel:{d_id}")
     assert dialog.sessions[chat_id].step == Step.MENU
-    assert "Дешёвые авиабилеты" in rep[0].text
+    assert "Aviaticket" in rep[0].text
 
     # DEST
     dialog.on_callback(chat_id, "menu:go")
@@ -223,7 +224,7 @@ def test_dialog_cancel_on_each_step_and_command():
     dialog.on_text(chat_id, "MOW")
     rep = dialog.on_text(chat_id, "/cancel")
     assert dialog.sessions[chat_id].step == Step.MENU
-    assert "Дешёвые авиабилеты" in rep[0].text
+    assert "Aviaticket" in rep[0].text
 
 
 def test_dialog_input_errors_do_not_reset_step():
@@ -237,7 +238,6 @@ def test_dialog_input_errors_do_not_reset_step():
     # 1. Неизвестный город с подсказкой
     rep = dialog.on_text(chat_id, "алмати")
     assert dialog.sessions[chat_id].step == Step.ORIGIN
-    assert "⚠️" in rep[0].text
     assert "не знаю город" in rep[0].text
     assert rep[0].keyboard is not None
     # Подсказка для Алматы с callback sug:<d_id>:ALA
@@ -246,7 +246,7 @@ def test_dialog_input_errors_do_not_reset_step():
         for label, cb in row:
             if cb == f"sug:{d_id}:ALA":
                 sug_found = True
-                assert label == "Алматы"
+                assert label == "Алматы · KZ"
     assert sug_found
 
     # Клик по подсказке подставляет город и переводит на шаг DEST
@@ -258,7 +258,6 @@ def test_dialog_input_errors_do_not_reset_step():
     # 2. Одинаковые города: вылет ALA, прилёт тоже ALA
     rep = dialog.on_text(chat_id, "алматы")
     assert dialog.sessions[chat_id].step == Step.DEST
-    assert "⚠️" in rep[0].text
     assert "совпадают" in rep[0].text
 
     # Ввод корректного города назначения
@@ -269,7 +268,6 @@ def test_dialog_input_errors_do_not_reset_step():
     # 3. Дата в прошлом
     rep = dialog.on_text(chat_id, "20.10.2026")
     assert dialog.sessions[chat_id].step == Step.DATE
-    assert "⚠️" in rep[0].text
     assert "в прошлом" in rep[0].text
 
     # Корректная дата вылета
@@ -281,7 +279,6 @@ def test_dialog_input_errors_do_not_reset_step():
     # 4. Возврат раньше вылета (10.12 раньше 12.12)
     rep = dialog.on_text(chat_id, "10.12.2026")
     assert dialog.sessions[chat_id].step == Step.RETURN_DATE
-    assert "⚠️" in rep[0].text
     assert "раньше" in rep[0].text
 
     # Корректная дата возврата
@@ -300,15 +297,15 @@ def test_dialog_expired_button():
     # Чужой dialog_id
     rep = dialog.on_callback(chat_id, "bag:old_id:with")
     assert len(rep) == 1
-    assert rep[0].answer == "Диалог устарел, начните заново"
-    assert "Диалог устарел, начните заново" in rep[0].text
-    assert rep[0].keyboard == [[("🔎 Найти билет", "menu:go")]]
+    assert rep[0].answer == "Результаты устарели"
+    assert "Результаты устарели" in rep[0].text
+    assert rep[0].keyboard == [[("Найти билеты", "menu:go")]]
 
     # Нет сессии вовсе
     rep_no_sess = dialog.on_callback(99999, "bag:some_id:any")
     assert len(rep_no_sess) == 1
-    assert rep_no_sess[0].answer == "Диалог устарел, начните заново"
-    assert rep_no_sess[0].keyboard == [[("🔎 Найти билет", "menu:go")]]
+    assert rep_no_sess[0].answer == "Результаты устарели"
+    assert rep_no_sess[0].keyboard == [[("Найти билеты", "menu:go")]]
 
     # Кнопки главного меню работают всегда
     rep_menu = dialog.on_callback(99999, "menu:go")
@@ -316,7 +313,7 @@ def test_dialog_expired_button():
     rep_help = dialog.on_callback(99999, "menu:help")
     assert "/price" in rep_help[0].text
     rep_track = dialog.on_callback(99999, "menu:track")
-    assert rep_track[0].text == "Отслеживание недоступно"
+    assert rep_track[0].text == "Отслеживание недоступно."
 
 
 def test_dialog_all_callback_data_len_le_64(monkeypatch):
@@ -392,7 +389,7 @@ def test_dialog_ticket_number_flow():
     o1 = Offer("site1", 10000, airline="Airline1")
     o2 = Offer("site2", 12000, airline="Airline2")
     flat = [o1, o2]
-    store.put(chat_id, q, [SiteResult("site1", True, flat)], "any", flat)
+    store.put(chat_id, q, [SiteResult("site1", True, flat)], "any", flat, result_id="d107")
     dialog.sessions[chat_id] = Session(step=Step.DONE, dialog_id="d107")
 
     # 1. Корректный номер: карточка с деталями и кнопками
@@ -401,8 +398,8 @@ def test_dialog_ticket_number_flow():
     assert "site1" in rep[0].text
     assert "Airline1" in rep[0].text
     assert rep[0].keyboard == [
-        [("⬅️ К списку", "list:d107"), ("🔔 Следить за ценой", "track:d107")],
-        [("🔎 Новый поиск", "new:d107")],
+        [("К результатам", "list:d107")],
+        [("Следить за ценой маршрута", "track:d107")],
     ]
 
     # Кнопка «🔔 Следить за ценой»
@@ -424,21 +421,21 @@ def test_dialog_ticket_number_flow():
 
     # 2. Неверный номер (0, больше длины, отрицательный)
     rep0 = dialog.on_text(chat_id, "0")
-    assert rep0[0].text == "🤔 Нет варианта с таким номером. Доступно: 1–2"
+    assert rep0[0].text == "Этот вариант больше недоступен."
     rep3 = dialog.on_text(chat_id, "3")
-    assert rep3[0].text == "🤔 Нет варианта с таким номером. Доступно: 1–2"
+    assert rep3[0].text == "Этот вариант больше недоступен."
     rep_neg = dialog.on_text(chat_id, "-1")
-    assert rep_neg[0].text == "🤔 Нет варианта с таким номером. Доступно: 1–2"
+    assert rep_neg[0].text == "Этот вариант больше недоступен."
 
     # Не число при наличии snapshot
     rep_abc = dialog.on_text(chat_id, "какой-то текст")
-    assert rep_abc[0].text == "🤔 Нет варианта с таким номером. Доступно: 1–2"
+    assert "Напишите города и дату" in rep_abc[0].text
 
     # 3. Snapshot отсутствует или истёк
     empty_chat = 108
     rep_exp = dialog.on_text(empty_chat, "1")
-    assert "Результаты поиска устарели, начните новый поиск" in rep_exp[0].text
-    assert rep_exp[0].keyboard == [[("🔎 Найти билет", "menu:go")]]
+    assert "Результаты устарели" in rep_exp[0].text
+    assert rep_exp[0].keyboard == [[("Найти билеты", "menu:go")]]
 
 
 def test_dialog_number_on_step_is_not_offer_number():
@@ -459,7 +456,6 @@ def test_dialog_number_on_step_is_not_offer_number():
     # Пользователь отправляет «1» на шаге ORIGIN
     rep = dialog.on_text(chat_id, "1")
     assert dialog.sessions[chat_id].step == Step.ORIGIN
-    assert "⚠️" in rep[0].text
     assert "site1" not in rep[0].text  # не показал карточку билета
 
     # Доходим до шага DATE
@@ -470,5 +466,4 @@ def test_dialog_number_on_step_is_not_offer_number():
     # Пользователь отправляет «1» на шаге DATE
     rep = dialog.on_text(chat_id, "1")
     assert dialog.sessions[chat_id].step == Step.DATE
-    assert "⚠️" in rep[0].text
     assert "site1" not in rep[0].text

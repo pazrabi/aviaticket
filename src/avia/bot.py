@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from html import escape
 import inspect
 import logging
 import math
 import secrets
+import statistics
 from pathlib import Path
 import shutil
 import time
@@ -29,6 +30,7 @@ from .card_early import (
 )
 from .chat_state import open_chat_state
 from .config import Settings, load_settings
+from .criteria import SearchCriteria
 from .deep_cache import DeepCache
 from .fresh_cache import FreshCache
 from .dialog import (
@@ -49,8 +51,6 @@ from .formatting import (
     build_compact_report,
     build_report,
     date_ru,
-    format_details,
-    is_unavailable,
     money,
 )
 from .guard import friendly_error
@@ -62,6 +62,7 @@ from .parsing import city_name
 from .phones import PhoneRegistry
 from .pipeline import search
 from .scheduler import Scheduler
+from .search_outage import log_search_unavailable, search_unavailable
 from .statedb import db_path, db_single_enabled
 from .store import ResultStore
 from .subscriptions import NotifyRules, SubscriptionStore
@@ -125,6 +126,7 @@ async def _search_call(fn: Any, *args: Any, **kwargs: Any) -> Any:
             kwargs.pop("deep", None)
             kwargs.pop("fresh_cache", None)
             kwargs.pop("fresh_max_age", None)
+            kwargs.pop("search_id", None)
             return await fn(*args, **kwargs)
 
 
@@ -140,15 +142,21 @@ class WaitMessageUpdater:
         header: str,
         footer: str,
         min_interval: float = 1.5,
+        currency: str = "RUB",
+        criteria: SearchCriteria | None = None,
+        baggage_mode: str = "any",
     ) -> None:
         self.bot = bot
         self.chat_id = chat_id
         self.message_id = message_id
         self.sites = sites
         self.header = header
+        self.currency = currency
+        self.criteria = criteria or SearchCriteria()
+        self.baggage_mode = baggage_mode
         self.footer = footer
         self.min_interval = min_interval
-        self.site_status: dict[str, str] = {s.name: f"⏳ {escape(s.name)}" for s in sites}
+        self.site_names = {site.name for site in sites}
         self.results_by_site: dict[str, SiteResult] = {}
         self.preview_line: str | None = None  # П32: строка кэша Aviasales под шапкой; None — строки нет
         self.last_edit_time: float = float("-inf")
@@ -158,33 +166,26 @@ class WaitMessageUpdater:
 
     def _render(self) -> str:
         lines = [self.header]
+        completed = sum(result.ok for result in self.results_by_site.values())
+        total = len(self.site_names | self.results_by_site.keys())
+        if total:
+            status = f"Проверено {completed} из {total} сервисов"
+            filtered, _ = apply_criteria(list(self.results_by_site.values()), self.criteria)
+            matches, _ = filter_by_baggage(filtered, self.baggage_mode)
+            offers = [offer for result in matches if result.ok
+                      for offer in result.offers if offer.currency == self.currency]
+            if offers:
+                status += f" · пока от {money(min(offer.price for offer in offers), self.currency)}"
+            lines.append(status)
+        if not total:
+            lines.append(self.footer)
         if self.preview_line:
             lines.append(self.preview_line)
-        lines.append("")
-        if self.site_status:
-            ordered = sorted(self.sites, key=lambda s: self.site_status.get(s.name, "").startswith("💤"))
-            for s in ordered:
-                st = self.site_status.get(s.name, f"⏳ {escape(s.name)}")
-                lines.append(st)
-            for name, st in self.site_status.items():
-                if not any(s.name == name for s in self.sites):
-                    lines.append(st)
-            lines.append("")
-        lines.append(self.footer)
         return "\n".join(lines)
 
     async def on_site_done(self, res: SiteResult) -> None:
         async with self._lock:
             self.results_by_site[res.site] = res
-            if res.ok and res.offers:
-                min_offer = min(res.offers, key=lambda o: o.price)
-                self.site_status[res.site] = f"✅ {escape(res.site)} · от {money(min_offer.price, min_offer.currency)}"
-            elif is_unavailable(res):
-                self.site_status[res.site] = f"💤 {escape(res.site)} · пока недоступен"
-            else:
-                err = res.error or "не ответил"
-                self.site_status[res.site] = f"⚠️ {escape(res.site)} · {escape(err)}"
-
             if not self.closed:
                 now = time.monotonic()
                 if self.last_edit_time == float("-inf") or (now - self.last_edit_time >= self.min_interval):
@@ -365,6 +366,8 @@ class Bot:
         if retries is None:
             retries = 0 if method in TG_NO_RETRY_METHODS else TG_MAX_RETRIES
         payload = {k: v for k, v in params.items() if v is not None}
+        if method in {"sendMessage", "editMessageText"}:
+            payload["link_preview_options"] = {"is_disabled": True}
         url = self._api_url(method)
         for attempt in range(retries + 1):
             r = await self.http.post(url, json=payload)
@@ -391,7 +394,6 @@ class Bot:
                 "chat_id": chat_id,
                 "text": chunk,
                 "parse_mode": "HTML",
-                "disable_web_page_preview": True,
             }
             if i == len(chunks) - 1 and reply_markup is not None:
                 params["reply_markup"] = reply_markup
@@ -463,110 +465,78 @@ class Bot:
                 await self._handle_history_request(chat_id, item)
 
     async def _handle_history_request(self, chat_id: int, req: HistoryRequest) -> None:
+        q = req.query
+        route = f"{escape(city_name(q.origin))} → {escape(city_name(q.destination))}"
+        dates = date_ru(q.depart)
+        if q.return_date:
+            dates += f" – {date_ru(q.return_date)}"
+        lines = ["📊 <b>История цен</b>", f"{route} · {dates} · {q.adults} пасс."]
         try:
-            q = req.query
-            if self.history is None:
-                await self.send(chat_id, "Пока мало данных по этому маршруту, загляните позже")
-                return
-
-            def _load_data_and_render():
-                stats = self.history.route_stats(q)
-                series = self.history.route_series(q)
-                site_stats = self.history.cheapest_site_stats(q)
-
-                curve = None
-                try:
-                    curve = self.history.price_curve()
-                except Exception:
-                    curve = None
-
-                adv = None
-                try:
-                    dep_d = q.depart
-                    if isinstance(dep_d, datetime):
-                        dep_d = dep_d.date()
-                    elif isinstance(dep_d, str):
-                        try:
-                            dep_d = date.fromisoformat(dep_d.strip())
-                        except Exception:
-                            dep_d = None
-                    d = (dep_d - date.today()).days if dep_d is not None else None
-                    adv = advice.build_advice(stats, d, curve=curve)
-                    if adv is not None and self.s.forecast_enabled and self.history:
-                        try:
-                            prob = forecast.predict_drop_prob(self.history, q, stats, self.s.forecast_dir)
-                            if prob is not None:
-                                adv.model_prob = prob
-                        except Exception:
-                            log.exception("ошибка прогноза модели")
-                except Exception:
-                    adv = None
-
-                orig = city_name(q.origin)
-                dest = city_name(q.destination)
-
-                def _fmt_date(d: Any) -> str:
-                    if isinstance(d, (date, datetime)):
-                        return d.strftime("%d.%m")
-                    if isinstance(d, str):
-                        try:
-                            return date.fromisoformat(d.strip()).strftime("%d.%m")
-                        except Exception:
-                            return d
-                    return str(d)
-
-                d_str = _fmt_date(q.depart)
-                if q.return_date:
-                    r_str = _fmt_date(q.return_date)
-                    date_title = f"{d_str}–{r_str}"
-                else:
-                    date_title = d_str
-                title = f"{orig} → {dest}, {date_title}"
-
-                median = stats["median"] if stats else None
-                now_price = stats["last_price"] if stats else None
-
-                png = None
-                if _history_is_enough(series):
-                    png = charts.render_price_chart(series, median, title, now_price=now_price)
-                return stats, series, site_stats, png, adv
-
-            stats, series, site_stats, png, adv = await asyncio.to_thread(_load_data_and_render)
-
-            lines = ["📊 <b>История цены</b>"]
-            sum_lines = analytics.summary_lines(stats, site_stats)
-            if sum_lines:
-                lines.extend(sum_lines)
-
-            adv_lines = advice.format_advice(adv) if adv else []
-            if adv_lines:
-                lines.append("")
-                lines.extend(adv_lines)
-
-            caption = "\n".join(lines)
-            if len(caption) > 1024:
-                if adv_lines and len(adv_lines) >= 3 and adv_lines[-1] in lines:
-                    lines.remove(adv_lines[-1])
-                    caption = "\n".join(lines)
-                if len(caption) > 1024:
-                    caption = caption[:1024]
-
-            if png is not None:
-                await self.send_photo(chat_id, png, caption=caption)
-            elif stats is not None or series:
-                note = (
-                    "Истории по этому билету пока мало: график появится, когда накопятся замеры "
-                    "за несколько дней. Включите «🔔 Следить за ценой», и бот будет их собирать."
-                )
-                if _history_is_enough(series):
-                    await self.send(chat_id, caption)
-                else:
-                    await self.send(chat_id, "📊 <b>История цены</b>\n" + note)
+            subscription = None
+            if req.subscription_id is not None and self.subs is not None:
+                subscription = await asyncio.to_thread(self.subs.get, req.subscription_id)
+                if subscription is None or subscription.chat_id != chat_id:
+                    return
+            if subscription:
+                conditions = subscription.criteria.describe()
+                if subscription.baggage_mode != "any":
+                    conditions.insert(0, "с багажом" if subscription.baggage_mode == "with" else "без багажа")
+                if conditions:
+                    lines.append(escape(" · ".join(conditions)))
             else:
-                await self.send(chat_id, "Пока мало данных по этому маршруту, загляните позже")
+                lines.append("Минимальные цены по маршруту без фильтров")
+            lines.append("Последние 30 дней")
+
+            def load_history():
+                if subscription and self.subs:
+                    observations = self.subs.price_series(subscription.id, time.time() - 30 * 86400)
+                elif self.history:
+                    observations = self.history.route_series(q)
+                else:
+                    observations = []
+                if not observations:
+                    return observations, None, None
+                median = round(statistics.median(price for _, price in observations))
+                chart = None
+                if _history_is_enough(observations):
+                    title = f"{city_name(q.origin)} → {city_name(q.destination)}, {dates}"
+                    chart = charts.render_price_chart(observations, median, title, now_price=observations[-1][1])
+                return observations, median, chart
+
+            observations, median, chart = await asyncio.to_thread(load_history)
+            lines.append("")
+            if observations:
+                prices = [price for _, price in observations]
+                lines.extend([
+                    f"Последняя <b>{money(prices[-1], q.currency)}</b>",
+                    f"Минимум {money(min(prices), q.currency)}",
+                    f"Типичная цена {money(median, q.currency)}",
+                ])
+                if chart is None:
+                    lines.extend(["", "Последние замеры (UTC)"])
+                    for observed_at, price in observations[-3:]:
+                        observed = datetime.fromtimestamp(observed_at, timezone.utc).strftime("%d.%m %H:%M")
+                        lines.append(f"{observed} · {money(price, q.currency)}")
+                    lines.append("График появится, когда накопятся замеры.")
+            else:
+                lines.append("Пока нет замеров за этот период.")
+            if len(observations) >= 10:
+                values = [price for _, price in observations]
+                percentile = 100 * sum(price >= values[-1] for price in values) / len(values)
+                report = advice.build_advice(
+                    {"samples": len(values), "percentile_of_last": percentile},
+                    (q.depart - date.today()).days,
+                )
+                if report and report.verdict != "neutral":
+                    lines.extend(["", *advice.format_advice(report)[:2]])
+            caption = "\n".join(lines)
+            if chart is not None:
+                await self.send_photo(chat_id, chart, caption=caption)
+            else:
+                await self.send(chat_id, caption)
         except Exception:
             log.exception("history chart failed")
-            await self.send(chat_id, "Не удалось построить график")
+            await self.send(chat_id, "Не удалось открыть историю цен. Попробуйте позже.")
 
     def _search_budget_wait(self, chat_id: int, now: float | None = None) -> float:
         """Секунды до свободного места в часовом бюджете поисков бота; 0 — искать можно.
@@ -683,13 +653,8 @@ class Bot:
                 f"🔍 <b>Ищу билеты</b>\n"
                 f"{escape(city_name(q.origin))} → {escape(city_name(q.destination))}, {date_ru(q.depart)}"
             )
-            footer = "<i>Опрашиваю сервисы, обычно до 30 секунд…</i>"
-            lines = [header, ""]
-            if enabled_sites:
-                lines.extend(f"⏳ {escape(s.name)}" for s in enabled_sites)
-                lines.append("")
-            lines.append(footer)
-            initial_wait_text = "\n".join(lines)
+            footer = "Сравниваю цены на сайтах продавцов…"
+            initial_wait_text = f"{header}\n{footer}"
 
             wait_msg = await self.send(chat_id, initial_wait_text)
             if isinstance(wait_msg, dict):
@@ -702,6 +667,9 @@ class Bot:
                 sites=enabled_sites,
                 header=header,
                 footer=footer,
+                currency=q.currency,
+                criteria=req.criteria,
+                baggage_mode=req.baggage_mode,
             )
 
             watch: SiteWatch | None = None
@@ -715,6 +683,7 @@ class Bot:
 
             self._active_searches += 1
             t_search0 = time.monotonic()
+            search_id = secrets.token_hex(4)
             t_loop0 = asyncio.get_running_loop().time()  # ранняя карточка: таймауты asyncio идут по часам цикла
             timed_out = False
             search_task: asyncio.Task | None = None
@@ -727,13 +696,14 @@ class Bot:
                         q,
                         self.s,
                         priority=0,
+                        search_id=search_id,
                         samples_dir=self.s.storage_dir / "samples",
                         on_site_done=updater.on_site_done if watch is None else watch.on_site_done,
-                        fresh_cache=getattr(self, "fresh_cache", None),
+                        fresh_cache=None if req.refresh else getattr(self, "fresh_cache", None),
                         fresh_max_age=float(getattr(self.s, "fresh_max_age_seconds", 600.0)),
                     )
                 )
-                if preview_enabled(self.s):
+                if not req.refresh and preview_enabled(self.s):
                     preview_task = asyncio.create_task(
                         run_preview(updater, q, req.criteria, self.s, t_search0, chat_id)
                     )
@@ -810,16 +780,29 @@ class Bot:
                 log.exception("история цен недоступна")
             view = await self._compact_view(req, results)
             if early is None:
-                session = self._card_session(chat_id, req)
-                reply_markup = to_reply_markup(compact_keyboard(session.dialog_id, has_more=view.has_more))
-                await self._send_chunks(chat_id, view.chunks, reply_markup)
+                result_id = self._card_session(chat_id, req).dialog_id
+                self._put_view(chat_id, req, view, result_id)
+                reply_markup = self._compact_markup(result_id, view, req)
+                if len(view.chunks) == 1 and await self._edit_card(
+                    chat_id, wait_msg_id, view.chunks[0], reply_markup,
+                ):
+                    wait_msg_id = None
+                else:
+                    await self._send_chunks(chat_id, view.chunks, reply_markup)
+                if search_unavailable(results):
+                    log_search_unavailable(q, results, search_id, "live")
             else:
+                self._put_view(chat_id, req, view, early.dialog_id)
                 await self._finish_early_card(chat_id, early, view)
-            self._put_view(chat_id, req, view)
         except Exception as e:
             keep_charge = False
             log.exception("search failed")
-            await self.send(chat_id, f"⚠️ {escape(friendly_error(e))}")
+            result_id = secrets.token_hex(6)
+            self.store.remember_query(chat_id, result_id, q, req.baggage_mode, req.criteria)
+            await self.send(
+                chat_id, f"⚠️ {escape(friendly_error(e))}",
+                reply_markup=to_reply_markup(compact_keyboard(result_id, has_more=False, empty=True)),
+            )
         finally:
             if charged_at is not None and not keep_charge:
                 self._refund_search(chat_id, charged_at)
@@ -880,25 +863,26 @@ class Bot:
         return CompactView(chunks, flat, pool, filtered, dropped_criteria, dropped_baggage)
 
     def _card_session(self, chat_id: int, req: SearchRequest) -> Session:
-        """Диалог карточки: шаг DONE (сессии нет или без id — новая), кнопки карточки — по её dialog_id."""
         q = req.query
         session = self.dialog.sessions.get(chat_id)
-        if session is None or not session.dialog_id:
-            session = Session(
-                step=Step.DONE,
-                origin=q.origin,
-                destination=q.destination,
-                depart=q.depart,
-                return_date=q.return_date,
-                adults=q.adults,
-                baggage_mode=req.baggage_mode,
-                criteria=req.criteria,
-                dialog_id=secrets.token_hex(2),
-            )
-            self.dialog.sessions[chat_id] = session
-        else:
+        if session is not None and session.step == Step.SEARCHING:
             session.step = Step.DONE
-        return session
+            return session
+        result_session = Session(step=Step.DONE, origin=q.origin, destination=q.destination,
+                                 depart=q.depart, return_date=q.return_date, adults=q.adults,
+                                 baggage_mode=req.baggage_mode, criteria=req.criteria,
+                                 dialog_id=secrets.token_hex(6), currency=q.currency)
+        if session is None or session.step in {Step.MENU, Step.DONE}:
+            self.dialog.sessions[chat_id] = result_session
+        return result_session
+
+    def _compact_markup(self, result_id: str, view: CompactView, req: SearchRequest | None = None) -> dict:
+        rows = compact_keyboard(
+            result_id, has_more=view.has_more, offers=view.flat, empty=not view.pool,
+            dropped_baggage=view.dropped_baggage, dropped_criteria=view.dropped_criteria,
+            direct_only=req is not None and req.criteria.max_transfers == 0,
+        )
+        return to_reply_markup(rows) or {}
 
     async def _send_chunks(self, chat_id: int, chunks: list[str], reply_markup: dict | None) -> None:
         """Части карточки по порядку; клавиатура — на последней."""
@@ -906,7 +890,7 @@ class Bot:
             rm = reply_markup if i == len(chunks) - 1 else None
             await self.send(chat_id, chunk, reply_markup=rm)
 
-    def _put_view(self, chat_id: int, req: SearchRequest, view: CompactView) -> None:
+    def _put_view(self, chat_id: int, req: SearchRequest, view: CompactView, result_id: str) -> None:
         """Снимок выдачи для кнопок и номеров билетов — по той выдаче, что в карточке."""
         self.store.put(
             chat_id,
@@ -918,6 +902,7 @@ class Bot:
             pool=view.pool,
             shown=len(view.flat),
             view="compact",
+            result_id=result_id,
             dropped_baggage=view.dropped_baggage,
             dropped_criteria=view.dropped_criteria,
         )
@@ -959,7 +944,7 @@ class Bot:
         return None
 
     async def _send_early_card(
-        self, chat_id: int, req: SearchRequest, watch: SiteWatch, t_search0: float
+        self, chat_id: int, req: SearchRequest, watch: SiteWatch, t_search0: float,
     ) -> EarlyCard | None:
         """Ранняя карточка по ответившим сайтам; None — показать нечего (после фильтров пусто) или не влезла."""
         # момент «пора», до сборки и отправки — как total_seconds без флага: снят до сборки полной карточки
@@ -976,7 +961,11 @@ class Bot:
                      chat_id, len(view.pool), len(view.chunks))
             return None
         session = self._card_session(chat_id, req)
-        reply_markup = to_reply_markup(compact_keyboard(session.dialog_id, has_more=view.has_more))
+        reply_markup = self._compact_markup(session.dialog_id, view, req)
+        try:
+            self._put_view(chat_id, req, view, session.dialog_id)
+        except Exception:
+            log.exception("Не удалось сохранить предварительные результаты")
         sent = await self.send(chat_id, view.chunks[0], reply_markup=reply_markup)
         # карточка у человека: дальше ничто не должно вернуть None, иначе в конце уйдёт вторая карточка
         card = EarlyCard(
@@ -986,10 +975,6 @@ class Bot:
             sites_ok=sites_with_prices(results),
             min_price=min_price(view.filtered),
         )
-        try:
-            self._put_view(chat_id, req, view)
-        except Exception:
-            log.exception("снимок ранней карточки не сохранён, chat_id=%s: кнопки заработают с полной", chat_id)
         log.info("ранняя карточка, chat_id=%s: %.1f с, сайтов с ценами %d", chat_id, seconds, card.sites_ok)
         return card
 
@@ -1000,7 +985,7 @@ class Bot:
         """
         if not view.chunks:
             return
-        reply_markup = to_reply_markup(compact_keyboard(early.dialog_id, has_more=view.has_more))
+        reply_markup = self._compact_markup(early.dialog_id, view)
         if await self._edit_card(chat_id, early.message_id, view.chunks[0], reply_markup):
             await self._send_chunks(chat_id, view.chunks[1:], None)
             return
@@ -1015,19 +1000,18 @@ class Bot:
             "message_id": message_id,
             "text": text,
             "parse_mode": "HTML",
-            "disable_web_page_preview": True,
             "reply_markup": reply_markup,
         }
         try:
             try:
-                await self.call("editMessageText", **params)
+                await self.call("editMessageText", retries=0, **params)
             except RuntimeError as e:
                 if "can't parse entities" not in str(e):
                     raise
                 # как в send: разметка сломана (текст сайта) — лучше без форматирования, чем старая карточка
                 log.warning("telegram отверг HTML правки карточки, правлю текстом: %s", e)
                 plain = {k: v for k, v in params.items() if k != "parse_mode"}
-                await self.call("editMessageText", **{**plain, "text": html_to_plain(text)})
+                await self.call("editMessageText", retries=0, **{**plain, "text": html_to_plain(text)})
         except Exception as e:
             if "not modified" in str(e).lower():
                 log.info("ранняя карточка уже такая, правка не нужна, chat_id=%s", chat_id)
@@ -1040,11 +1024,6 @@ class Bot:
         q = req.query
         baggage_mode = req.baggage_mode
         criteria = req.criteria
-        snap = req.snapshot or self.store.get(chat_id)
-        if snap is None:
-            await self.send(chat_id, "Сначала запустите обычный поиск")
-            return
-
         # 1. Проверяем кеш полной выдачи
         cached = self.deep_cache.get(q)
         if cached is not None:
@@ -1057,26 +1036,10 @@ class Bot:
                 filtered,
                 baggage_mode=baggage_mode,
                 dropped=dropped_baggage,
-                title=f"🔬 Глубокий поиск: полная выдача\n<i>из кеша, возраст {age_min} мин</i>",
+                title=f"Все варианты\n<i>из кеша, возраст {age_min} мин</i>",
             )
-            session = self.dialog.sessions.get(chat_id)
-            if session is None or not session.dialog_id:
-                session = Session(
-                    step=Step.DONE,
-                    origin=q.origin,
-                    destination=q.destination,
-                    depart=q.depart,
-                    return_date=q.return_date,
-                    adults=q.adults,
-                    baggage_mode=baggage_mode,
-                    criteria=criteria,
-                    dialog_id=secrets.token_hex(2),
-                )
-                self.dialog.sessions[chat_id] = session
-            else:
-                session.step = Step.DONE
-
-            kb = full_keyboard(session.dialog_id)
+            result_id = secrets.token_hex(6)
+            kb = full_keyboard(result_id)
             reply_markup = to_reply_markup(kb)
             for i, chunk in enumerate(chunks):
                 rm = reply_markup if i == len(chunks) - 1 else None
@@ -1092,6 +1055,7 @@ class Bot:
                 pool=full_flat,
                 shown=len(full_flat),
                 view="full",
+                result_id=result_id,
                 dropped_baggage=dropped_baggage,
                 dropped_criteria=dropped_criteria,
             )
@@ -1149,10 +1113,14 @@ class Bot:
                 sites=enabled_sites,
                 header=header,
                 footer=footer,
+                currency=q.currency,
+                criteria=req.criteria,
+                baggage_mode=req.baggage_mode,
             )
 
             self._active_searches += 1
             t_search0 = time.monotonic()
+            search_id = secrets.token_hex(4)
             timed_out = False
             search_task: asyncio.Task | None = None
             try:
@@ -1162,6 +1130,7 @@ class Bot:
                         q,
                         self.s,
                         priority=0,
+                        search_id=search_id,
                         deep=True,
                         samples_dir=self.s.storage_dir / "samples",
                         on_site_done=updater.on_site_done,
@@ -1246,31 +1215,18 @@ class Bot:
                 filtered,
                 baggage_mode=baggage_mode,
                 dropped=dropped_baggage,
-                title="🔬 Глубокий поиск: полная выдача",
+                title="Все варианты",
             )
 
-            session = self.dialog.sessions.get(chat_id)
-            if session is None or not session.dialog_id:
-                session = Session(
-                    step=Step.DONE,
-                    origin=q.origin,
-                    destination=q.destination,
-                    depart=q.depart,
-                    return_date=q.return_date,
-                    adults=q.adults,
-                    baggage_mode=baggage_mode,
-                    criteria=criteria,
-                    dialog_id=secrets.token_hex(2),
-                )
-                self.dialog.sessions[chat_id] = session
-            else:
-                session.step = Step.DONE
-
-            kb = full_keyboard(session.dialog_id)
+            result_id = secrets.token_hex(6)
+            kb = full_keyboard(result_id)
             reply_markup = to_reply_markup(kb)
             for i, chunk in enumerate(chunks):
                 rm = reply_markup if i == len(chunks) - 1 else None
                 await self.send(chat_id, chunk, reply_markup=rm)
+
+            if search_unavailable(results):
+                log_search_unavailable(q, results, search_id, "deep")
 
             self.store.put(
                 chat_id,
@@ -1282,6 +1238,7 @@ class Bot:
                 pool=full_flat,
                 shown=len(full_flat),
                 view="full",
+                result_id=result_id,
                 dropped_baggage=dropped_baggage,
                 dropped_criteria=dropped_criteria,
             )
@@ -1735,7 +1692,6 @@ class Bot:
                     message_id=message_id,
                     text=text,
                     parse_mode="HTML",
-                    disable_web_page_preview=True,
                     reply_markup=reply_markup,
                 )
             except Exception as e:

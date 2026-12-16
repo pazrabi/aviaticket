@@ -149,9 +149,7 @@ def test_trial_site_excluded_from_subscription_notifications(tmp_path):
     assert len(notifications) == 1
     # Уведомление отправлено с предложением live-сайта (2 500 ₽), а не trial-сайта (1 000 ₽)
     msg_text = notifications[0][1]
-    assert "live_site" in msg_text
-    assert "trial_site" not in msg_text
-    assert "500" in msg_text
+    assert "2\xa0500" in msg_text
     assert "1 000" not in msg_text and "1\xa0000" not in msg_text
 
 

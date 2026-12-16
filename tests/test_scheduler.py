@@ -132,10 +132,8 @@ async def test_second_pass_on_price_drop_notifies_with_reason(store, clock, toda
 
     chat_id, text, markup = sent_notifications[0]
     assert chat_id == 101
-    assert "🔔 <b>Цена изменилась</b>" in text
-    assert "Причина:" in text
-    assert "новый минимум" in text
-    assert "упала на 2000 ₽ (20%)" in text
+    assert text.splitlines()[0] == "📉 <b>Цена снизилась на 2 000 ₽ (−20%)</b>"
+    assert text.splitlines()[1] == "<b>8 000 ₽</b> · Самара → Ереван"
 
     sub_after = store.get(sub.id)
     assert sub_after is not None
@@ -484,36 +482,16 @@ def test_build_notification_text_and_markup():
     text = build_notification(sub, offer, reasons)
     lines = text.split("\n")
 
-    assert lines[0] == "🔔 <b>Цена изменилась</b>"
-    assert lines[1] == "✈️ <b>Самара → Ереван</b>"
-    assert lines[2] == "📅 1 дек – 4 дек  ·  👤 2"
-    assert lines[4] == "📈 Причина: новый минимум; упала на 2000 ₽ (12%)"
-    assert "15 000 ₽" in text.replace("\xa0", " ")
-    assert "<i>Туту</i>" in text
-    assert '<a href="https://avia.tutu.ru/offer/123?foo=1&amp;bar=2">купить билет</a>' in text
-    assert "Озон" not in text
-    assert "пересадки: только прямые, вылет: утром" in lines[-1]
+    assert lines[0] == "📉 <b>Цена снизилась на 2 000 ₽ (−12%)</b>"
+    assert lines[1] == "<b>15 000 ₽</b> · Самара → Ереван"
+    assert lines[2] == "1 дек – 4 дек · туда и обратно · 2 пасс."
+    assert lines[3] == "с багажом · пересадки: только прямые · вылет: утром"
     assert len(text) <= 4096
 
-    # Разметка
-    markup = build_notification_markup(sub)
-    assert "inline_keyboard" in markup
-    assert len(markup["inline_keyboard"]) == 3
-
-    r1, r2, r3 = markup["inline_keyboard"]
-    assert r1[0]["text"] == "🎯 Порог цены"
-    assert r1[0]["callback_data"] == "thr:42"
-    assert r1[1]["text"] == "🔕 Отписаться"
-    assert r1[1]["callback_data"] == "unsub:42"
-    assert r2[0]["text"] == "📊 История"
-    assert r2[0]["callback_data"] == "hist:sub:42"
-    assert r3[0]["text"] == "🔎 Новый поиск"
-    assert r3[0]["callback_data"] == "menu:go"
-
-    for row in markup["inline_keyboard"]:
-        for btn in row:
-            assert len(btn["callback_data"].encode("utf-8")) <= 64
-
+    action, tools = build_notification_markup(sub, offer)["inline_keyboard"]
+    assert action == [{"text": "К билету", "url": offer.url}]
+    assert {button["callback_data"] for button in tools} == {"sub:42", "hist:sub:42"}
+    assert all(len(button["callback_data"].encode()) <= 64 for button in tools)
 
 def test_build_notification_one_way_and_non_direct_and_no_criteria():
     """Тест build_notification для билета в одну сторону, непрямой ссылки и без критериев."""
@@ -542,13 +520,13 @@ def test_build_notification_one_way_and_non_direct_and_no_criteria():
     text = build_notification(sub, offer, ["на 15% ниже обычного"])
     lines = text.split("\n")
 
-    assert lines[1] == "✈️ <b>Санкт-Петербург → Москва</b>"
-    assert lines[2] == "📅 10 дек  ·  👤 1"
-    assert lines[4] == "📈 Причина: на 15% ниже обычного"
-    assert '<a href="https://travel.yandex.ru/avia/search">открыть выдачу сайта</a>' in text
-    # Без критериев строки Фильтры нет
-    assert not any(l.startswith("Фильтры:") for l in lines)
-
+    assert lines == [
+        "💡 <b>Цена на 15% ниже обычной</b>",
+        "<b>3 500 ₽</b> · Санкт-Петербург → Москва",
+        "10 дек · в одну сторону · 1 пасс.",
+    ]
+    action = build_notification_markup(sub, offer)["inline_keyboard"][0]
+    assert action == [{"text": "Результаты · Яндекс Путешествия", "url": offer.url}]
 
 def test_build_notification_escaping_and_length():
     """Экранирование спецсимволов HTML и ограничение длины 4096."""
@@ -563,6 +541,7 @@ def test_build_notification_escaping_and_length():
     offer = Offer(
         site="site<1>",
         price=1000,
+        baggage="багаж <1> & <2>",
         url="https://test.com/link?a=1&b=2",
     )
     reasons = ["причина <1> & <2>"]
@@ -570,13 +549,10 @@ def test_build_notification_escaping_and_length():
 
     assert "&lt;FOO&gt;" in text
     assert "BAR&amp;BAZ" in text
-    assert "site&lt;1&gt;" in text
-    assert "причина &lt;1&gt; &amp; &lt;2&gt;" in text
-    assert "a=1&amp;b=2" in text
+    assert "багаж &lt;1&gt; &amp; &lt;2&gt;" in text
 
     # Очень длинные причины
-    huge_reasons = ["очень длинная причина " * 300]
-    long_text = build_notification(sub, offer, huge_reasons)
+    long_text = build_notification(sub, offer, reasons, extra_lines=["дополнительный текст " * 300])
     assert len(long_text) <= 4096
 
 

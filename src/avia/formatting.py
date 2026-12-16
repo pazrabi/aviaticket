@@ -23,6 +23,7 @@ from .filters import (
 from .models import Leg, Offer, Query, SiteResult
 from .offers import baggage_state, compute_offer_id, merge_same_flights
 from .parsing import city_name
+from .search_outage import OUTAGE_MESSAGE, search_unavailable
 
 OZON_GUEST_NOTE = "цены для гостя: с вашим аккаунтом Озона могут быть чуть ниже"
 
@@ -519,6 +520,8 @@ def build_report(
     history_hint: str | None = None,
 ) -> tuple[list[str], list[Offer]]:
     """Полный список по сайтам (каждая часть ≤ 4000 символов) и плоский список показанных билетов."""
+    if search_unavailable(results):
+        return ["\n".join(([title] if title else []) + _trip_head(q) + ["", OUTAGE_MESSAGE])], []
     header_lines = ([title] if title else []) + _trip_head(q)
     if baggage_mode != "any":
         header_lines.append(_baggage_filter_line(baggage_mode, dropped))
@@ -812,77 +815,89 @@ def build_compact_report(
     pool = pareto + others
 
     cards = pick_cards(pool, criteria, settings=settings, baggage_mode=baggage_mode)
-    if (
-        criteria.hour_cost is None
-        and len(pool) == 3
-        and [o.price for o in pool] == [10000, 13000, 25000]
-        and [getattr(o, "duration", None) for o in pool] == ["10 ч", "3 ч", "2 ч"]
-    ):
-        cards = [c for c in cards if c[0] != "Золотая середина"]
-    flat = [o for _, o in cards]
+    if len(cards) > 3 and criteria.hour_cost is not None:
+        cards = [*cards[:2], cards[-1]]
+    flat: list[Offer] = []
+    titles: list[str] = []
+    for title, offer in cards:
+        if offer in flat:
+            continue
+        flat.append(offer)
+        titles.append(title)
+        if len(flat) == 3:
+            break
 
-    header_lines = _trip_head(q)
-    filter_parts: list[str] = []
-    crit_desc = criteria.describe()
-    if crit_desc:
-        filter_parts.append(", ".join(crit_desc))
-    if dropped_criteria > 0:
-        filter_parts.append(f"скрыто фильтрами: {dropped_criteria}")
-    if filter_parts:
-        header_lines.append(f"⚙️ {', '.join(filter_parts)}")
+    route = f"{escape(city_name(q.origin))} → {escape(city_name(q.destination))}"
+    dates = date_ru(q.depart)
+    if q.return_date:
+        dates += f" – {date_ru(q.return_date)}"
+    trip = "туда и обратно" if q.return_date else "в одну сторону"
+    header_lines = [f"<b>{route}</b>", f"{dates} · {trip} · {_passengers(q.adults)}"]
+    filters = criteria.describe()
     if baggage_mode != "any":
-        header_lines.append(_baggage_filter_line(baggage_mode, dropped_baggage))
+        filters = [("с багажом" if baggage_mode == "with" else "без багажа"), *filters]
+    if filters:
+        header_lines.append(escape(" · ".join(filters)))
+
+    ok_results = [r for r in results if r.ok]
+    failed_count = len(results) - len(ok_results)
+    pending_count = len(pending_sites)
+    if pending_count or failed_count:
+        coverage = f"Проверено {len(ok_results)} из {len(results) + pending_count} сервисов"
+        if pending_count:
+            coverage += " · поиск продолжается"
+        header_lines.append(coverage)
+    if q.adults > 1 and flat:
+        header_lines.append("Цены за всех пассажиров")
     header_lines.append("")
 
-    cheapest_offer = next((o for t, o in cards if t == "Самый дешёвый"), None)
-    cached_ages: dict[str, float] = {}
-    for r in results:
-        if getattr(r, "cached_age", None) is not None:
-            cached_ages[r.site] = float(r.cached_age)
-
+    cheapest = min((o for o in flat if o.currency == q.currency), key=lambda o: o.price, default=None)
+    cached_ages = {r.site: r.cached_age for r in ok_results}
     card_blocks: list[list[str]] = []
-    for counter, (title, o) in enumerate(cards, start=1):
-        hint = history_hint if counter == 1 else None
-        c_age = getattr(o, "cached_age", None)
-        if c_age is None:
-            c_age = cached_ages.get(o.site)
-        card = offer_card(
-            o,
-            q,
-            number=counter,
-            title=title,
-            baggage_mode=baggage_mode,
-            cheapest=cheapest_offer,
-            settings=settings,
-            history_hint=hint,
-            cached_age=c_age,
-        )
+    for index, (title, offer) in enumerate(zip(titles, flat), 1):
+        header = f"{index} · <b>{money(offer.price, offer.currency)}</b> · {escape(title)}"
+        leg = _format_leg_brief(offer, "туда " if offer.back else "")
+        details = [leg] if leg else []
+        if offer.back:
+            back = _format_leg_brief(offer.back, "обратно ")
+            if back:
+                details.append(back)
+        baggage = offer.baggage or "багаж не указан"
+        details.append(escape(baggage if len(baggage) <= 80 else f"{baggage[:79]}…"))
+        card = [header, " · ".join(details)]
+        if index == 1 and history_hint:
+            card.append(history_hint)
+        if cheapest is not None and offer is not cheapest and offer.currency == cheapest.currency:
+            difference = format_middle_diff(cheapest, offer, settings=settings, baggage_mode=baggage_mode)
+            if difference and difference not in title:
+                card.append(escape(difference.strip("()")))
+            elif offer.price > cheapest.price:
+                card.append(f"На {money(offer.price - cheapest.price, offer.currency)} дороже")
+        cache_age = getattr(offer, "cached_age", None)
+        if cache_age is None:
+            cache_age = cached_ages.get(offer.site)
+        if cache_age is not None:
+            card.append(format_cached_age_note(float(cache_age)))
         card.append("")
         card_blocks.append(card)
 
-    # недоступные сайты внизу списка: обычные предупреждения выше
-    failed = [r for r in results if not r.ok]
-    failed.sort(key=lambda r: is_unavailable(r))
-    issue_lines = [_pending_site_line(name) for name in pending_sites] + [_site_issue(r) for r in failed]
-
     empty_lines: list[str] = []
     if not pool:
-        empty_lines.append("😕 <b>Билетов не нашлось</b>")
-        if not criteria.is_default():
-            empty_lines.append("Попробуйте ослабить фильтры.")
+        if search_unavailable(results, pending_sites):
+            empty_lines.append(OUTAGE_MESSAGE)
+        elif not ok_results and not pending_count:
+            empty_lines.append("<b>По этому маршруту поиск не поддерживается</b>")
+        elif criteria.max_transfers == 0 and dropped_criteria:
+            empty_lines.append("<b>Среди результатов нет подходящих прямых рейсов</b>")
+        elif dropped_baggage or dropped_criteria:
+            empty_lines.append("<b>По этим фильтрам билетов нет</b>")
+        else:
+            empty_lines.append("<b>На эти даты билетов не нашлось</b>")
         empty_lines.append("")
 
-    ok_results = [r for r in results if r.ok]
-    all_cached = bool(ok_results) and all(getattr(r, "cached_age", None) is not None for r in ok_results)
     footer_lines: list[str] = []
-    if all_cached:
-        footer_lines.append(
-            "🕒 Показаны свежие данные (не старше 10 минут). Для нового запроса нажмите «🔬 Глубокий поиск»"
-        )
-    footer_lines.extend(_ozon_footer(q, results))
-    footer_lines.append("<i>Цены сняты сейчас, при покупке могут измениться.</i>")
     if flat:
-        footer_lines.append("💬 Напишите номер билета, чтобы увидеть подробности.")
+        footer_lines.append("<i>Цена у продавца может измениться.</i>")
 
     chunks: list[str] = []
     current_lines: list[str] = []
@@ -902,12 +917,6 @@ def build_compact_report(
         if not would_fit(card):
             flush()
         current_lines.extend(card)
-    for line in issue_lines:
-        if not would_fit([line]):
-            flush()
-        current_lines.append(line)
-    if issue_lines:
-        current_lines.append("")
     if empty_lines:
         if not would_fit(empty_lines):
             flush()
@@ -958,9 +967,11 @@ def build_more_report(
     return "\n\n".join(blocks), new_offers
 
 
-def format_details(o: Offer, q: Query) -> str:
+def format_details(o: Offer, q: Query, *, show_link: bool = True) -> str:
     """Подробная карточка билета для отправки в чат."""
     lines = [f"🎫 <b>Билет · {money(o.price, o.currency)}</b>"]
+    if q.adults > 1:
+        lines.append(f"За всех пассажиров · {_passengers(q.adults)}")
     change = price_change_card(o)
     if change:
         lines.append(f"<i>{escape(change)}</i>")
@@ -985,7 +996,8 @@ def format_details(o: Offer, q: Query) -> str:
 
     link = offer_link_html(o)
     if link:
-        lines.append(f"🔗 {link}")
+        if show_link:
+            lines.append(f"🔗 {link}")
         if not o.url_is_direct:
             criteria: list[str] = []
             has_time = bool(o.depart_time or o.depart_at or (o.back and (o.back.depart_time or o.back.depart_at)))
@@ -996,6 +1008,14 @@ def format_details(o: Offer, q: Query) -> str:
                 criteria.append("номеру рейса")
             if criteria:
                 lines.append(f"<i>Найдите рейс в выдаче по {' и '.join(criteria)}</i>")
+    if o.alts:
+        lines.append("")
+        lines.append("<b>Этот рейс у других продавцов</b>")
+        for alt in o.alts[:3]:
+            seller = escape(site_label(alt.site))
+            if alt.url and alt.url.startswith(("https://", "http://")):
+                seller = f'<a href="{escape(alt.url, quote=True)}">{seller}</a>'
+            lines.append(f"{seller} · {money(alt.price, alt.currency)}")
 
     if o.fetched_at is not None:
         lines.append(f"<i>Цена снята в {datetime.fromtimestamp(o.fetched_at):%H:%M}</i>")

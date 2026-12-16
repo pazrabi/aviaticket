@@ -526,7 +526,7 @@ async def test_change_in_cache_then_notification_as_now(tmp_path, monkeypatch):
     await next_check(w, sub.id)
 
     assert len(w.phones.calls) == 2
-    assert len(w.notes.sent) == 1 and "упала" in w.notes.sent[0][1]
+    assert len(w.notes.sent) == 1 and "Цена снизилась" in w.notes.sent[0][1]
 
 
 @pytest.mark.asyncio
@@ -716,7 +716,7 @@ async def test_threshold_of_person_collects(tmp_path, monkeypatch, threshold, ca
     assert len(w.phones.calls) == (2 if collect else 1)
     assert w.prefilter.counts(T0)["threshold" if collect else "skip"] == 1
     if collect:
-        assert len(w.notes.sent) == 1 and "ниже вашего порога" in w.notes.sent[0][1]
+        assert len(w.notes.sent) == 1 and "Бюджет до" in w.notes.sent[0][1]
 
 
 @pytest.mark.asyncio

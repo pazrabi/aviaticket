@@ -12,7 +12,7 @@ from avia.formatting import format_details, offer_card, offer_link_caption, offe
 from avia.models import Leg, Offer, Query
 from avia.parsers.kupibilet import build_ticket_url, parse_kupibilet, ticket_hash
 from avia.pipeline import _process_snapshot
-from avia.scheduler import build_notification
+from avia.scheduler import build_notification, build_notification_markup
 from avia.subscriptions import Subscription
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "kupibilet"
@@ -316,5 +316,6 @@ def test_card_and_notification_show_ticket_link():
         created_at=0.0,
     )
     notif = build_notification(sub, offer, ["подешевела на 500 ₽"])
-    assert "купить билет" in notif
-    assert "https://www.kupibilet.ru/search?ticket=1797714000000-3F-3316" in notif
+    assert "Цена снизилась" in notif
+    button = build_notification_markup(sub, offer)["inline_keyboard"][0][0]
+    assert button == {"text": "К билету", "url": "https://www.kupibilet.ru/search?ticket=1797714000000-3F-3316"}

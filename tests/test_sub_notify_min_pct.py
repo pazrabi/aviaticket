@@ -242,8 +242,8 @@ async def test_accumulation_from_last_notification(tmp_path):
     # 31 600 — первая цена; 30 000 — уведомление (−5,1 %, опора 30 000); 29 500 — молчим; 29 000 — от 30 000
     sent, store, sid = await run_prices(tmp_path / "a", [31_600, 30_000, 29_500, 29_000], lambda: NotifyRules(min_pct=3))
     assert len(sent) == 2
-    assert "упала на 1600 ₽ (5%)" in sent[0]
-    assert "упала на 1000 ₽ (3%)" in sent[1]  # 1000 ₽ от 30 000, а не 500 ₽ от 29 500
+    assert "Цена снизилась на 1\xa0600\xa0₽ (−5%)" in sent[0]
+    assert "Цена снизилась на 1\xa0000\xa0₽ (−3%)" in sent[1]  # 1000 ₽ от 30 000, а не 500 ₽ от 29 500
     assert store.get(sid).last_notified_price == 29_000
 
     # после молчаливой проверки 29 500: цена записана (минимум 29 500), опора осталась 30 000
@@ -254,7 +254,7 @@ async def test_accumulation_from_last_notification(tmp_path):
 
     sent0, _, _ = await run_prices(tmp_path / "b", [31_600, 30_000, 29_500, 29_000], lambda: NotifyRules(min_pct=0))
     assert len(sent0) == 3
-    assert "упала на 500 ₽ (2%)" in sent0[1] and "упала на 500 ₽ (2%)" in sent0[2]
+    assert "Цена снизилась на 500\xa0₽ (−2%)" in sent0[1] and "Цена снизилась на 500\xa0₽ (−2%)" in sent0[2]
 
 
 @pytest.mark.asyncio
@@ -262,12 +262,12 @@ async def test_accumulation_from_first_price(tmp_path):
     # уведомлений ещё не было: опора — первая цена 30 000
     sent, store, sid = await run_prices(tmp_path / "a", [30_000, 29_500, 29_000], lambda: NotifyRules(min_pct=3))
     assert len(sent) == 1
-    assert "новый минимум" in sent[0] and "упала на 1000 ₽ (3%)" in sent[0]
+    assert "29\xa0000\xa0₽" in sent[0] and "Цена снизилась на 1\xa0000\xa0₽ (−3%)" in sent[0]
     assert store.get(sid).last_notified_price == 29_000
 
     sent0, _, _ = await run_prices(tmp_path / "b", [30_000, 29_500, 29_000], lambda: NotifyRules(min_pct=0))
     assert len(sent0) == 2
-    assert "упала на 500 ₽ (2%)" in sent0[0]
+    assert "Цена снизилась на 500\xa0₽ (−2%)" in sent0[0]
 
 
 # --- настройка SUB_NOTIFY_MIN_PCT ---

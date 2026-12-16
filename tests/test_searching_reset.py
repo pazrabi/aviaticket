@@ -73,7 +73,7 @@ def cq(uid: int, data: str) -> dict:
 
 
 def sent_texts(bot: RecordingBot, since: int = 0) -> list[str]:
-    return [p.get("text", "") for m, p in bot.calls[since:] if m == "sendMessage"]
+    return [p.get("text", "") for m, p in bot.calls[since:] if m in ("sendMessage", "editMessageText")]
 
 
 def step_of(bot: RecordingBot, uid: int) -> Step:
@@ -120,7 +120,7 @@ async def test_exception_in_search_resets_searching(monkeypatch):
     mark = len(bot.calls)
     await search_via_dialog(bot, PERSON_ID)
     assert search.calls == ["live", "live"]
-    assert any("TestAir" in t for t in sent_texts(bot, mark))
+    assert any("Самый дешёвый" in t for t in sent_texts(bot, mark))
     assert step_of(bot, PERSON_ID) == Step.DONE
 
 
@@ -144,7 +144,7 @@ async def test_second_press_while_search_running_keeps_searching(monkeypatch):
     search.release.set()
     await first
     assert search.calls == ["live"]
-    assert any("TestAir" in t for t in sent_texts(bot, mark))
+    assert any("Самый дешёвый" in t for t in sent_texts(bot, mark))
     assert step_of(bot, PERSON_ID) == Step.DONE
     await assert_not_stuck(bot, PERSON_ID)
 
@@ -178,7 +178,7 @@ async def test_press_while_deep_search_running_cleared_by_deep(monkeypatch, deep
     mark = len(bot.calls)
     await search_via_dialog(bot, PERSON_ID)
     assert search.calls == ["live", "deep", "live"]
-    assert any("TestAir" in t for t in sent_texts(bot, mark))
+    assert any("Самый дешёвый" in t for t in sent_texts(bot, mark))
 
 
 @pytest.mark.asyncio
@@ -202,7 +202,7 @@ async def test_daily_limit_refusal_resets_searching(monkeypatch):
     mark = len(bot.calls)
     await search_via_dialog(bot, PERSON_ID)
     assert search.calls == ["live", "live"]
-    assert any("TestAir" in t for t in sent_texts(bot, mark))
+    assert any("Самый дешёвый" in t for t in sent_texts(bot, mark))
 
 
 def fail_first_call(monkeypatch, obj, name: str, exc: Exception) -> list[tuple]:
@@ -255,7 +255,7 @@ async def test_db_error_in_daily_limit_resets_searching(monkeypatch, caplog):
     mark = len(bot.calls)
     await search_via_dialog(bot, PERSON_ID)
     assert search.calls == ["live"]
-    assert any("TestAir" in t for t in sent_texts(bot, mark))
+    assert any("Самый дешёвый" in t for t in sent_texts(bot, mark))
     assert step_of(bot, PERSON_ID) == Step.DONE
 
 
@@ -283,5 +283,5 @@ async def test_budget_error_resets_searching(monkeypatch, caplog):
     await search_via_dialog(bot, PERSON_ID)
     assert search.calls == ["live"]
     assert bot.users.get(PERSON_ID).total_searches == 1
-    assert any("TestAir" in t for t in sent_texts(bot, mark))
+    assert any("Самый дешёвый" in t for t in sent_texts(bot, mark))
     assert step_of(bot, PERSON_ID) == Step.DONE

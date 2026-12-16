@@ -4,12 +4,13 @@ import asyncio
 from datetime import date, datetime
 from html import escape
 import logging
+import re
 import time
 from typing import Any, Callable
 
-from . import advice, analytics
+from . import advice
 from .filters import apply_criteria
-from .formatting import date_ru, offer_card
+from .formatting import date_ru, money, site_label
 from .history import PriceHistory
 from .models import Offer, Query, SiteResult
 from .offers import assign_ids, filter_by_baggage
@@ -28,36 +29,45 @@ def build_notification(
     extra_lines: list[str] | None = None,
 ) -> str:
     """Формирует HTML-текст уведомления об изменении цены по подписке."""
-    is_rise = bool(reasons) and all(r.startswith("подорожала") for r in reasons)
-    lines: list[str] = ["📈 <b>Цены дорожают</b>" if is_rise else "🔔 <b>Цена изменилась</b>"]
-
-    q = Query(
-        origin=sub.origin,
-        destination=sub.destination,
-        depart=sub.depart,
-        adults=sub.adults,
-        return_date=sub.return_date,
-    )
+    change = next((reason for reason in reasons if reason.startswith(("подорожала", "упала", "подешевела"))), None)
+    if change and change.startswith("подорожала"):
+        headline, icon = "Цена выросла", "📈"
+    elif change:
+        headline, icon = "Цена снизилась", "📉"
+    elif "новый минимум" in reasons:
+        headline, icon = "Новый минимум цены", "📉"
+    elif any(reason.startswith("ниже вашего порога") for reason in reasons):
+        headline, icon = "Цена в пределах бюджета", "🎯"
+    elif typical := next((re.fullmatch(r"на (\d+)% ниже обычного", reason) for reason in reasons
+                          if reason.endswith("ниже обычного")), None):
+        headline, icon = f"Цена на {typical[1]}% ниже обычной", "💡"
+    else:
+        headline, icon = "Обновление цены", "🔔"
+    if change and (amount := re.fullmatch(r"\S+ на (\d+) ₽(?: \((\d+)%\))?", change)):
+        headline += f" на {money(int(amount[1]), 'RUB')}"
+        if amount[2]:
+            sign = "+" if icon == "📈" else "−"
+            headline += f" ({sign}{amount[2]}%)"
     dates = date_ru(sub.depart) + (f" – {date_ru(sub.return_date)}" if sub.return_date else "")
-    lines.append(f"✈️ <b>{escape(city_name(sub.origin))} → {escape(city_name(sub.destination))}</b>")
-    lines.append(f"📅 {dates}  ·  👤 {sub.adults}")
-    lines.append("")
-    lines.append(f"{'⚠️' if is_rise else '📈'} Причина: {'; '.join(escape(r) for r in reasons)}")
-    lines.append("")
-    lines.extend(offer_card(offer, q, number=1, baggage_mode=getattr(sub, "baggage_mode", "any"))[1:])
-
-    if sub.criteria:
-        desc = sub.criteria.describe()
-        if desc:
-            lines.append(f"⚙️ {', '.join(escape(d) for d in desc)}")
-
+    route = f"{escape(city_name(sub.origin))} → {escape(city_name(sub.destination))}"
+    trip = "туда и обратно" if sub.return_date else "в одну сторону"
+    lines = [
+        f"{icon} <b>{headline}</b>",
+        f"<b>{money(offer.price, offer.currency)}</b> · {route}",
+        f"{dates} · {trip} · {sub.adults} пасс.",
+    ]
+    conditions = list(sub.criteria.describe())
+    if offer.baggage:
+        conditions.insert(0, offer.baggage)
+    if conditions:
+        lines.append(escape(" · ".join(conditions)))
+    if change and sub.last_notified_offer_id and offer.offer_id and sub.last_notified_offer_id != offer.offer_id:
+        lines.append("Самый дешёвый вариант изменился")
+    if sub.threshold is not None and offer.price <= sub.threshold:
+        lines.append(f"Бюджет до {money(sub.threshold, offer.currency)}")
     if extra_lines:
         lines.append("")
         lines.extend(extra_lines)
-
-    if is_rise:
-        lines.append("")
-        lines.append("Если планируете лететь, возможно, стоит не откладывать покупку.")
 
     text = "\n".join(lines)
     if len(text) > TG_LIMIT:
@@ -66,18 +76,17 @@ def build_notification(
     return text
 
 
-def build_notification_markup(sub: Subscription) -> dict[str, Any]:
+def build_notification_markup(sub: Subscription, offer: Offer | None = None) -> dict[str, Any]:
     """Формирует инлайн-клавиатуру к уведомлению о цене."""
-    return {
-        "inline_keyboard": [
-            [
-                {"text": "🎯 Порог цены", "callback_data": f"thr:{sub.id}"},
-                {"text": "🔕 Отписаться", "callback_data": f"unsub:{sub.id}"},
-            ],
-            [{"text": "📊 История", "callback_data": f"hist:sub:{sub.id}"}],
-            [{"text": "🔎 Новый поиск", "callback_data": "menu:go"}],
-        ]
-    }
+    rows = []
+    if offer is not None and offer.url and offer.url.startswith(("https://", "http://")):
+        label = "К билету" if offer.url_is_direct else f"Результаты · {site_label(offer.site)}"
+        rows.append([{"text": label, "url": offer.url}])
+    rows.append([
+        {"text": "История цен", "callback_data": f"hist:sub:{sub.id}"},
+        {"text": "Настройки", "callback_data": f"sub:{sub.id}"},
+    ])
+    return {"inline_keyboard": rows}
 
 
 class Scheduler:
@@ -200,6 +209,10 @@ class Scheduler:
 
                 for sub in group_subs:
                     try:
+                        current = self.store.get(sub.id)
+                        if current is None or not current.active:
+                            continue
+                        sub = current
                         sub_query = sub.query()
                         filtered, _ = apply_criteria(results, sub.criteria)
                         baggage, _ = filter_by_baggage(filtered, sub.baggage_mode)
@@ -268,13 +281,6 @@ class Scheduler:
                                     stats = await asyncio.to_thread(
                                         self.history.route_stats, sub_query
                                     )
-                                    site_stats = await asyncio.to_thread(
-                                        self.history.cheapest_site_stats, sub_query, now=now
-                                    )
-                                    extra = analytics.summary_lines(stats, site_stats)[:3]
-                                    if extra:
-                                        extra_lines = list(extra)
-
                                     try:
                                         curve = await asyncio.to_thread(self.history.price_curve)
                                     except Exception:
@@ -295,11 +301,7 @@ class Scheduler:
                                         if adv is not None:
                                             adv_lines = advice.format_advice(adv)
                                             if adv_lines:
-                                                advice_line = f"{adv_lines[0]} — {escape(adv.text.rstrip('.'))}"
-                                                if extra_lines is None:
-                                                    extra_lines = [advice_line]
-                                                else:
-                                                    extra_lines.append(advice_line)
+                                                extra_lines = [adv_lines[0]] if adv.verdict != "neutral" else None
                                     except Exception:
                                         log.exception(
                                             "Ошибка расчёта совета для подписки %s", sub.id
@@ -313,7 +315,7 @@ class Scheduler:
                             text = build_notification(
                                 sub, best, reasons, now=now, extra_lines=extra_lines
                             )
-                            markup = build_notification_markup(sub)
+                            markup = build_notification_markup(sub, best)
                             try:
                                 await self.notify_fn(sub.chat_id, text, markup)
                                 self.store.record_notification(

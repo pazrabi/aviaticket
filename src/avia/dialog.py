@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from enum import Enum
 from html import escape
+import re
 import secrets
 import time
 
@@ -21,8 +22,11 @@ from .formatting import (
     date_ru,
     format_details,
     money,
+    site_label,
 )
 from .models import Offer, Query
+from .offers import compute_offer_id
+from .places import place_country
 from .parsing import (
     ParseError,
     UnknownCityError,
@@ -30,12 +34,13 @@ from .parsing import (
     parse_date,
     parse_passengers,
     parse_query,
+    parse_route,
     parse_return_date,
     suggest_cities,
     to_iata,
 )
 from .store import ResultStore, SearchSnapshot
-from .subscriptions import SubscriptionStore
+from .subscriptions import NOTIFICATION_MODES, Subscription, SubscriptionStore
 
 MAX_SUBSCRIPTIONS = 3
 
@@ -43,17 +48,17 @@ MAX_SUBSCRIPTIONS = 3
 ROUND_TRIP_SITES: frozenset[str] = frozenset({"aviasales", "kupibilet", "yandex_travel", "tutu", "ozon_travel"})
 
 MENU_TEXT = (
-    "✈️ <b>Дешёвые авиабилеты</b>\n"
-    "Сравниваю цены на нескольких сервисах и показываю самое выгодное.\n\n"
-    "Нажмите «Найти билет» — и ответьте на пару вопросов."
+    "✈️ <b>Aviaticket</b>\n"
+    "Сравниваю цены на авиабилеты и сообщаю, когда они меняются.\n\n"
+    "Напишите, например, <i>Самара Ереван 18.12</i>, или начните поиск кнопкой."
 )
 
 HELP = (
     "ℹ️ <b>Как пользоваться</b>\n\n"
     "1. Нажмите «🔎 Найти билет» и ответьте на вопросы: откуда, куда, даты, багаж.\n"
     "2. Бот опросит сервисы и покажет самый дешёвый и самый быстрый варианты.\n"
-    "3. Напишите номер билета, чтобы увидеть подробности.\n"
-    "4. «🔔 Отслеживать цену» — пришлю сообщение, когда цена изменится.\n\n"
+    "3. Нажмите на вариант, чтобы открыть билет.\n"
+    "4. «Следить за ценой маршрута» — включит уведомления о подходящих вариантах.\n\n"
     "⚡ <b>Быстрый поиск командой</b>\n"
     "<code>/price Москва Алматы 10.12</code>\n"
     "<code>/price MOW TAS 2026-12-10 2</code> — 2 пассажира\n\n"
@@ -88,6 +93,7 @@ class SearchRequest:
     query: Query
     baggage_mode: str = "any"
     criteria: SearchCriteria = field(default_factory=SearchCriteria)
+    refresh: bool = False
 
 
 @dataclass
@@ -101,6 +107,7 @@ class DeepSearchRequest:
 @dataclass
 class HistoryRequest:
     query: Query
+    subscription_id: int | None = None
 
 
 @dataclass
@@ -112,9 +119,12 @@ class Session:
     return_date: date | None = None
     adults: int = 1
     baggage_mode: str = "any"
-    dialog_id: str = field(default_factory=lambda: secrets.token_hex(2))
+    dialog_id: str = field(default_factory=lambda: secrets.token_hex(6))
     criteria: SearchCriteria = field(default_factory=SearchCriteria)
     threshold_sub_id: int | None = None
+    threshold_mode: str | None = None
+    return_result_id: str | None = None
+    currency: str = "RUB"
 
 
 def to_reply_markup(keyboard: list[list[tuple[str, str]]] | None) -> dict | None:
@@ -122,38 +132,52 @@ def to_reply_markup(keyboard: list[list[tuple[str, str]]] | None) -> dict | None
         return None
     return {
         "inline_keyboard": [
-            [{"text": text, "callback_data": cb} for text, cb in row]
+            [{"text": text, "url" if target.startswith(("https://", "http://")) else "callback_data": target}
+             for text, target in row]
             for row in keyboard
         ]
     }
 
 
-def compact_keyboard(dialog_id: str, *, has_more: bool) -> list[list[tuple[str, str]]]:
+def compact_keyboard(
+    dialog_id: str, *, has_more: bool, offers: list[Offer] | None = None,
+    empty: bool = False, dropped_baggage: int = 0, dropped_criteria: int = 0,
+    direct_only: bool = False,
+) -> list[list[tuple[str, str]]]:
     rows: list[list[tuple[str, str]]] = []
-    if has_more:
-        rows.append([("➕ Показать ещё", f"more:{dialog_id}")])
-    rows.append([
-        ("⚙️ Фильтры", f"filters:{dialog_id}"),
-        ("🔬 Глубокий поиск", f"deep:{dialog_id}"),
-    ])
-    rows.append([("📊 История", f"hist:{dialog_id}")])
-    rows.append([
-        ("🔔 Следить за ценой", f"track:{dialog_id}"),
-        ("🔎 Новый поиск", f"new:{dialog_id}"),
-    ])
+    if empty:
+        if dropped_criteria:
+            label = "Показать с пересадками" if direct_only else "Ослабить фильтры"
+            rows.append([(label, f"relax:{dialog_id}")])
+        if dropped_baggage:
+            rows.append([("Показать любой багаж", f"relax:{dialog_id}:bag")])
+        rows.append([("Повторить поиск", f"repeat:{dialog_id}"), ("Изменить даты", f"dates:{dialog_id}")])
+    else:
+        if offers:
+            choices = []
+            for i, offer in enumerate(offers[:3], 1):
+                ref = compute_offer_id(offer)
+                choices.append((f"{i} · {money(offer.price, offer.currency)}", f"ticket:{dialog_id}:{ref}"))
+            rows.extend([choices[:2]] + ([choices[2:]] if len(choices) > 2 else []))
+        rows.append([("Следить за ценой маршрута", f"track:{dialog_id}")])
+        if has_more:
+            rows.append([("Ещё билеты", f"more:{dialog_id}:1")])
+        rows.append([("Фильтры", f"filters:{dialog_id}"), ("Обновить цены", f"repeat:{dialog_id}")])
+        rows.append([("История цен", f"hist:{dialog_id}"), ("Изменить даты", f"dates:{dialog_id}")])
     return rows
 
 
 def _baggage_text(session: Session) -> str:
-    lines = ["🧳 <b>Багаж</b>"]
-    if session.origin and session.destination and session.depart:
-        route = f"{escape(city_name(session.origin))} → {escape(city_name(session.destination))}"
-        dates = f"{date_ru(session.depart)}"
-        if session.return_date:
-            dates += f" – {date_ru(session.return_date)}"
-        lines.insert(0, f"✈️ <b>{route}</b>  ·  📅 {dates}\n")
-    lines.append("Какие билеты показывать?")
-    return "\n".join(lines)
+    route = f"{escape(city_name(session.origin or ''))} → {escape(city_name(session.destination or ''))}"
+    dates = date_ru(session.depart) if session.depart else ""
+    if session.return_date:
+        dates += f" – {date_ru(session.return_date)}"
+    conditions = _format_filters(session.baggage_mode, session.criteria)
+    return "\n".join([
+        f"<b>{route}</b>",
+        f"{dates} · {session.adults} пасс.",
+        escape(" · ".join(conditions)) if conditions else "Любой багаж",
+    ])
 
 
 def _format_filters(baggage_mode: str, criteria: SearchCriteria) -> list[str]:
@@ -189,41 +213,79 @@ class Dialog:
         self.subs: SubscriptionStore | None = subs
 
     def start_menu(self, chat_id: int | str) -> Reply:
-        self.sessions[chat_id] = Session(step=Step.MENU, dialog_id=secrets.token_hex(2))
+        self.sessions[chat_id] = Session(step=Step.MENU)
         return Reply(
             text=MENU_TEXT,
             keyboard=[
-                [("🔎 Найти билет", "menu:go")],
-                [("🔔 Мои отслеживания", "menu:track")],
-                [("ℹ️ Помощь", "menu:help")],
+                [("Найти билеты", "menu:go")],
+                [("Мои отслеживания", "menu:track")],
             ],
         )
 
     def _start_search(self, chat_id: int | str) -> Reply:
-        session = Session(step=Step.ORIGIN, dialog_id=secrets.token_hex(2))
+        session = Session(step=Step.ORIGIN, dialog_id=secrets.token_hex(6))
         self.sessions[chat_id] = session
-        return Reply(
-            text="🛫 <b>Откуда летим?</b>\nГород или код IATA, например <i>Москва</i> или <i>MOW</i>",
-            keyboard=[[("✖ Отмена", f"cancel:{session.dialog_id}")]],
-        )
+        return self._prompt(session)
+
+    def _prompt(self, session: Session, *, edit: bool = False, error: str = "",
+                suggestions: list[tuple[str, str]] | None = None) -> Reply:
+        sid = session.dialog_id
+        prompts = {
+            Step.ORIGIN: "<b>Откуда летим?</b>\nНапример, Самара или KUF.",
+            Step.DEST: "<b>Куда летим?</b>\nНапример, Ереван или EVN.",
+            Step.DATE: "<b>Когда вылет?</b>\nВведите дату, например 18.12.",
+            Step.TRIP: "<b>Нужен обратный билет?</b>",
+            Step.RETURN_DATE: "<b>Когда обратно?</b>\nВведите дату, например 20.12.",
+        }
+        rows = [[item] for item in (suggestions or [])]
+        if session.step == Step.TRIP:
+            if session.return_date and session.depart and session.return_date >= session.depart:
+                rows.append([(f"Обратно {date_ru(session.return_date)}", f"trip:{sid}:keep")])
+            rows.append([("Только туда", f"trip:{sid}:one"), ("Туда и обратно", f"trip:{sid}:rt")])
+        nav = []
+        if session.step != Step.ORIGIN:
+            nav.append(("Назад", f"back:{sid}"))
+        nav.append(("Отмена", f"cancel:{sid}"))
+        rows.append(nav)
+        prompt = prompts[session.step]
+        if session.step in {Step.DATE, Step.RETURN_DATE} and session.origin and session.destination:
+            route = f"{escape(city_name(session.origin))} → {escape(city_name(session.destination))}"
+            prompt = f"{route}\n{prompt}"
+        return Reply(text=f"{escape(error)}\n\n{prompt}" if error else prompt,
+                     keyboard=rows, edit=edit)
 
     def _baggage_reply(self, session: Session, *, edit: bool = False) -> Reply:
-        desc = session.criteria.describe()
-        adv_text = f"⚙️ Расширенные настройки ({len(desc)})" if desc else "⚙️ Расширенные настройки"
+        sid = session.dialog_id
+        count = len(session.criteria.describe())
         return Reply(
             text=_baggage_text(session),
             keyboard=[
-                [
-                    ("🧳 С багажом", f"bag:{session.dialog_id}:with"),
-                    ("🎒 Без багажа", f"bag:{session.dialog_id}:without"),
-                ],
-                [("✅ Не важно — показать всё", f"bag:{session.dialog_id}:any")],
-                [(f"👤 Пассажиров: {session.adults}  ·  изменить", f"pax:{session.dialog_id}:+")],
-                [(adv_text, f"adv:{session.dialog_id}:menu")],
-                [("✖ Отмена", f"cancel:{session.dialog_id}")],
+                [("Найти билеты", f"search:{sid}")],
+                [("Изменить даты", f"editdate:{sid}"), (f"Пассажиры · {session.adults}", f"pax:{sid}:menu")],
+                [("Багаж", f"baggage:{sid}"), (f"Фильтры · {count}" if count else "Фильтры", f"adv:{sid}:menu")],
+                [("Назад", f"back:{sid}"), ("Отмена", f"cancel:{sid}")],
             ],
             edit=edit,
         )
+
+    def _search_request(self, session: Session) -> SearchRequest:
+        assert session.origin and session.destination and session.depart
+        session.step = Step.SEARCHING
+        return SearchRequest(
+            Query(session.origin, session.destination, session.depart, session.adults,
+                  session.currency, session.return_date),
+            session.baggage_mode,
+            session.criteria,
+        )
+
+    def _load_parameters(self, chat_id: int | str, query: Query, baggage: str,
+                         criteria: SearchCriteria, step: Step = Step.BAGGAGE) -> Session:
+        session = Session(step=step, origin=query.origin, destination=query.destination,
+                          depart=query.depart, return_date=query.return_date, adults=query.adults,
+                          baggage_mode=baggage, criteria=criteria, dialog_id=secrets.token_hex(6),
+                          currency=query.currency)
+        self.sessions[chat_id] = session
+        return session
 
     def _adv_menu_reply(self, session: Session) -> Reply:
         desc = session.criteria.describe()
@@ -415,135 +477,172 @@ class Dialog:
         except Exception:
             return sugg[:10]
 
-    def _expired_reply(self) -> Reply:
-        return Reply(
-            text="⌛ Диалог устарел, начните заново",
-            keyboard=[[("🔎 Найти билет", "menu:go")]],
-            answer="Диалог устарел, начните заново",
-        )
-
-    def _my_subscriptions(self, chat_id: int | str) -> list[Reply]:
-        if self.subs is None:
-            return [
-                Reply(
-                    text="Отслеживание недоступно",
-                    keyboard=[[("🔎 Найти билет", "menu:go")]],
-                )
-            ]
-        subs = self.subs.list_active(int(chat_id))
-        if not subs:
-            return [
-                Reply(
-                    text="🔔 <b>Пока ничего не отслеживается</b>\nВыполните поиск и нажмите «🔔 Следить за ценой»",
-                    keyboard=[[("🔎 Найти билет", "menu:go")]],
-                )
-            ]
-
-        lines: list[str] = []
-        keyboard: list[list[tuple[str, str]]] = []
-        for idx, sub in enumerate(subs, 1):
-            dates_str = date_ru(sub.depart)
-            if sub.return_date:
-                dates_str += f" – {date_ru(sub.return_date)}"
-
-            orig_name = escape(city_name(sub.origin))
-            dest_name = escape(city_name(sub.destination))
-            block = [
-                f"<b>{idx}. {orig_name} → {dest_name}</b>",
-                f"📅 {dates_str}  ·  👤 {sub.adults}",
-            ]
-            filters = _format_filters(sub.baggage_mode, sub.criteria)
-            if filters:
-                block.append(f"⚙️ {escape(', '.join(filters))}")
-            if sub.min_price is not None:
-                block.append(f"💰 от {money(sub.min_price, 'RUB')}")
-            if sub.threshold is not None:
-                block.append(f"🎯 порог {money(sub.threshold, 'RUB')}")
-            lines.append("\n".join(block))
-            keyboard.append([
-                (f"🎯 Порог №{idx}", f"thr:{sub.id}"),
-                (f"🔕 Отключить №{idx}", f"unsub:{sub.id}"),
-            ])
-
-        keyboard.append([("🔎 Найти билет", "menu:go")])
-        return [Reply(text="🔔 <b>Мои отслеживания</b>\n\n" + "\n\n".join(lines), keyboard=keyboard)]
-
-    def _on_unsub_callback(self, chat_id: int | str, sub_id_str: str) -> list[Reply]:
-        if self.subs is None:
-            return [
-                Reply(
-                    text="Отслеживание недоступно",
-                    answer="Отслеживание недоступно",
-                    keyboard=[
-                        [("🔔 Мои отслеживания", "menu:track")],
-                        [("🔎 Новый поиск", "menu:go")],
-                    ],
-                )
-            ]
-        try:
-            sub_id = int(sub_id_str)
-        except (ValueError, TypeError):
-            sub_id = None
-
-        if sub_id is not None and self.subs.deactivate(sub_id, int(chat_id)):
-            msg = "🔕 <b>Отслеживание отключено</b>"
-        else:
-            msg = "Подписка не найдена"
-
-        return [
-            Reply(
-                text=msg,
-                answer=msg,
-                keyboard=[
-                    [("🔔 Мои отслеживания", "menu:track")],
-                    [("🔎 Новый поиск", "menu:go")],
-                ],
+    def _expired_reply(self, result_id: str = "", params: tuple[Query, str, SearchCriteria] | None = None) -> Reply:
+        if params:
+            query = params[0]
+            route = f"{escape(city_name(query.origin))} → {escape(city_name(query.destination))}"
+            dates = date_ru(query.depart)
+            if query.return_date:
+                dates += f" – {date_ru(query.return_date)}"
+            return Reply(
+                text=f"Цены устарели. <b>{route}</b> · {dates}",
+                keyboard=[[("Проверить цены снова", f"repeat:{result_id}"),
+                           ("Изменить даты", f"dates:{result_id}")]],
+                answer="Результаты устарели",
             )
-        ]
+        return Reply(text="Результаты устарели. Начните новый поиск.",
+                     keyboard=[[("Найти билеты", "menu:go")]], answer="Результаты устарели")
 
-    def _on_thr_callback(self, chat_id: int | str, sub_id_str: str) -> list[Reply]:
-        if self.subs is None:
-            return [Reply(answer="Отслеживание недоступно")]
-        try:
-            sub_id = int(sub_id_str)
-        except (ValueError, TypeError):
-            sub_id = None
-
-        sub = self.subs.get(sub_id) if sub_id is not None else None
-        if sub is None or not sub.active or sub.chat_id != int(chat_id):
-            return [
-                Reply(
-                    text="Подписка не найдена",
-                    answer="Подписка не найдена",
-                    keyboard=[
-                        [("🔔 Мои отслеживания", "menu:track")],
-                        [("🔎 Новый поиск", "menu:go")],
-                    ],
-                )
-            ]
-
-        session = Session(
-            step=Step.THRESHOLD,
-            dialog_id=secrets.token_hex(2),
-            threshold_sub_id=sub.id,
-        )
-        self.sessions[chat_id] = session
-        return [
-            Reply(
-                text="🎯 <b>Порог цены</b>\nНапишите сумму в рублях — сообщу, когда цена станет ниже.\nЧтобы убрать порог, отправьте 0.",
-                keyboard=[[("✖ Отмена", f"cancel:{session.dialog_id}")]],
-            )
-        ]
-
-    def _on_track_callback(self, chat_id: int | str) -> list[Reply]:
+    def _result(self, chat_id: int | str, result_id: str) -> SearchSnapshot | None:
         snap = self.store.get(chat_id)
         if snap is None:
-            return [
-                Reply(
-                    text="⌛ Результаты поиска устарели, начните новый поиск",
-                    keyboard=[[("🔎 Найти билет", "menu:go")]],
-                )
-            ]
+            return None
+        if snap.result_id == result_id:
+            return snap
+        session = self.sessions.get(chat_id)
+        if (snap.result_id is None and session is not None and session.step == Step.DONE
+                and session.dialog_id == result_id and session.baggage_mode == snap.baggage_mode
+                and session.criteria == snap.criteria
+                and session.currency == snap.query.currency
+                and (session.origin, session.destination, session.depart, session.return_date, session.adults)
+                == (snap.query.origin, snap.query.destination, snap.query.depart,
+                    snap.query.return_date, snap.query.adults)):
+            return snap
+        return None
+
+    def _ticket_reply(self, snap: SearchSnapshot, result_id: str, offer: Offer | None, *, edit: bool) -> Reply:
+        if offer is None:
+            return Reply(text="Этот вариант больше недоступен.",
+                         keyboard=[[("К результатам", f"list:{result_id}:compact")]], edit=edit)
+        rows = []
+        if offer.url and offer.url.startswith(("https://", "http://")):
+            label = "К билету" if offer.url_is_direct else f"Результаты · {site_label(offer.site)}"
+            rows.append([(label, offer.url)])
+        rows.extend([
+            [("К результатам", f"list:{result_id}")],
+            [("Следить за ценой маршрута", f"track:{result_id}")],
+        ])
+        return Reply(text=format_details(offer, snap.query, show_link=False), keyboard=rows, edit=edit)
+
+    def _subscription_lines(self, sub: Subscription) -> list[str]:
+        route = f"{escape(city_name(sub.origin))} → {escape(city_name(sub.destination))}"
+        dates = date_ru(sub.depart)
+        if sub.return_date:
+            dates += f" – {date_ru(sub.return_date)}"
+        lines = [f"<b>{route}</b> · {dates}", f"{sub.adults} пасс."]
+        filters = _format_filters(sub.baggage_mode, sub.criteria)
+        if filters:
+            lines.append(escape(" · ".join(filters)))
+        assert self.subs is not None
+        observation = self.subs.last_price(sub.id)
+        if observation is not None:
+            price, currency, observed_at = observation
+            lines.append(f"Последняя найденная цена <b>{money(price, currency)}</b> · {self._time_ago(observed_at)}")
+        elif sub.last_checked_at is None:
+            lines.append("Жду первой проверки")
+        else:
+            lines.append("Пока нет подходящих вариантов")
+        if sub.last_checked_at and (not observation or sub.last_checked_at > observation[2]):
+            lines.append(f"Проверено {self._time_ago(sub.last_checked_at)}")
+        if sub.min_price is not None:
+            lines.append(f"Минимум за всё время {money(sub.min_price, 'RUB')}")
+        if sub.threshold is not None:
+            lines.append(f"Бюджет до {money(sub.threshold, 'RUB')}")
+        return lines
+
+    @staticmethod
+    def _time_ago(timestamp: float) -> str:
+        minutes = max(0, int((time.time() - timestamp) // 60))
+        if minutes < 1:
+            return "только что"
+        if minutes < 60:
+            return f"{minutes} мин назад"
+        if minutes < 1440:
+            return f"{minutes // 60} ч назад"
+        return f"{minutes // 1440} дн. назад"
+
+    def _my_subscriptions(self, chat_id: int | str) -> list[Reply]:
+        subs = self.subs.list_active(int(chat_id)) if self.subs else []
+        rows = [[("Найти билеты", "menu:go")]]
+        if not subs:
+            text = ("Отслеживание недоступно." if self.subs is None
+                    else "<b>Пока нет отслеживаний</b>\nНайдите маршрут и нажмите «Следить за ценой маршрута».")
+            return [Reply(text=text, keyboard=rows)]
+        blocks = ["\n".join(self._subscription_lines(sub)) for sub in subs]
+        for sub in reversed(subs):
+            route = f"{city_name(sub.origin)} → {city_name(sub.destination)}"
+            rows.insert(0, [(f"{route} · {date_ru(sub.depart)}", f"sub:{sub.id}")])
+        return [Reply(text="🔔 <b>Мои отслеживания</b>\n\n" + "\n\n".join(blocks), keyboard=rows)]
+
+    def _owned_subscription(self, chat_id: int | str, sub_id: str) -> Subscription | None:
+        if self.subs is None or not sub_id.isdecimal() or len(sub_id) > 18:
+            return None
+        sub = self.subs.get(int(sub_id))
+        return sub if sub is not None and sub.chat_id == int(chat_id) else None
+
+    def _subscription_reply(self, sub: Subscription, *, answer: str | None = None, edit: bool = False) -> Reply:
+        sid = sub.id
+        lines = self._subscription_lines(sub)
+        lines.append(f"Уведомления · {NOTIFICATION_MODES[sub.notification_mode]}")
+        rows = [[("Изменить бюджет" if sub.threshold is not None else "Задать бюджет", f"thr:{sid}")]]
+        if sub.threshold is not None:
+            rows[0].append(("Убрать бюджет", f"clearbudget:{sid}"))
+        rows.extend([
+            [("Режим уведомлений", f"submodes:{sid}"), ("История цен", f"hist:sub:{sid}")],
+            [("Отключить отслеживание", f"unsub:{sid}")],
+            [("Мои отслеживания", "menu:track")],
+        ])
+        return Reply(text="\n".join(lines), keyboard=rows, answer=answer, edit=edit)
+
+    def _subscription_action(self, chat_id: int | str, action: str, sid: str, value: str) -> list[Reply]:
+        if self.subs is None:
+            return [Reply(text="Отслеживание недоступно", answer="Отслеживание недоступно")]
+        sub = self._owned_subscription(chat_id, sid)
+        if sub is None:
+            return [Reply(text="Подписка не найдена", answer="Подписка не найдена",
+                          keyboard=[[("Мои отслеживания", "menu:track")]])]
+        if action == "restore":
+            if self.subs.restore(sub.id, int(chat_id), self.today(), MAX_SUBSCRIPTIONS):
+                return [self._subscription_reply(sub, answer="Отслеживание восстановлено", edit=True)]
+            return [Reply(text="Не удалось вернуть отслеживание. Проверьте свободное место и даты.",
+                          keyboard=[[("Мои отслеживания", "menu:track")]])]
+        if not sub.active:
+            return [Reply(text="Отслеживание отключено.",
+                          keyboard=[[("Вернуть отслеживание", f"restore:{sid}")]])]
+        if action == "sub":
+            return [self._subscription_reply(sub)]
+        if action == "unsub":
+            if not self.subs.deactivate(sub.id, int(chat_id)):
+                return [Reply(answer="Отслеживание уже отключено")]
+            route = f"{escape(city_name(sub.origin))} → {escape(city_name(sub.destination))}"
+            return [Reply(text=f"Отслеживание отключено · <b>{route}</b>",
+                          answer="Отслеживание отключено",
+                          keyboard=[[("Вернуть отслеживание", f"restore:{sid}")],
+                                    [("Мои отслеживания", "menu:track")]])]
+        if action == "submodes":
+            rows = [[(f"✓ {label}" if mode == sub.notification_mode else label, f"submode:{sid}:{mode}")]
+                    for mode, label in NOTIFICATION_MODES.items()]
+            rows.append([("Назад", f"sub:{sid}")])
+            return [Reply(text="<b>Какие уведомления присылать?</b>", keyboard=rows, edit=True)]
+        if action == "thr" or (action == "submode" and value == "budget" and sub.threshold is None):
+            session = Session(step=Step.THRESHOLD, threshold_sub_id=sub.id,
+                              threshold_mode="budget" if action == "submode" else None)
+            self.sessions[chat_id] = session
+            return [Reply(text="<b>Какой у вас бюджет?</b>\nНапишите сумму в рублях, например 45 000.",
+                          keyboard=[[("Отмена", f"cancel:{session.dialog_id}")]])]
+        if action == "clearbudget":
+            self.subs.set_threshold(sub.id, int(chat_id), None)
+            answer = "Бюджет убран"
+        elif action == "submode":
+            if not self.subs.set_notification_mode(sub.id, int(chat_id), value):
+                return [Reply(answer="Этот режим недоступен")]
+            answer = "Режим сохранён"
+        else:
+            return []
+        updated = self.subs.get(sub.id)
+        return [self._subscription_reply(updated, answer=answer, edit=True)] if updated else []
+
+    def _on_track_callback(self, chat_id: int | str, snap: SearchSnapshot) -> list[Reply]:
         if self.subs is None:
             return [Reply(answer="Отслеживание недоступно")]
 
@@ -602,39 +701,13 @@ class Dialog:
                 best_offer.offer_id or None,
                 now,
             )
+            sub = self.subs.get(sub.id) or sub
 
-        orig_city = city_name(snap.query.origin)
-        dest_city = city_name(snap.query.destination)
-        dates_str = date_ru(snap.query.depart)
-        if snap.query.return_date:
-            dates_str += f" – {date_ru(snap.query.return_date)}"
-
-        lines = [
-            "🔔 <b>Слежу за ценой</b>",
-            "",
-            f"✈️ <b>{escape(orig_city)} → {escape(dest_city)}</b>",
-            f"📅 {dates_str}",
-        ]
-        filters = _format_filters(snap.baggage_mode, snap.criteria)
-        if filters:
-            lines.append(f"⚙️ {escape(', '.join(filters))}")
-        lines.append("")
-        if best_offer is not None:
-            lines.append(f"Сейчас от <b>{money(best_offer.price, best_offer.currency)}</b>")
-            lines.append("Пришлю сообщение, когда цена изменится.")
-        else:
-            lines.append("Пока билетов нет, пришлю, когда появятся.")
-        if already_exists:
-            lines.append("")
-            lines.append("<i>Вы уже следите за этим маршрутом.</i>")
-        text = "\n".join(lines)
-
-        keyboard = [
-            [("🎯 Порог цены", f"thr:{sub.id}")],
-            [("🔔 Мои отслеживания", "menu:track")],
-            [("🔎 Новый поиск", "menu:go")],
-        ]
-        return [Reply(text=text, keyboard=keyboard, answer="Подписка оформлена")]
+        reply = self._subscription_reply(sub, answer="Отслеживание уже включено" if already_exists
+                                         else "Отслеживание включено")
+        title = "Уже слежу за ценой маршрута" if already_exists else "Слежу за ценой маршрута"
+        reply.text = f"🔔 <b>{title}</b>\n\n{reply.text}"
+        return [reply]
 
     def _on_hist_callback(self, chat_id: int | str, parts: list[str]) -> list[Reply | HistoryRequest]:
         if len(parts) >= 3 and parts[1] == "sub":
@@ -643,29 +716,19 @@ class Dialog:
                 try:
                     sub = self.subs.get(int(sub_id_str))
                     if sub is not None and sub.chat_id == int(chat_id):
-                        return [HistoryRequest(query=sub.query())]
+                        return [HistoryRequest(query=sub.query(), subscription_id=sub.id)]
                 except (ValueError, TypeError):
                     pass
             return [Reply(text="Пока мало данных по этому маршруту, загляните позже")]
 
-        q: Query | None = None
-        snap = self.store.get(chat_id)
-        if snap is not None:
-            q = snap.query
-        else:
-            session = self.sessions.get(chat_id)
-            if session is not None and session.origin and session.destination and session.depart:
-                q = Query(
-                    origin=session.origin,
-                    destination=session.destination,
-                    depart=session.depart,
-                    return_date=session.return_date,
-                    adults=session.adults,
-                )
-
-        if q is not None:
-            return [HistoryRequest(query=q)]
-        return [Reply(text="Пока мало данных по этому маршруту, загляните позже")]
+        result_id = parts[1] if len(parts) == 2 else ""
+        params = self.store.parameters(chat_id, result_id)
+        if params:
+            return [HistoryRequest(query=params[0])]
+        snap = self._result(chat_id, result_id)
+        if snap:
+            return [HistoryRequest(query=snap.query)]
+        return [self._expired_reply()]
 
     def on_callback(self, chat_id: int | str, data: str) -> list[Reply | SearchRequest | HistoryRequest]:
         if data == "menu:go":
@@ -688,35 +751,47 @@ class Dialog:
         sub_id_or_dialog_id = parts[1] if len(parts) > 1 else ""
         value = parts[2] if len(parts) > 2 else ""
 
-        if action == "unsub":
-            return self._on_unsub_callback(chat_id, sub_id_or_dialog_id)
-
-        if action == "thr":
-            return self._on_thr_callback(chat_id, sub_id_or_dialog_id)
-
-        if action == "track":
-            return self._on_track_callback(chat_id)
+        if action in {"sub", "unsub", "restore", "thr", "clearbudget", "submodes", "submode"}:
+            return self._subscription_action(chat_id, action, sub_id_or_dialog_id, value)
 
         if action == "hist":
             return self._on_hist_callback(chat_id, parts)
 
-        if action == "deep":
-            snap = self.store.get(chat_id)
+        if action in {"track", "deep", "more", "full", "list", "filters", "ticket", "repeat", "dates", "relax"}:
+            result_id = sub_id_or_dialog_id
+            params = self.store.parameters(chat_id, result_id)
+            snap = self._result(chat_id, result_id)
+            if params is None and snap is not None:
+                params = (snap.query, snap.baggage_mode, snap.criteria)
+            if action in {"repeat", "dates"} and params:
+                query = params[0]
+                step = Step.DATE if action == "dates" or query.depart < self.today() else Step.BAGGAGE
+                session = self._load_parameters(chat_id, *params, step=step)
+                if step == Step.DATE:
+                    return [self._prompt(session)]
+                return [replace(self._search_request(session), refresh=True)]
+            if action == "deep" and params and params[0].depart >= self.today():
+                return [DeepSearchRequest(*params, snapshot=snap)]
             if snap is None:
-                return [
-                    Reply(
-                        text="Сначала запустите обычный поиск",
-                        answer="Сначала запустите обычный поиск",
-                    )
-                ]
-            return [
-                DeepSearchRequest(
-                    query=snap.query,
-                    baggage_mode=snap.baggage_mode,
-                    criteria=snap.criteria,
-                    snapshot=snap,
-                )
-            ]
+                return [self._expired_reply(result_id, params)]
+            if action == "track":
+                return self._on_track_callback(chat_id, snap)
+            if action == "ticket":
+                offer = next((o for o in snap.pool if compute_offer_id(o) == value), None)
+                return [self._ticket_reply(snap, result_id, offer, edit=True)]
+            if action in {"filters", "relax"}:
+                session = self._load_parameters(chat_id, snap.query, snap.baggage_mode, snap.criteria)
+                if action == "filters":
+                    session.return_result_id = result_id
+                    return [self._baggage_reply(session, edit=True)]
+                if value == "bag":
+                    session.baggage_mode = "any"
+                elif session.criteria.max_transfers == 0:
+                    session.criteria = replace(session.criteria, max_transfers=None)
+                else:
+                    session.criteria = SearchCriteria()
+                return [self._search_request(session)]
+            return self._result_page(snap, result_id, action, value)
 
         cb_dialog_id = sub_id_or_dialog_id
         session = self.sessions.get(chat_id)
@@ -725,57 +800,66 @@ class Dialog:
 
         if action == "cancel":
             self.sessions.pop(chat_id, None)
+            if session.threshold_sub_id is not None:
+                return self._subscription_action(chat_id, "sub", str(session.threshold_sub_id), "")
+            if session.return_result_id is not None:
+                return self.on_callback(chat_id, f"list:{session.return_result_id}:compact")
             return [self.start_menu(chat_id)]
 
-        if action == "sug":
-            iata = value
-            if session.step == Step.ORIGIN:
-                session.origin = iata
-                session.step = Step.DEST
-                return [
-                    Reply(
-                        text="🛬 <b>Куда летим?</b>\nГород или код IATA, например <i>Ереван</i> или <i>EVN</i>",
-                        keyboard=[[("✖ Отмена", f"cancel:{session.dialog_id}")]],
-                    )
-                ]
-            elif session.step == Step.DEST:
-                if iata == session.origin:
-                    return [
-                        Reply(
-                            text=f"⚠️ {escape('города вылета и прилёта совпадают')}\n\n🛬 <b>Куда летим?</b>\nГород или код IATA, например <i>Ереван</i> или <i>EVN</i>",
-                            keyboard=[[("✖ Отмена", f"cancel:{session.dialog_id}")]],
-                        )
-                    ]
-                session.destination = iata
-                session.step = Step.DATE
-                return [
-                    Reply(
-                        text="📅 <b>Когда вылет?</b>\nНапример: <code>12.12</code>, <code>12.12.2026</code> или <code>2026-12-12</code>",
-                        keyboard=[[("✖ Отмена", f"cancel:{session.dialog_id}")]],
-                    )
-                ]
-            return []
+        if action == "sug" and session.step in (Step.ORIGIN, Step.DEST):
+            return [self._set_city(session, value)]
 
-        if action == "trip":
+        if action == "back":
+            steps = {
+                Step.DEST: Step.ORIGIN, Step.DATE: Step.DEST, Step.TRIP: Step.DATE,
+                Step.RETURN_DATE: Step.TRIP,
+                Step.BAGGAGE: Step.RETURN_DATE if session.return_date else Step.TRIP,
+            }
+            if session.step in steps:
+                session.step = steps[session.step]
+                return [self._prompt(session, edit=True)]
+
+        if action == "trip" and session.step == Step.TRIP:
             if value == "one":
                 session.return_date = None
                 session.step = Step.BAGGAGE
-                return [self._baggage_reply(session, edit=False)]
-            elif value == "rt":
-                session.step = Step.RETURN_DATE
-                return [
-                    Reply(
-                        text="📅 <b>Когда обратно?</b>\nНапример: <code>20.12</code> или <code>20.12.2026</code>",
-                        keyboard=[[("✖ Отмена", f"cancel:{session.dialog_id}")]],
-                    )
-                ]
-            return []
-
-        if action == "pax":
-            if session.step == Step.BAGGAGE:
-                session.adults = (session.adults % 9) + 1
                 return [self._baggage_reply(session, edit=True)]
-            return []
+            if value == "rt":
+                session.step = Step.RETURN_DATE
+                return [self._prompt(session, edit=True)]
+            if (value == "keep" and session.return_date and session.depart
+                    and session.return_date >= session.depart):
+                session.step = Step.BAGGAGE
+                return [self._baggage_reply(session, edit=True)]
+
+        if session.step == Step.BAGGAGE:
+            if action == "editdate":
+                session.step = Step.DATE
+                return [self._prompt(session, edit=True)]
+            if action == "search":
+                if session.return_date and not ROUND_TRIP_SITES:
+                    return [Reply(text="Обратные билеты скоро: пока ищу только в одну сторону",
+                                  keyboard=[[("Искать только туда", f"go:{session.dialog_id}")],
+                                            [("Назад", f"summary:{session.dialog_id}")]], edit=True)]
+                return [self._search_request(session)]
+            if action == "pax":
+                if value in "123456789" and len(value) == 1:
+                    session.adults = int(value)
+                    return [self._baggage_reply(session, edit=True)]
+                rows = [[(str(n), f"pax:{session.dialog_id}:{n}") for n in range(i, i + 3)]
+                        for i in (1, 4, 7)]
+                rows.append([("Назад", f"summary:{session.dialog_id}")])
+                return [Reply(text="<b>Сколько взрослых пассажиров?</b>", keyboard=rows, edit=True)]
+            if action == "baggage":
+                rows = [[(label, f"bagopt:{session.dialog_id}:{key}")] for key, label in
+                        (("with", "С багажом"), ("without", "Без багажа"), ("any", "Любой багаж"))]
+                rows.append([("Назад", f"summary:{session.dialog_id}")])
+                return [Reply(text="<b>Какой багаж нужен?</b>", keyboard=rows, edit=True)]
+            if action == "bagopt" and value in {"any", "with", "without"}:
+                session.baggage_mode = value
+                return [self._baggage_reply(session, edit=True)]
+            if action == "summary":
+                return [self._baggage_reply(session, edit=True)]
 
         if action == "adv":
             if session.step != Step.BAGGAGE:
@@ -836,126 +920,93 @@ class Dialog:
         if action == "new":
             return [self._start_search(chat_id)]
 
-        if action == "more":
-            snap = self.store.get(chat_id)
-            if snap is None:
-                return [
-                    Reply(
-                        text="⌛ Результаты поиска устарели, начните новый поиск",
-                        keyboard=[[("🔎 Найти билет", "menu:go")]],
-                    )
-                ]
-            text, new_offers = build_more_report(
-                snap.query,
-                snap.pool,
-                snap.flat,
-                n=5,
-                start_number=len(snap.flat) + 1,
-            )
-            if not text or not new_offers:
-                return []
-            snap.flat.extend(new_offers)
-            snap.shown += len(new_offers)
-            shown_ids = {o.offer_id for o in snap.flat if o.offer_id}
-            has_more = any(o.offer_id not in shown_ids for o in snap.pool)
-            kb = compact_keyboard(session.dialog_id, has_more=has_more)
-            return [Reply(text=text, keyboard=kb, edit=False)]
-
-        if action == "full":
-            snap = self.store.get(chat_id)
-            if snap is None:
-                return [
-                    Reply(
-                        text="⌛ Результаты поиска устарели, начните новый поиск",
-                        keyboard=[[("🔎 Найти билет", "menu:go")]],
-                    )
-                ]
-            chunks, full_flat = build_report(
-                snap.query,
-                snap.results,
-                baggage_mode=snap.baggage_mode,
-                dropped=snap.dropped_baggage,
-            )
-            snap.flat = full_flat
-            snap.view = "full"
-            kb = full_keyboard(session.dialog_id)
-            replies = [Reply(text=chunk, edit=False) for chunk in chunks[:-1]]
-            replies.append(Reply(text=chunks[-1], keyboard=kb, edit=False))
-            return replies
-
-        if action == "list":
-            snap = self.store.get(chat_id)
-            if snap is None:
-                return [
-                    Reply(
-                        text="⌛ Результаты поиска устарели, начните новый поиск",
-                        keyboard=[[("🔎 Найти билет", "menu:go")]],
-                    )
-                ]
-            target_view = "compact" if (value == "compact" or snap.view == "compact") else "full"
-            if target_view == "compact":
-                snap.view = "compact"
-                chunks, compact_flat, pool = build_compact_report(
-                    snap.query,
-                    snap.results,
-                    snap.criteria,
-                    baggage_mode=snap.baggage_mode,
-                    dropped_baggage=snap.dropped_baggage,
-                    dropped_criteria=snap.dropped_criteria,
-                )
-                snap.flat = compact_flat
-                snap.pool = pool
-                snap.shown = len(compact_flat)
-                shown_ids = {o.offer_id for o in compact_flat if o.offer_id}
-                has_more = any(o.offer_id not in shown_ids for o in pool)
-                kb = compact_keyboard(session.dialog_id, has_more=has_more)
-                replies = [Reply(text=chunk, edit=False) for chunk in chunks[:-1]]
-                replies.append(Reply(text=chunks[-1], keyboard=kb, edit=False))
-                return replies
-            else:
-                snap.view = "full"
-                chunks, full_flat = build_report(
-                    snap.query,
-                    snap.results,
-                    baggage_mode=snap.baggage_mode,
-                    dropped=snap.dropped_baggage,
-                )
-                snap.flat = full_flat
-                kb = full_keyboard(session.dialog_id)
-                replies = [Reply(text=chunk, edit=False) for chunk in chunks[:-1]]
-                replies.append(Reply(text=chunks[-1], keyboard=kb, edit=False))
-                return replies
-
-        if action == "filters":
-            snap = self.store.get(chat_id)
-            if snap is None:
-                return [
-                    Reply(
-                        text="⌛ Результаты поиска устарели, начните новый поиск",
-                        keyboard=[[("🔎 Найти билет", "menu:go")]],
-                    )
-                ]
-            new_session = Session(
-                step=Step.BAGGAGE,
-                origin=snap.query.origin,
-                destination=snap.query.destination,
-                depart=snap.query.depart,
-                return_date=snap.query.return_date,
-                adults=snap.query.adults,
-                baggage_mode=snap.baggage_mode,
-                criteria=snap.criteria,
-                dialog_id=secrets.token_hex(2),
-            )
-            self.sessions[chat_id] = new_session
-            return [self._baggage_reply(new_session, edit=False)]
-
         return []
+
+    def _result_page(self, snap: SearchSnapshot, result_id: str, action: str, value: str) -> list[Reply]:
+        if action == "more":
+            value = value or "1"
+            if not value.isdecimal() or len(value) > 3:
+                return [self._expired_reply()]
+            page = int(value)
+            if page < 1:
+                return [self._expired_reply()]
+            initial = snap.initial_count if snap.initial_count is not None else len(snap.flat)
+            end = initial + (page - 1) * 5
+            shown = snap.flat[:initial]
+            shown_ids = {o.offer_id for o in shown}
+            rest = [o for o in snap.pool if o.offer_id not in shown_ids]
+            preceding = rest[:(page - 1) * 5]
+            text, new_offers = build_more_report(
+                snap.query, snap.pool, shown + preceding, n=5, start_number=end + 1,
+            )
+            if not new_offers:
+                return [Reply(answer="Больше вариантов нет")]
+            snap.flat = shown + preceding + new_offers
+            snap.shown = len(snap.flat)
+            choices = [(str(number), f"ticket:{result_id}:{compute_offer_id(offer)}")
+                       for number, offer in enumerate(new_offers, end + 1)]
+            rows = [choices[i:i + 3] for i in range(0, len(choices), 3)]
+            navigation = [("К сводке", f"list:{result_id}:compact")]
+            if page > 1:
+                navigation.append(("Назад", f"more:{result_id}:{page - 1}"))
+            if len(rest) > page * 5:
+                navigation.append(("Дальше", f"more:{result_id}:{page + 1}"))
+            return [Reply(text=text, keyboard=rows + [navigation, [("По всем продавцам", f"deep:{result_id}")]], edit=True)]
+        if action not in {"list", "full"}:
+            return []
+        if action == "full" or (value != "compact" and snap.view == "full"):
+            chunks, flat = build_report(snap.query, snap.results, baggage_mode=snap.baggage_mode,
+                                        dropped=snap.dropped_baggage)
+            snap.flat = flat
+            snap.shown = len(flat)
+            snap.view = "full"
+            rows = full_keyboard(result_id)
+        else:
+            chunks, flat, pool = build_compact_report(
+                snap.query, snap.results, snap.criteria, baggage_mode=snap.baggage_mode,
+                dropped_baggage=snap.dropped_baggage, dropped_criteria=snap.dropped_criteria,
+            )
+            snap.view = "compact"
+            snap.flat, snap.pool, snap.initial_count = flat, pool, len(flat)
+            snap.shown = len(flat)
+            rows = compact_keyboard(result_id, has_more=len(pool) > len(flat), offers=flat,
+                                    empty=not flat, dropped_baggage=snap.dropped_baggage,
+                                    dropped_criteria=snap.dropped_criteria,
+                                    direct_only=snap.criteria.max_transfers == 0)
+        return [Reply(text=chunk, keyboard=rows if i == len(chunks) - 1 else None, edit=len(chunks) == 1)
+                for i, chunk in enumerate(chunks)]
+
+    def _set_city(self, session: Session, text: str) -> Reply:
+        try:
+            iata = to_iata(text)
+            if session.step == Step.ORIGIN:
+                session.origin = iata
+                session.step = Step.DEST
+            else:
+                if iata == session.origin:
+                    raise ParseError("Города вылета и прилёта совпадают.")
+                session.destination = iata
+                session.step = Step.DATE
+        except UnknownCityError as exc:
+            options = []
+            for label in exc.suggestions:
+                code = self._sug_code(label)
+                country = place_country(code)
+                name = f"{label} · {country}" if country else label
+                options.append((name, f"sug:{session.dialog_id}:{code}"))
+            return self._prompt(session, error=str(exc), suggestions=options)
+        except ParseError as exc:
+            return self._prompt(session, error=str(exc))
+        return self._prompt(session)
 
     def on_text(self, chat_id: int | str, text: str) -> list[Reply | SearchRequest]:
         text = text.strip()
 
         if text.startswith(("/start", "/menu")):
             return [self.start_menu(chat_id)]
+
+        if text == "/tracking":
+            return self._my_subscriptions(chat_id)
 
         if text == "/cancel":
             self.sessions.pop(chat_id, None)
@@ -964,246 +1015,74 @@ class Dialog:
         if text == "/help":
             return [Reply(text=HELP, keyboard=[[("🔎 Найти билет", "menu:go")]])]
 
-        if text.startswith("/price"):
+        session = self.sessions.get(chat_id)
+        quick_allowed = session is None or session.step in {Step.MENU, Step.DONE}
+        explicit = text == "/price" or text.startswith("/price ")
+        looks_like_route = re.search(r"(?:\d{1,2}[./]\d{1,2}|\d{4}-\d{2}-\d{2})", text)
+        if explicit or (quick_allowed and looks_like_route):
             args = text.removeprefix("/price").strip()
             try:
-                q = parse_query(args, today=self.today())
-                self.sessions[chat_id] = Session(
-                    step=Step.SEARCHING,
-                    origin=q.origin,
-                    destination=q.destination,
-                    depart=q.depart,
-                    adults=q.adults,
-                    dialog_id=secrets.token_hex(2),
-                )
-                return [SearchRequest(query=q, baggage_mode="any")]
-            except ParseError as e:
-                return [Reply(text=f"⚠️ {escape(str(e))}")]
+                query = parse_query(args, today=self.today())
+            except ParseError as exc:
+                return [Reply(text=f"{escape(str(exc))}\nНапример, <i>Самара Ереван 18.12</i>.",
+                              keyboard=[[("Найти билеты", "menu:go")]])]
+            return [self._search_request(self._load_parameters(chat_id, query, "any", SearchCriteria()))]
 
-        session = self.sessions.get(chat_id)
-
-        if session is not None and session.step == Step.ORIGIN:
-            try:
-                iata = to_iata(text)
-                session.origin = iata
-                session.step = Step.DEST
-                return [
-                    Reply(
-                        text="🛬 <b>Куда летим?</b>\nГород или код IATA, например <i>Ереван</i> или <i>EVN</i>",
-                        keyboard=[[("✖ Отмена", f"cancel:{session.dialog_id}")]],
-                    )
-                ]
-            except UnknownCityError as e:
-                kb = [
-                    [(sugg, f"sug:{session.dialog_id}:{self._sug_code(sugg)}")]
-                    for sugg in e.suggestions
-                ] + [[("✖ Отмена", f"cancel:{session.dialog_id}")]]
-                return [
-                    Reply(
-                        text=f"⚠️ {escape(str(e))}\n\n🛫 <b>Откуда летим?</b>\nГород или код IATA, например <i>Москва</i> или <i>MOW</i>\nЧтобы выбрать аэропорт, напишите, например: Москва Домодедово или DME",
-                        keyboard=kb,
-                    )
-                ]
-            except ParseError as e:
-                return [
-                    Reply(
-                        text=f"⚠️ {escape(str(e))}\n\n🛫 <b>Откуда летим?</b>\nГород или код IATA, например <i>Москва</i> или <i>MOW</i>\nЧтобы выбрать аэропорт, напишите, например: Москва Домодедово или DME",
-                        keyboard=[[("✖ Отмена", f"cancel:{session.dialog_id}")]],
-                    )
-                ]
-
-        if session is not None and session.step == Step.DEST:
-            try:
-                iata = to_iata(text)
-                if iata == session.origin:
-                    raise ParseError("города вылета и прилёта совпадают")
-                session.destination = iata
-                session.step = Step.DATE
-                return [
-                    Reply(
-                        text="📅 <b>Когда вылет?</b>\nНапример: <code>12.12</code>, <code>12.12.2026</code> или <code>2026-12-12</code>",
-                        keyboard=[[("✖ Отмена", f"cancel:{session.dialog_id}")]],
-                    )
-                ]
-            except UnknownCityError as e:
-                kb = [
-                    [(sugg, f"sug:{session.dialog_id}:{self._sug_code(sugg)}")]
-                    for sugg in e.suggestions
-                ] + [[("✖ Отмена", f"cancel:{session.dialog_id}")]]
-                return [
-                    Reply(
-                        text=f"⚠️ {escape(str(e))}\n\n🛬 <b>Куда летим?</b>\nГород или код IATA, например <i>Ереван</i> или <i>EVN</i>\nЧтобы выбрать аэропорт, напишите, например: Москва Домодедово или DME",
-                        keyboard=kb,
-                    )
-                ]
-            except ParseError as e:
-                return [
-                    Reply(
-                        text=f"⚠️ {escape(str(e))}\n\n🛬 <b>Куда летим?</b>\nГород или код IATA, например <i>Ереван</i> или <i>EVN</i>\nЧтобы выбрать аэропорт, напишите, например: Москва Домодедово или DME",
-                        keyboard=[[("✖ Отмена", f"cancel:{session.dialog_id}")]],
-                    )
-                ]
-
-        if session is not None and session.step == Step.DATE:
-            try:
-                d = parse_date(text, today=self.today())
-                session.depart = d
-                session.step = Step.TRIP
-                return [
-                    Reply(
-                        text="🔁 <b>Нужен обратный билет?</b>",
-                        keyboard=[
-                            [
-                                ("➡️ Только туда", f"trip:{session.dialog_id}:one"),
-                                ("↔️ Туда и обратно", f"trip:{session.dialog_id}:rt"),
-                            ],
-                            [("✖ Отмена", f"cancel:{session.dialog_id}")],
-                        ],
-                    )
-                ]
-            except ParseError as e:
-                return [
-                    Reply(
-                        text=f"⚠️ {escape(str(e))}\n\n📅 <b>Когда вылет?</b>\nНапример: <code>12.12</code>, <code>12.12.2026</code> или <code>2026-12-12</code>",
-                        keyboard=[[("✖ Отмена", f"cancel:{session.dialog_id}")]],
-                    )
-                ]
-
-        if session is not None and session.step == Step.TRIP:
-            return [
-                Reply(
-                    text="👆 Выберите вариант кнопкой\n\n🔁 <b>Нужен обратный билет?</b>",
-                    keyboard=[
-                        [
-                            ("➡️ Только туда", f"trip:{session.dialog_id}:one"),
-                            ("↔️ Туда и обратно", f"trip:{session.dialog_id}:rt"),
-                        ],
-                        [("✖ Отмена", f"cancel:{session.dialog_id}")],
-                    ],
-                )
-            ]
-
-        if session is not None and session.step == Step.RETURN_DATE:
-            try:
-                ret_d = parse_return_date(text, session.depart or self.today(), today=self.today())
-                session.return_date = ret_d
-                session.step = Step.BAGGAGE
-                return [self._baggage_reply(session, edit=False)]
-            except ParseError as e:
-                return [
-                    Reply(
-                        text=f"⚠️ {escape(str(e))}\n\n📅 <b>Когда обратно?</b>\nНапример: <code>20.12</code> или <code>20.12.2026</code>",
-                        keyboard=[[("✖ Отмена", f"cancel:{session.dialog_id}")]],
-                    )
-                ]
-
-        if session is not None and session.step == Step.BAGGAGE:
-            return [
-                Reply(
-                    text="👆 Выберите вариант кнопкой",
-                    keyboard=self._baggage_reply(session).keyboard,
-                )
-            ]
+        if session is not None:
+            if session.step in {Step.ORIGIN, Step.DEST}:
+                return [self._set_city(session, text)]
+            if session.step in {Step.DATE, Step.RETURN_DATE}:
+                try:
+                    if session.step == Step.DATE:
+                        session.depart = parse_date(text, today=self.today())
+                        session.step = Step.TRIP
+                    else:
+                        assert session.depart
+                        session.return_date = parse_return_date(text, session.depart, today=self.today())
+                        session.step = Step.BAGGAGE
+                except ParseError as exc:
+                    return [self._prompt(session, error=str(exc))]
+                return [self._baggage_reply(session) if session.step == Step.BAGGAGE else self._prompt(session)]
+            if session.step == Step.TRIP:
+                return [self._prompt(session, error="Выберите вариант кнопкой.")]
+            if session.step == Step.BAGGAGE:
+                return [self._baggage_reply(session)]
 
         if session is not None and session.step == Step.SEARCHING:
             return [Reply(text="⏳ Поиск ещё идёт, подождите завершения.")]
 
         if session is not None and session.step == Step.THRESHOLD:
-            cleaned = text.replace(" ", "").replace("\xa0", "").replace("₽", "").strip()
-            try:
-                val = int(cleaned)
-            except ValueError:
-                return [
-                    Reply(
-                        text="⚠️ Нужно число в рублях, например <code>9000</code>",
-                        keyboard=[[("✖ Отмена", f"cancel:{session.dialog_id}")]],
-                    )
-                ]
-
-            if val < 0:
-                return [
-                    Reply(
-                        text="⚠️ Нужно число в рублях, например <code>9000</code>",
-                        keyboard=[[("✖ Отмена", f"cancel:{session.dialog_id}")]],
-                    )
-                ]
-
+            cleaned = re.sub(r"\s+", "", text.removesuffix("₽")).strip()
+            if not cleaned.isdecimal() or len(cleaned) > 9:
+                return [Reply(text="Введите сумму в рублях, например <code>45000</code>.",
+                              keyboard=[[("Отмена", f"cancel:{session.dialog_id}")]])]
             sub_id = session.threshold_sub_id
+            value = int(cleaned)
+            if self.subs is None or sub_id is None or not self.subs.set_threshold(
+                sub_id, int(chat_id), value or None, mode=session.threshold_mode,
+            ):
+                return [Reply(text="Подписка не найдена",
+                              keyboard=[[("Мои отслеживания", "menu:track")]])]
             self.sessions[chat_id] = Session(step=Step.DONE)
+            sub = self.subs.get(sub_id)
+            answer = "Бюджет сохранён" if value else "Бюджет убран"
+            return [self._subscription_reply(sub, answer=answer)] if sub else []
 
-            if self.subs is None or sub_id is None:
-                return [
-                    Reply(
-                        text="Отслеживание недоступно",
-                        keyboard=[[("🔔 Мои отслеживания", "menu:track")]],
-                    )
-                ]
-
-            if val == 0:
-                ok = self.subs.set_threshold(sub_id, int(chat_id), None)
-                if not ok:
-                    return [
-                        Reply(
-                            text="Подписка не найдена",
-                            keyboard=[[("🔔 Мои отслеживания", "menu:track")]],
-                        )
-                    ]
-                return [
-                    Reply(
-                        text="🎯 Порог убран",
-                        keyboard=[[("🔔 Мои отслеживания", "menu:track")]],
-                    )
-                ]
-            else:
-                ok = self.subs.set_threshold(sub_id, int(chat_id), val)
-                if not ok:
-                    return [
-                        Reply(
-                            text="Подписка не найдена",
-                            keyboard=[[("🔔 Мои отслеживания", "menu:track")]],
-                        )
-                    ]
-                return [
-                    Reply(
-                        text=f"🎯 Порог <b>{money(val, 'RUB')}</b> сохранён",
-                        keyboard=[[("🔔 Мои отслеживания", "menu:track")]],
-                    )
-                ]
-
-        # Outside dialog: step MENU, DONE or no session
         snap = self.store.get(chat_id)
-        is_num = text.isdigit() or (text.startswith("-") and text[1:].isdigit())
-
-        if is_num:
+        if text.removeprefix("-").isdecimal() and len(text) <= 4:
             if snap is None:
-                return [
-                    Reply(
-                        text="⌛ Результаты поиска устарели, начните новый поиск",
-                        keyboard=[[("🔎 Найти билет", "menu:go")]],
-                    )
-                ]
-            n = int(text)
-            offer = snap.offer_by_number(n)
-            if offer is not None:
-                if session is None or not session.dialog_id:
-                    session = Session(step=Step.DONE, dialog_id=secrets.token_hex(2))
-                    self.sessions[chat_id] = session
-                card = format_details(offer, snap.query)
-                return [
-                    Reply(
-                        text=card,
-                        keyboard=[
-                            [
-                                ("⬅️ К списку", f"list:{session.dialog_id}"),
-                                ("🔔 Следить за ценой", f"track:{session.dialog_id}"),
-                            ],
-                            [("🔎 Новый поиск", f"new:{session.dialog_id}")],
-                        ],
-                    )
-                ]
-            return [Reply(text=f"🤔 Нет варианта с таким номером. Доступно: 1–{len(snap.flat)}")]
-
-        if snap is not None:
-            return [Reply(text=f"🤔 Нет варианта с таким номером. Доступно: 1–{len(snap.flat)}")]
-
-        return [self.start_menu(chat_id)]
+                return [self._expired_reply()]
+            return [self._ticket_reply(snap, snap.result_id or "", snap.offer_by_number(int(text)), edit=False)]
+        if quick_allowed:
+            try:
+                origin, destination = parse_route(text)
+            except ParseError:
+                pass
+            else:
+                session = Session(step=Step.DATE, origin=origin, destination=destination)
+                self.sessions[chat_id] = session
+                return [self._prompt(session)]
+        if session is None or session.step == Step.MENU:
+            return [self.start_menu(chat_id)]
+        return [Reply(text="Напишите города и дату, например <i>Самара Ереван 18.12</i>.",
+                      keyboard=[[("Найти билеты", "menu:go")]])]

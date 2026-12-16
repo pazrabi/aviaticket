@@ -224,7 +224,6 @@ def test_price_drop_unaffected_and_no_collision():
 
 
 def test_build_notification_for_rise_vs_drop_vs_mixed():
-    """build_notification для роста содержит 'Цены дорожают' и подсказку, для падения остаётся 'Цена изменилась'."""
     sub = Subscription(
         id=10,
         chat_id=123,
@@ -253,35 +252,23 @@ def test_build_notification_for_rise_vs_drop_vs_mixed():
     text_rise = build_notification(sub, offer, rise_reasons)
     lines_rise = text_rise.split("\n")
 
-    assert lines_rise[0] == "📈 <b>Цены дорожают</b>"
-    assert any(l.endswith("Причина: подорожала на 1000 ₽ (10%)") and not l.startswith("📈") for l in lines_rise)
-    assert "11\u00a0000" in text_rise
-    # Подсказка отдельной строкой после карточки билета
-    hint = "Если планируете лететь, возможно, стоит не откладывать покупку."
-    assert hint in text_rise
-    assert lines_rise[-1] == hint or hint in lines_rise
-    assert "🔔 <b>Цена изменилась</b>" not in text_rise
+    assert lines_rise[0] == "📈 <b>Цена выросла на 1 000 ₽ (+10%)</b>"
+    assert "11 000" in lines_rise[1]
+    assert "не откладывать" not in text_rise
 
-    # 2. Уведомление о падении цены
-    drop_reasons = ["новый минимум", "упала на 1000 ₽ (10%)"]
-    text_drop = build_notification(sub, offer, drop_reasons)
-    lines_drop = text_drop.split("\n")
+    drop = build_notification(sub, offer, ["новый минимум", "упала на 1000 ₽ (10%)"])
+    assert drop.splitlines()[0] == "📉 <b>Цена снизилась на 1 000 ₽ (−10%)</b>"
 
-    assert lines_drop[0] == "🔔 <b>Цена изменилась</b>"
-    assert "📈 Причина: новый минимум; упала на 1000 ₽ (10%)" in lines_drop
-    assert "📈 <b>Цены дорожают</b>" not in text_drop
-    assert hint not in text_drop
+    sub.threshold = 15000
+    mixed = build_notification(sub, offer, ["подорожала на 1000 ₽ (10%)", "ниже вашего порога 15000 ₽"])
+    assert mixed.splitlines()[0] == lines_rise[0]
+    assert "Бюджет до 15 000 ₽" in mixed
 
-    # 3. Смешанный случай (рост + порог) остаётся как сейчас
-    mixed_reasons = ["подорожала на 1000 ₽ (10%)", "ниже вашего порога 15000 ₽"]
-    text_mixed = build_notification(sub, offer, mixed_reasons)
-    lines_mixed = text_mixed.split("\n")
+    threshold = build_notification(sub, offer, ["ниже вашего порога 15000 ₽"])
+    assert threshold.splitlines()[0] == "🎯 <b>Цена в пределах бюджета</b>"
 
-    assert lines_mixed[0] == "🔔 <b>Цена изменилась</b>"
-    assert "📈 Причина: подорожала на 1000 ₽ (10%); ниже вашего порога 15000 ₽" in lines_mixed
-    assert "📈 <b>Цены дорожают</b>" not in text_mixed
-    assert hint not in text_mixed
-
+    minimum = build_notification(sub, offer, ["новый минимум"])
+    assert minimum.splitlines()[0] == "📉 <b>Новый минимум цены</b>"
 
 @pytest.mark.asyncio
 async def test_scheduler_run_once_price_rise_end_to_end(store, clock, today):
@@ -331,9 +318,9 @@ async def test_scheduler_run_once_price_rise_end_to_end(store, clock, today):
 
     chat_id, text, markup = sent_notifications[0]
     assert chat_id == 101
-    assert "📈 <b>Цены дорожают</b>" in text
-    assert "⚠️ Причина: подорожала на 1000 ₽ (10%)" in text
-    assert "Если планируете лететь, возможно, стоит не откладывать покупку." in text
+    assert "📈 <b>Цена выросла" in text
+    assert "выросла на 1 000 ₽ (+10%)" in text
+    assert "не откладывать" not in text
 
     # Проверяем обновление подписки
     sub_after = store.get(sub.id)
@@ -360,4 +347,4 @@ async def test_scheduler_run_once_price_rise_end_to_end(store, clock, today):
     assert len(sent_notifications) == 2
 
     chat_id5, text5, _ = sent_notifications[1]
-    assert "⚠️ Причина: подорожала на 1100 ₽ (10%)" in text5
+    assert "выросла на 1 100 ₽ (+10%)" in text5

@@ -316,14 +316,16 @@ def test_build_compact_report_pool_no_dups_and_card_text():
     assert rep.alts is not None
     assert len(rep.alts) == 2
 
-    # В тексте отчёта есть строка с альтернативными ценами
-    full_text = "\n".join(chunks)
-    assert "такой же" in full_text
-    assert "💰 такой же:" in full_text
-    assert "Яндекс" in full_text
-    assert "Aviasales" in full_text
-    assert "2 176" in full_text.replace("\xa0", " ")
-    assert "2 200" in full_text.replace("\xa0", " ")
+    # Альтернативные цены в подробностях, сводка остаётся короткой.
+    assert "Яндекс" not in "\n".join(chunks)
+    from avia.formatting import format_details
+
+    details = format_details(rep, q).replace("\xa0", " ")
+    assert "Этот рейс у других продавцов" in details
+    assert "Яндекс" in details
+    assert "Aviasales" in details
+    assert "2 176" in details
+    assert "2 200" in details
 
 
 def test_original_offers_not_mutated():

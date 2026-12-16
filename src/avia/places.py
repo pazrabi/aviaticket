@@ -220,6 +220,14 @@ def airports_of(city_code: str) -> list[Place]:
     return list(cat.airports_by_city.get(city_code.strip().upper(), []))
 
 
+def place_country(code: str) -> str | None:
+    catalog = _get_catalog()
+    city = catalog.cities_by_code.get(code)
+    if city is None and (airport := catalog.airports_by_code.get(code)):
+        city = catalog.cities_by_code.get(airport[1])
+    return city[3] if city and len(city) > 3 and city[3] else None
+
+
 def place_name(code: str) -> str:
     raw = code.strip()
     c = raw.upper()
