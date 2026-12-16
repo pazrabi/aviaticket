@@ -97,15 +97,30 @@ def parse_passengers(s: str) -> int:
     raise ParseError("число пассажиров: от 1 до 9")
 
 
+def parse_route(text: str) -> tuple[str, str]:
+    tokens = text.replace("→", " ").split()
+    if len(tokens) < 2 or len(tokens) > 10:
+        raise ParseError("Укажите город вылета и город назначения.")
+    for split in range(1, len(tokens)):
+        try:
+            origin = to_iata(" ".join(tokens[:split]))
+            destination = to_iata(" ".join(tokens[split:]))
+        except ParseError:
+            if len(tokens) == 2:
+                raise
+            continue
+        if origin == destination:
+            raise ParseError("города вылета и прилёта совпадают")
+        return origin, destination
+    raise ParseError("Не удалось распознать оба города.")
+
+
 def parse_query(text: str, today: date | None = None) -> Query:
-    """Принимает аргументы после команды: «Москва Алматы 10.12 2»."""
+    """Разбирает маршрут, дату и необязательное число взрослых."""
     args = text.split()
     if len(args) < 3:
         raise ParseError("Формат: /price Москва Алматы 10.12 [пассажиров]")
-    adults = 1
-    if len(args) >= 4:
-        adults = parse_passengers(args[3])
-    o, d = to_iata(args[0]), to_iata(args[1])
-    if o == d:
-        raise ParseError("города вылета и прилёта совпадают")
-    return Query(o, d, parse_date(args[2], today), adults)
+    adults = parse_passengers(args.pop()) if args[-1].isdigit() else 1
+    depart = parse_date(args.pop(), today)
+    origin, destination = parse_route(" ".join(args))
+    return Query(origin, destination, depart, adults)

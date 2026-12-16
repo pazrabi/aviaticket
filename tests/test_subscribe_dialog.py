@@ -41,17 +41,17 @@ def test_subscribe_from_results_flow(dialog, store, subs):
     o1 = Offer(site="s1", price=9500, currency="RUB", offer_id="off1")
     o2 = Offer(site="s2", price=12000, currency="RUB", offer_id="off2")
     results = [SiteResult("s1", True, [o1]), SiteResult("s2", True, [o2])]
-    store.put(chat_id, q, results, "any", [o1, o2])
+    store.put(chat_id, q, results, "any", [o1, o2], result_id="d1")
 
     dialog.sessions[chat_id] = Session(step=Step.DONE, dialog_id="d1")
     replies = dialog.on_callback(chat_id, "track:d1")
 
     assert len(replies) == 1
     rep = replies[0]
-    assert rep.answer == "Подписка оформлена"
+    assert rep.answer == "Отслеживание включено"
     assert "Слежу за ценой" in rep.text
-    assert f"Сейчас от <b>{money(9500, 'RUB')}</b>" in rep.text
-    assert "Пришлю сообщение, когда цена изменится." in rep.text
+    assert f"Последняя найденная цена <b>{money(9500, 'RUB')}</b>" in rep.text
+    assert "Уведомления · Все события" in rep.text
 
     active = subs.list_active(chat_id)
     assert len(active) == 1
@@ -62,11 +62,8 @@ def test_subscribe_from_results_flow(dialog, store, subs):
     assert sub.return_date == date(2026, 12, 4)
     assert subs.first_price(sub.id) == 9500
 
-    assert rep.keyboard == [
-        [("🎯 Порог цены", f"thr:{sub.id}")],
-        [("🔔 Мои отслеживания", "menu:track")],
-        [("🔎 Новый поиск", "menu:go")],
-    ]
+    assert ("Задать бюджет", f"thr:{sub.id}") in rep.keyboard[0]
+    assert ("История цен", f"hist:sub:{sub.id}") in rep.keyboard[1]
 
 
 def test_subscribe_duplicate_not_duplicated(dialog, store, subs):
@@ -74,16 +71,15 @@ def test_subscribe_duplicate_not_duplicated(dialog, store, subs):
     chat_id = 101
     q = Query(origin="MOW", destination="LED", depart=date(2026, 12, 10))
     o = Offer(site="s1", price=4000, currency="RUB", offer_id="off_mow")
-    store.put(chat_id, q, [SiteResult("s1", True, [o])], "any", [o])
+    store.put(chat_id, q, [SiteResult("s1", True, [o])], "any", [o], result_id="d1")
 
     rep1 = dialog.on_callback(chat_id, "track:d1")[0]
-    assert "Вы уже следите за этим маршрутом" not in rep1.text
+    assert "Уже слежу за ценой маршрута" not in rep1.text
     assert subs.count_active(chat_id) == 1
 
     rep2 = dialog.on_callback(chat_id, "track:d1")[0]
-    assert "Вы уже следите за этим маршрутом." in rep2.text
-    assert "Слежу за ценой" in rep2.text
-    assert rep2.answer == "Подписка оформлена"
+    assert "Уже слежу за ценой маршрута" in rep2.text
+    assert rep2.answer == "Отслеживание уже включено"
     assert subs.count_active(chat_id) == 1
 
 
@@ -91,10 +87,10 @@ def test_subscribe_without_offers(dialog, store, subs):
     """Подписка при отсутствии билетов сообщает об этом и не пишет цену."""
     chat_id = 102
     q = Query(origin="KUF", destination="AER", depart=date(2026, 12, 5))
-    store.put(chat_id, q, [SiteResult("s1", True, [])], "any", [])
+    store.put(chat_id, q, [SiteResult("s1", True, [])], "any", [], result_id="d1")
 
     rep = dialog.on_callback(chat_id, "track:d1")[0]
-    assert "Пока билетов нет, пришлю, когда появятся." in rep.text
+    assert "Жду первой проверки" in rep.text
     assert "Сейчас от" not in rep.text
 
     active = subs.list_active(chat_id)
@@ -108,10 +104,10 @@ def test_subscribe_with_filters_formatting(dialog, store, subs):
     q = Query(origin="KUF", destination="EVN", depart=date(2026, 12, 1))
     crit = SearchCriteria(max_transfers=0)
     o = Offer(site="s1", price=9500, currency="RUB")
-    store.put(chat_id, q, [SiteResult("s1", True, [o])], "with", [o], criteria=crit)
+    store.put(chat_id, q, [SiteResult("s1", True, [o])], "with", [o], criteria=crit, result_id="d1")
 
     rep = dialog.on_callback(chat_id, "track:d1")[0]
-    assert "с багажом, пересадки: только прямые" in rep.text
+    assert "с багажом · пересадки: только прямые" in rep.text
 
 
 def test_subscribe_limit(dialog, store, subs):
@@ -127,7 +123,7 @@ def test_subscribe_limit(dialog, store, subs):
 
     q_new = Query(origin="KUF", destination="AER", depart=date(2026, 12, 25))
     o = Offer(site="s1", price=5000, currency="RUB")
-    store.put(chat_id, q_new, [SiteResult("s1", True, [o])], "any", [o])
+    store.put(chat_id, q_new, [SiteResult("s1", True, [o])], "any", [o], result_id="d_lim")
 
     rep_limit = dialog.on_callback(chat_id, "track:d_lim")[0]
     assert f"Лимит отслеживаний: {MAX_SUBSCRIPTIONS}" in rep_limit.text
@@ -136,9 +132,9 @@ def test_subscribe_limit(dialog, store, subs):
 
     # Повтор уже существующей подписки при полном лимите — разрешён
     q_existing = Query(origin="MOW", destination="LED", depart=date(2026, 12, 1))
-    store.put(chat_id, q_existing, [SiteResult("s1", True, [o])], "any", [o])
+    store.put(chat_id, q_existing, [SiteResult("s1", True, [o])], "any", [o], result_id="d_dup")
     rep_dup = dialog.on_callback(chat_id, "track:d_dup")[0]
-    assert "Вы уже следите за этим маршрутом." in rep_dup.text
+    assert "Уже слежу за ценой маршрута" in rep_dup.text
     assert subs.count_active(chat_id) == MAX_SUBSCRIPTIONS
 
 
@@ -148,7 +144,7 @@ def test_subscriptions_unavailable_when_subs_is_none():
     d = Dialog(store=store, subs=None)
     chat_id = 105
     q = Query(origin="MOW", destination="LED", depart=date(2026, 12, 10))
-    store.put(chat_id, q, [], "any", [])
+    store.put(chat_id, q, [], "any", [], result_id="d1")
 
     # track
     rep_track = d.on_callback(chat_id, "track:d1")[0]
@@ -170,8 +166,8 @@ def test_subscriptions_unavailable_when_subs_is_none():
 def test_subscribe_snapshot_expired(dialog):
     """При устаревшем снимке поиск сообщает об этом."""
     rep = dialog.on_callback(106, "track:d1")[0]
-    assert "Результаты поиска устарели, начните новый поиск" in rep.text
-    assert rep.keyboard == [[("🔎 Найти билет", "menu:go")]]
+    assert "Результаты устарели" in rep.text
+    assert rep.keyboard == [[("Найти билеты", "menu:go")]]
 
 
 def test_my_subscriptions_list_empty_and_items(dialog, subs):
@@ -179,8 +175,8 @@ def test_my_subscriptions_list_empty_and_items(dialog, subs):
     chat_id = 107
     # Пустой список
     rep_empty = dialog.on_callback(chat_id, "menu:track")[0]
-    assert "Пока ничего не отслеживается" in rep_empty.text
-    assert rep_empty.keyboard == [[("🔎 Найти билет", "menu:go")]]
+    assert "Пока нет отслеживаний" in rep_empty.text
+    assert rep_empty.keyboard == [[("Найти билеты", "menu:go")]]
 
     # Создаём подписку 1: Самара → Ереван, 01.12–04.12, 1 пасс. · пересадки: только прямые · порог 9 000 ₽ · от 9 500 ₽
     q1 = Query(
@@ -206,15 +202,16 @@ def test_my_subscriptions_list_empty_and_items(dialog, subs):
 
     rep_list = dialog.on_callback(chat_id, "menu:track")[0]
     normalized_text = rep_list.text.replace("\xa0", " ")
-    expected_line1 = "<b>1. Самара → Ереван</b>\n📅 1 дек – 4 дек  ·  👤 1\n⚙️ пересадки: только прямые\n💰 от 9 500 ₽\n🎯 порог 9 000 ₽"
-    expected_line2 = "<b>2. Москва → Сочи</b>\n📅 15 янв  ·  👤 2\n⚙️ без багажа"
-    assert expected_line1 in normalized_text
-    assert expected_line2 in normalized_text
-
+    assert "<b>Самара → Ереван</b> · 1 дек – 4 дек" in normalized_text
+    assert "Последняя найденная цена <b>9 500 ₽</b>" in normalized_text
+    assert "Минимум за всё время 9 500 ₽" in normalized_text
+    assert "Бюджет до 9 000 ₽" in normalized_text
+    assert "<b>Москва → Сочи</b> · 15 янв" in normalized_text
+    assert "без багажа" in normalized_text
     assert rep_list.keyboard == [
-        [("🎯 Порог №1", f"thr:{sub1.id}"), ("🔕 Отключить №1", f"unsub:{sub1.id}")],
-        [("🎯 Порог №2", f"thr:{sub2.id}"), ("🔕 Отключить №2", f"unsub:{sub2.id}")],
-        [("🔎 Найти билет", "menu:go")],
+        [("Самара → Ереван · 1 дек", f"sub:{sub1.id}")],
+        [("Москва → Сочи · 15 янв", f"sub:{sub2.id}")],
+        [("Найти билеты", "menu:go")],
     ]
 
 
@@ -238,12 +235,12 @@ def test_unsub_flow(dialog, subs):
 
     # Своя подписка
     rep_own = dialog.on_callback(chat_id, f"unsub:{sub.id}")[0]
-    assert rep_own.text == "🔕 <b>Отслеживание отключено</b>"
-    assert rep_own.answer == "🔕 <b>Отслеживание отключено</b>"
-    assert rep_own.keyboard == [
-        [("🔔 Мои отслеживания", "menu:track")],
-        [("🔎 Новый поиск", "menu:go")],
-    ]
+    assert rep_own.text == "Отслеживание отключено · <b>Москва → Санкт-Петербург</b>"
+    assert rep_own.answer == "Отслеживание отключено"
+    assert rep_own.keyboard[0] == [("Вернуть отслеживание", f"restore:{sub.id}")]
+    assert dialog.on_callback(chat_id, f"restore:{sub.id}")[0].answer == "Отслеживание восстановлено"
+    assert subs.get(sub.id).active
+    subs.deactivate(sub.id, chat_id)
     assert subs.count_active(chat_id) == 0
 
 
@@ -255,34 +252,33 @@ def test_threshold_flow(dialog, subs):
 
     # Вход
     rep_enter = dialog.on_callback(chat_id, f"thr:{sub.id}")[0]
-    assert "Порог цены" in rep_enter.text
+    assert "Какой у вас бюджет" in rep_enter.text
     sess = dialog.sessions[chat_id]
     assert sess.step == Step.THRESHOLD
     assert sess.threshold_sub_id == sub.id
-    assert rep_enter.keyboard == [[("✖ Отмена", f"cancel:{sess.dialog_id}")]]
+    assert rep_enter.keyboard == [[("Отмена", f"cancel:{sess.dialog_id}")]]
 
     # Мусорный ввод текста
     rep_bad = dialog.on_text(chat_id, "десять тысяч")[0]
-    assert "Нужно число в рублях" in rep_bad.text
+    assert "Введите сумму в рублях" in rep_bad.text
     assert dialog.sessions[chat_id].step == Step.THRESHOLD
 
     # Отрицательное число
     rep_neg = dialog.on_text(chat_id, "-500")[0]
-    assert "Нужно число в рублях" in rep_neg.text
+    assert "Введите сумму в рублях" in rep_neg.text
     assert dialog.sessions[chat_id].step == Step.THRESHOLD
 
     # Корректный ввод с пробелами и ₽
     rep_ok = dialog.on_text(chat_id, " 9 000 ₽ ")[0]
-    assert f"🎯 Порог <b>{money(9000, 'RUB')}</b> сохранён" == rep_ok.text
-    assert rep_ok.keyboard == [[("🔔 Мои отслеживания", "menu:track")]]
+    assert rep_ok.answer == "Бюджет сохранён"
+    assert ("Убрать бюджет", f"clearbudget:{sub.id}") in rep_ok.keyboard[0]
     assert dialog.sessions[chat_id].step == Step.DONE
     assert subs.get(sub.id).threshold == 9000
 
     # Сброс порога вводом 0
     dialog.on_callback(chat_id, f"thr:{sub.id}")
     rep_zero = dialog.on_text(chat_id, "0 ₽")[0]
-    assert rep_zero.text == "🎯 Порог убран"
-    assert rep_zero.keyboard == [[("🔔 Мои отслеживания", "menu:track")]]
+    assert rep_zero.answer == "Бюджет убран"
     assert dialog.sessions[chat_id].step == Step.DONE
     assert subs.get(sub.id).threshold is None
 
@@ -290,7 +286,7 @@ def test_threshold_flow(dialog, subs):
     dialog.on_callback(chat_id, f"thr:{sub.id}")
     curr_sess = dialog.sessions[chat_id]
     rep_cancel = dialog.on_callback(chat_id, f"cancel:{curr_sess.dialog_id}")[0]
-    assert "Дешёвые авиабилеты" in rep_cancel.text
+    assert "Москва → Санкт-Петербург" in rep_cancel.text
 
 
 def test_card_details_and_compact_keyboard_contain_track(dialog, store):
@@ -299,19 +295,19 @@ def test_card_details_and_compact_keyboard_contain_track(dialog, store):
     d_id = "test_d"
     kb = compact_keyboard(d_id, has_more=False)
     # Ряд с track отдельный
-    assert ("🔔 Следить за ценой", f"track:{d_id}") in [b for row in kb for b in row]
+    assert ("Следить за ценой маршрута", f"track:{d_id}") in [b for row in kb for b in row]
 
     # Карточка деталей
     q = Query(origin="MOW", destination="LED", depart=date(2026, 12, 10))
     o = Offer(site="s1", price=5000, airline="SU")
-    store.put(chat_id, q, [SiteResult("s1", True, [o])], "any", [o])
+    store.put(chat_id, q, [SiteResult("s1", True, [o])], "any", [o], result_id=d_id)
     dialog.sessions[chat_id] = Session(step=Step.DONE, dialog_id=d_id)
 
     rep_card = dialog.on_text(chat_id, "1")[0]
     card_kb = rep_card.keyboard or []
     track_btns = [b for row in card_kb for b in row if b[1] == f"track:{d_id}"]
     assert len(track_btns) == 1
-    assert track_btns[0][0] == "🔔 Следить за ценой"
+    assert track_btns[0][0] == "Следить за ценой маршрута"
 
 
 def test_all_callback_data_len_le_64(dialog, store, subs):
@@ -319,7 +315,7 @@ def test_all_callback_data_len_le_64(dialog, store, subs):
     chat_id = 111
     q = Query(origin="KUF", destination="EVN", depart=date(2026, 12, 1), return_date=date(2026, 12, 4))
     o = Offer(site="s1", price=9500, currency="RUB")
-    store.put(chat_id, q, [SiteResult("s1", True, [o])], "any", [o])
+    store.put(chat_id, q, [SiteResult("s1", True, [o])], "any", [o], result_id="d_test")
     dialog.sessions[chat_id] = Session(step=Step.DONE, dialog_id="d_test")
 
     keyboards = []

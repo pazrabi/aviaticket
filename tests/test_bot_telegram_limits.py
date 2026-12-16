@@ -65,10 +65,12 @@ async def test_send_message_delivered_after_retry_after_pause(tmp_path):
         return tg_ok({"message_id": 5})
 
     bot, slept = make_bot(handler, tmp_path)
-    res = await bot.send(1, "<b>12 345 ₽</b>", reply_markup={"inline_keyboard": []})
+    text = '<a href="https://example.com/ticket">12 345 ₽</a>'
+    res = await bot.send(1, text, reply_markup={"inline_keyboard": []})
     assert res == {"message_id": 5}
     assert slept == [7.0]
-    assert [b["text"] for b in bodies] == ["<b>12 345 ₽</b>", "<b>12 345 ₽</b>"]
+    assert [b["text"] for b in bodies] == [text, text]
+    assert all(b["link_preview_options"] == {"is_disabled": True} for b in bodies)
     assert bodies[-1]["reply_markup"] == {"inline_keyboard": []}
 
 
@@ -83,12 +85,14 @@ async def test_edit_message_text_delivered_after_retry_after_pause(tmp_path):
         return tg_ok(True)
 
     bot, slept = make_bot(handler, tmp_path)
-    await bot._process_actions(1, [Reply(text="<b>Ещё варианты</b>", edit=True)], message_id=77)
+    text = '<a href="https://example.com/ticket">Ещё варианты</a>'
+    await bot._process_actions(1, [Reply(text=text, edit=True)], message_id=77)
     assert slept == [3.0]
     # правка доставлена после паузы, а не заменена новым сообщением
     assert [m for m, _ in seen] == ["editMessageText", "editMessageText"]
     assert seen[-1][1]["message_id"] == 77
-    assert seen[-1][1]["text"] == "<b>Ещё варианты</b>"
+    assert seen[-1][1]["text"] == text
+    assert all(body["link_preview_options"] == {"is_disabled": True} for _, body in seen)
 
 
 @pytest.mark.asyncio
@@ -144,6 +148,8 @@ async def test_retry_pause_does_not_hold_other_peoples_search(tmp_path, monkeypa
     def handler(req: httpx.Request) -> httpx.Response:
         method, body = method_of(req), json.loads(req.content)
         text = body.get("text", "")
+        if method == "editMessageText" and body["chat_id"] == SLOW_CHAT and text.startswith("КАРТОЧКА"):
+            return tg_429(30)
         if method == "sendMessage" and body["chat_id"] == SLOW_CHAT and text.startswith("КАРТОЧКА") and not card_429:
             card_429.append(1)
             return tg_429(30)
@@ -177,7 +183,7 @@ async def test_retry_pause_does_not_hold_other_peoples_search(tmp_path, monkeypa
         assert paused.is_set(), "карточка после 429 не ждёт retry_after"
 
         await asyncio.wait_for(bot._run_search(FAST_CHAT, request("KZN")), timeout=5)
-        assert ("sendMessage", FAST_CHAT, "КАРТОЧКА KZN") in delivered
+        assert ("editMessageText", FAST_CHAT, "КАРТОЧКА KZN") in delivered
         assert not slow.done()
         assert ("sendMessage", SLOW_CHAT, "КАРТОЧКА MOW") not in delivered
 
@@ -282,7 +288,7 @@ async def test_answer_callback_429_does_not_pause_and_search_runs(tmp_path, monk
     await asyncio.wait_for(bot.handle_callback(cq), timeout=2)
     assert slept == []
     assert ("answerCallbackQuery", None) in seen
-    assert ("sendMessage", "КАРТОЧКА MOW") in seen
+    assert ("editMessageText", "КАРТОЧКА MOW") in seen
     assert SLOW_CHAT not in bot.busy
     assert bot.dialog.sessions[SLOW_CHAT].step != Step.SEARCHING
 

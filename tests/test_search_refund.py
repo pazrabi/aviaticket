@@ -47,7 +47,7 @@ def clock(monkeypatch) -> list[float]:
 
 
 class FlakyBot(RecordingBot):
-    """RecordingBot, у которого sendMessage номер fail_send_on (с 1) падает, как сбой Telegram."""
+    """RecordingBot, который при необходимости не может доставить итог поиска."""
 
     def __init__(self, settings: Settings, fail_send_on: int | None = None) -> None:
         super().__init__(settings)
@@ -55,6 +55,8 @@ class FlakyBot(RecordingBot):
         self.sends = 0
 
     async def call(self, method: str, **params):
+        if self.fail_send_on is not None and method == "editMessageText" and params.get("reply_markup"):
+            raise RuntimeError("telegram editMessageText: Bad Gateway")
         if method == "sendMessage":
             self.sends += 1
             if self.sends == self.fail_send_on:
@@ -250,7 +252,10 @@ async def test_live_safety_fired_with_no_answers_refunds_attempt(tmp_path, monke
     await live(bot)
 
     assert today_count(bot) == SPENT_BEFORE
-    assert any("пока недоступен" in t for t in sent_texts(bot))
+    assert any(
+        m == "editMessageText" and "поиск сейчас недоступен по техническим причинам" in p["text"]
+        for m, p in bot.calls
+    )
 
 
 @pytest.mark.asyncio
@@ -335,10 +340,10 @@ async def test_refund_db_error_keeps_normal_reply(tmp_path, monkeypatch, caplog,
 
     await run(bot)
 
-    texts = sent_texts(bot)
+    texts = [p["text"] for m, p in bot.calls if m in {"sendMessage", "editMessageText"}]
     assert not any(t.startswith("⚠️") for t in texts)
-    assert len(texts) == 2  # сообщение ожидания и обычная выдача, без новых сообщений
-    assert "site1</b>: пока недоступен" in texts[-1]
+    assert len(texts) == 2  # сообщение ожидания и обычная выдача
+    assert "поиск сейчас недоступен по техническим причинам" in texts[-1]
     assert bot.dialog.sessions[PERSON_ID].step != Step.SEARCHING
     assert PERSON_ID not in bot.busy
     assert refund_calls == [PERSON_ID]

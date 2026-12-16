@@ -114,7 +114,7 @@ async def test_route_median_triggers_when_enough_measurements(store, history, cl
     assert count == 1
     assert len(sent) == 1
     _, text, _ = sent[0]
-    assert "на 30% ниже обычного" in text
+    assert "на 30% ниже обычной" in text
 
 
 @pytest.mark.asyncio
@@ -197,7 +197,8 @@ async def test_route_median_fallback_without_history(store, clock, today):
     assert count == 1
     assert len(sent) == 1
     _, text, _ = sent[0]
-    assert "на 30% ниже обычного" in text
+    assert "Цена снизилась" in text
+    assert store.notification_reason_counts(0)["ниже обычного"] == 1
 
 
 @pytest.mark.asyncio
@@ -240,14 +241,15 @@ async def test_route_median_fallback_on_history_error(store, history, clock, tod
     assert count == 1
     assert len(sent) == 1
     _, text, _ = sent[0]
-    assert "на 30% ниже обычного" in text
+    assert "Цена снизилась" in text
+    assert store.notification_reason_counts(0)["ниже обычного"] == 1
 
 
 # --- 2. Тесты extra_lines в build_notification ---
 
 
-def test_build_notification_extra_lines_position_and_hint_last():
-    """extra_lines добавляются отдельным блоком после карточки, а подсказка остаётся последней."""
+def test_build_notification_extra_lines_follow_price():
+    """extra_lines добавляются отдельным блоком без шаблонного совета о покупке."""
     sub = Subscription(
         id=1,
         chat_id=100,
@@ -271,7 +273,7 @@ def test_build_notification_extra_lines_position_and_hint_last():
     ]
     hint = "Если планируете лететь, возможно, стоит не откладывать покупку."
 
-    # Случай роста цены: есть подсказка hint
+    # Рост цены не добавляет шаблонный совет о покупке
     text_rise = build_notification(
         sub,
         offer,
@@ -280,16 +282,14 @@ def test_build_notification_extra_lines_position_and_hint_last():
     )
     lines_rise = text_rise.split("\n")
 
-    # Подсказка должна быть последней строкой
-    assert lines_rise[-1] == hint
+    assert hint not in text_rise
+    assert lines_rise[-1] == extra[-1]
 
     # extra_lines должны быть отдельным блоком перед подсказкой
     extra_idx = lines_rise.index(extra[0])
     assert lines_rise[extra_idx - 1] == ""  # пустая строка перед блоком аналитики
     assert lines_rise[extra_idx] == extra[0]
     assert lines_rise[extra_idx + 1] == extra[1]
-    assert lines_rise[extra_idx + 2] == ""  # пустая строка перед подсказкой
-    assert lines_rise[extra_idx + 3] == hint
 
     # Случай падения цены: подсказки hint нет, extra_lines идут после карточки билета
     text_drop = build_notification(
@@ -337,7 +337,7 @@ def test_build_notification_extra_lines_with_criteria():
         extra_lines=extra,
     )
     lines = text.split("\n")
-    assert lines[-1] == hint
+    assert lines[-1] == extra[-1]
     assert any("пересадки: только прямые" in l for l in lines)
     assert extra[0] in lines
 
@@ -366,7 +366,7 @@ def test_build_notification_without_extra_lines_identical():
 
 
 @pytest.mark.asyncio
-async def test_scheduler_run_once_includes_analytics_summary(store, history, clock, today):
+async def test_scheduler_run_once_keeps_alert_compact(store, history, clock, today):
     """При наличии истории планировщик добавляет до 3 строк аналитики в уведомление."""
     q = Query(origin="MOW", destination="LED", depart=date(2026, 12, 10), adults=1)
     sub = store.create(chat_id=101, query=q, baggage_mode="any", criteria=SearchCriteria(), now=clock())
@@ -416,8 +416,8 @@ async def test_scheduler_run_once_includes_analytics_summary(store, history, clo
     _, text, _ = sent[0]
 
     # Проверяем строки аналитики
-    assert "Дешевле, чем в" in text
-    assert "Чаще всего дешевле на Купибилет" in text
+    assert "Дешевле, чем в" not in text
+    assert "Чаще всего дешевле на Купибилет" not in text
 
 
 @pytest.mark.asyncio
@@ -466,7 +466,7 @@ async def test_scheduler_run_once_analytics_error_does_not_break_notify(store, h
     _, text, _ = sent[0]
 
     # Уведомление отправлено успешно, но без строк аналитики
-    assert "на 30% ниже обычного" in text
+    assert "на 30% ниже обычной" in text
     assert "Дешевле, чем в" not in text
 
 
@@ -513,7 +513,7 @@ async def test_scheduler_run_once_cheapest_site_stats_error_does_not_break_notif
     assert len(sent) == 1
     _, text, _ = sent[0]
 
-    assert "на 30% ниже обычного" in text
+    assert "на 30% ниже обычной" in text
     assert "Дешевле, чем в" not in text
     assert "Чаще всего дешевле на" not in text
 
@@ -532,38 +532,16 @@ def test_build_notification_markup_history_button():
     )
     markup = build_notification_markup(sub)
     kb = markup.get("inline_keyboard", [])
-    assert len(kb) == 3
-
-    # Строка 0: порог и отписка
-    row0 = kb[0]
-    assert len(row0) == 2
-    assert row0[0]["text"] == "🎯 Порог цены"
-    assert row0[0]["callback_data"] == "thr:77"
-    assert row0[1]["text"] == "🔕 Отписаться"
-    assert row0[1]["callback_data"] == "unsub:77"
-
-    # Строка 1: история
-    row1 = kb[1]
-    assert len(row1) == 1
-    assert row1[0]["text"] == "📊 История"
-    assert row1[0]["callback_data"] == "hist:sub:77"
-
-    # Строка 2: новый поиск
-    row2 = kb[2]
-    assert len(row2) == 1
-    assert row2[0]["text"] == "🔎 Новый поиск"
-    assert row2[0]["callback_data"] == "menu:go"
-
-    for row in kb:
-        for btn in row:
-            assert len(btn["callback_data"].encode("utf-8")) <= 64
-
+    assert kb == [[
+        {"text": "История цен", "callback_data": "hist:sub:77"},
+        {"text": "Настройки", "callback_data": "sub:77"},
+    ]]
 
 # --- 5. Тесты интеграции совета «брать или ждать» в Scheduler ---
 
 
 @pytest.mark.asyncio
-async def test_scheduler_run_once_includes_advice_and_preserves_rise_hint(store, history, clock, today):
+async def test_scheduler_run_once_includes_one_advice(store, history, clock, today):
     """Scheduler.run_once добавляет одну строку совета, а подсказка для роста остаётся последней."""
     q = Query(origin="MOW", destination="LED", depart=date(2026, 12, 11), adults=1)
     sub = store.create(chat_id=101, query=q, baggage_mode="any", criteria=SearchCriteria(), now=clock())
@@ -606,9 +584,9 @@ async def test_scheduler_run_once_includes_advice_and_preserves_rise_hint(store,
     assert len(sent) == 1
     _, text, _ = sent[0]
 
-    assert "💡 <b>Совет: брать</b> — " in text
+    assert "💡 <b>Совет: брать</b>" in text
     lines = text.split("\n")
-    assert lines[-1] == "Если планируете лететь, возможно, стоит не откладывать покупку."
+    assert lines[-1] == "💡 <b>Совет: брать</b>"
 
 
 @pytest.mark.asyncio
@@ -656,5 +634,5 @@ async def test_scheduler_run_once_advice_error_does_not_break_notification(store
     _, text, _ = sent[0]
 
     assert "Совет:" not in text
-    assert "Если планируете лететь, возможно, стоит не откладывать покупку." in text
+    assert "не откладывать" not in text
 

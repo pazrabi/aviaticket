@@ -120,7 +120,7 @@ async def test_bot_answer_callback_query_always_called():
     ans_calls = [p for m, p in bot.calls if m == "answerCallbackQuery"]
     assert len(ans_calls) == 1
     assert ans_calls[0]["callback_query_id"] == "cq_exp_2"
-    assert ans_calls[0]["text"] == "Диалог устарел, начните заново"
+    assert ans_calls[0]["text"] == "Результаты устарели"
 
     # Сценарий 3: Раздел отслеживания (menu:track)
     bot.calls.clear()
@@ -175,7 +175,7 @@ async def test_bot_busy_protection(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_bot_wait_msg_deleted_or_edited(monkeypatch):
-    """Сообщение «Ищу…» удаляется (deleteMessage), а если не вышло — editMessageText на «Готово»."""
+    """Сводка заменяет сообщение «Ищу…»."""
     bot = make_test_bot(allowed_ids={123})
 
     async def mock_search(q, s):
@@ -198,7 +198,8 @@ async def test_bot_wait_msg_deleted_or_edited(monkeypatch):
     assert len(wait_calls) == 1
     # Проверяем, что был вызов deleteMessage
     del_calls = [m for m, _ in bot.calls if m == "deleteMessage"]
-    assert len(del_calls) == 1
+    assert not del_calls
+    assert any(m == "editMessageText" and p.get("reply_markup") for m, p in bot.calls)
 
     # 2. Ошибка при deleteMessage -> editMessageText на «Готово»
     bot.calls.clear()
@@ -211,7 +212,8 @@ async def test_bot_wait_msg_deleted_or_edited(monkeypatch):
     await bot.handle(msg2)
 
     edit_calls = [p for m, p in bot.calls if m == "editMessageText" and p.get("text") == "Готово"]
-    assert len(edit_calls) == 1
+    assert not edit_calls
+    assert any(m == "editMessageText" and p.get("reply_markup") for m, p in bot.calls)
 
 
 @pytest.mark.asyncio
@@ -274,9 +276,9 @@ async def test_bot_price_command_works(monkeypatch):
     await bot.handle(msg)
 
     # Проверяем отправленные сообщения
-    send_texts = [p["text"] for m, p in bot.calls if m == "sendMessage"]
+    send_texts = [p["text"] for m, p in bot.calls if m in ("sendMessage", "editMessageText")]
     assert any("Ищу билеты" in t for t in send_texts)
-    assert any("TestAir" in t and "12 345" in t for t in send_texts)
+    assert any("12 345" in t and "Цены за всех пассажиров" in t for t in send_texts)
 
     # Проверяем, что снимок сохранился в store
     snap = bot.store.get(40)

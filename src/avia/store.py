@@ -23,6 +23,8 @@ class SearchSnapshot:
     view: str = "full"
     dropped_baggage: int = 0
     dropped_criteria: int = 0
+    result_id: str | None = None
+    initial_count: int | None = None
 
     def offer_by_number(self, n: int) -> Offer | None:
         """Возвращает билет по сквозному номеру из отчёта (нумерация с 1)."""
@@ -38,6 +40,7 @@ class ResultStore:
         self._ttl = ttl
         self._clock = clock
         self._data: dict[int | str, SearchSnapshot] = {}
+        self._queries: dict[int | str, dict[str, tuple[Query, str, SearchCriteria]]] = {}
 
     def put(
         self,
@@ -52,6 +55,7 @@ class ResultStore:
         view: str = "full",
         dropped_baggage: int = 0,
         dropped_criteria: int = 0,
+        result_id: str | None = None,
     ) -> SearchSnapshot:
         """Сохраняет снимок поиска чата."""
         snapshot = SearchSnapshot(
@@ -66,9 +70,33 @@ class ResultStore:
             view=view,
             dropped_baggage=dropped_baggage,
             dropped_criteria=dropped_criteria,
+            result_id=result_id,
+            initial_count=len(flat) if view == "compact" else None,
         )
+        previous = self._data.get(chat_id)
+        if previous is not None:
+            self._remember_query(chat_id, previous)
         self._data[chat_id] = snapshot
+        self._remember_query(chat_id, snapshot)
         return snapshot
+
+    def _remember_query(self, chat_id: int | str, snapshot: SearchSnapshot) -> None:
+        if snapshot.result_id is not None:
+            self.remember_query(chat_id, snapshot.result_id, snapshot.query, snapshot.baggage_mode, snapshot.criteria)
+
+    def remember_query(
+        self, chat_id: int | str, result_id: str, query: Query, baggage_mode: str, criteria: SearchCriteria,
+    ) -> None:
+        queries = self._queries.setdefault(chat_id, {})
+        queries[result_id] = (query, baggage_mode, criteria)
+        if len(queries) > 10:
+            del queries[next(iter(queries))]
+
+    def parameters(self, chat_id: int | str, result_id: str) -> tuple[Query, str, SearchCriteria] | None:
+        snap = self._data.get(chat_id)
+        if snap is not None and snap.result_id == result_id:
+            return snap.query, snap.baggage_mode, snap.criteria
+        return self._queries.get(chat_id, {}).get(result_id)
 
     def get(self, chat_id: int | str) -> SearchSnapshot | None:
         """Возвращает снимок поиска или None, если он устарел (запись удаляется)."""
@@ -76,6 +104,7 @@ class ResultStore:
         if snapshot is None:
             return None
         if self._clock() - snapshot.created_at > self._ttl:
+            self._remember_query(chat_id, snapshot)
             del self._data[chat_id]
             return None
         return snapshot

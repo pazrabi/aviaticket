@@ -6,6 +6,7 @@ from datetime import date, datetime
 import html
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
+import time
 
 from avia import advice
 from avia.advice import (
@@ -508,7 +509,7 @@ async def test_bot_history_request_includes_advice(tmp_path, monkeypatch):
         bot.history.annotate(
             q,
             [SiteResult("aviasales", True, [Offer("aviasales", price=10000, offer_id=f"o{day}")])],
-            now=1000000.0 + day * 3600,
+            now=time.time() - (16 - day) * 3600,
             search_id=f"s{day}",
         )
 
@@ -520,9 +521,9 @@ async def test_bot_history_request_includes_advice(tmp_path, monkeypatch):
 
     assert len(bot.photos) == 1
     caption = bot.photos[0]["caption"]
-    assert "📊 <b>История цены</b>" in caption
+    assert "📊 <b>История цен</b>" in caption
     assert "💡 <b>Совет: брать</b>" in caption
-    assert "<i>Это подсказка по прошлым ценам, а не обещание: цены могут вести себя иначе.</i>" in caption
+    assert "Уверенность:" in caption
 
 
 @pytest.mark.asyncio
@@ -544,7 +545,7 @@ async def test_bot_history_request_truncates_disclaimer_if_too_long(tmp_path, mo
         bot.history.annotate(
             q,
             [SiteResult("aviasales", True, [Offer("aviasales", price=10000, offer_id=f"o{day}")])],
-            now=1000000.0 + day * 3600,
+            now=time.time() - (16 - day) * 3600,
             search_id=f"s{day}",
         )
 
@@ -623,10 +624,10 @@ async def test_scheduler_run_once_includes_advice_line(tmp_path):
     _, text, _ = sent[0]
 
     # Проверяем наличие одной строки совета
-    assert "💡 <b>Совет: брать</b> — " in text
+    assert "💡 <b>Совет: брать</b>" in text
     # Проверяем, что подсказка для роста остаётся строго последней строкой
     lines = text.split("\n")
-    assert lines[-1] == "Если планируете лететь, возможно, стоит не откладывать покупку."
+    assert lines[-1] == "💡 <b>Совет: брать</b>"
 
 
 @pytest.mark.asyncio
@@ -683,4 +684,4 @@ async def test_scheduler_run_once_advice_error_does_not_break_notify(tmp_path, m
     _, text, _ = sent[0]
     # Уведомление ушло успешно, но без совета
     assert "Совет:" not in text
-    assert "Если планируете лететь" in text
+    assert "Цена выросла" in text

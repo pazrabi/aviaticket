@@ -128,12 +128,11 @@ async def populate(bot, search: FakeSearch) -> asyncio.Task:
     await bot.handle(msg(309, "Сочи"))  # шаг DATE
     await to_baggage(bot, 310)  # шаг BAGGAGE
     d_id = await to_baggage(bot, 311)
-    await bot.handle_callback(cq(311, f"pax:{d_id}"))  # пассажиров 2
+    await bot.handle_callback(cq(311, f"pax:{d_id}:2"))  # пассажиров 2
     d_id = await to_baggage(bot, 312)
-    await bot.handle_callback(cq(312, f"pax:{d_id}"))
-    await bot.handle_callback(cq(312, f"pax:{d_id}"))  # 3 пассажира: FakeSearch держит поиск
+    await bot.handle_callback(cq(312, f"pax:{d_id}:3"))  # 3 пассажира: FakeSearch держит поиск
     hung = asyncio.create_task(bot.handle_callback(cq(312, f"bag:{d_id}:any")))
-    await search.held.wait()
+    await asyncio.wait_for(search.held.wait(), timeout=5)
     return hung
 
 

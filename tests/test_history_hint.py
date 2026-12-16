@@ -195,7 +195,7 @@ async def test_bot_live_search_with_history_hint(monkeypatch, tmp_path):
     await bot._run_search(123, req)
 
     # Проверяем отправленные сообщения
-    send_calls = [params for method, params in bot.calls if method == "sendMessage"]
+    send_calls = [params for method, params in bot.calls if method in ("sendMessage", "editMessageText")]
     assert len(send_calls) >= 1
     # Последнее отправленное сообщение — карточка результатов
     final_card = send_calls[-1]["text"]
@@ -229,7 +229,7 @@ async def test_bot_live_search_flag_disabled(monkeypatch, tmp_path):
     req = SearchRequest(query=q, baggage_mode="any", criteria=SearchCriteria())
     await bot._run_search(123, req)
 
-    send_calls = [params for method, params in bot.calls if method == "sendMessage"]
+    send_calls = [params for method, params in bot.calls if method in ("sendMessage", "editMessageText")]
     final_card = send_calls[-1]["text"]
     assert "Ниже обычного" not in final_card
     assert "Выше обычного" not in final_card
@@ -263,7 +263,7 @@ async def test_bot_live_search_history_error_fallback(monkeypatch, tmp_path):
     # Не должно бросать исключение
     await bot._run_search(123, req)
 
-    send_calls = [params for method, params in bot.calls if method == "sendMessage"]
+    send_calls = [params for method, params in bot.calls if method in ("sendMessage", "editMessageText")]
     final_card = send_calls[-1]["text"]
     assert "8 000" in final_card
     assert "Ниже обычного" not in final_card

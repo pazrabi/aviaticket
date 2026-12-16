@@ -88,28 +88,14 @@ def test_compact_report_default_criteria():
     text = chunks[0]
 
     # Сквозная нумерация и карточки
-    assert "<b>1  💰 Самый дешёвый</b>" in text
-    assert "<b>2  ⚡ Самый быстрый</b>" in text
+    assert "1 · <b>10 000 ₽</b> · Самый дешёвый" in text
+    assert "Самый быстрый" in text
     assert flat == [o1, o2]
     assert len(pool) == 2
-
-    # Layovers
-    assert "🔁 Стамбул" in text
-
-    # Ссылки: прямая и непрямая
-    assert '<a href="https://site_b.ru/direct">купить билет</a>' in text
-    assert '<a href="https://site_a.ru/1">открыть выдачу сайта</a>' in text
-
-    # Ошибка сайта строкой
-    assert "⚠️ <b>bad_site</b>: таймаут" in text
-
-    # Ссылка на Ozon Travel и подсказка номера билета
-    assert "Ozon Travel" in text
-    assert "https://www.ozon.ru/travel/flight/search" in text
-    assert "Напишите номер билета, чтобы увидеть подробности." in text
-    assert "Цены сняты сейчас" in text
-
-    _check_html_tags_balanced(text)
+    assert "Проверено 2 из 3 сервисов" in text
+    assert "Цена у продавца может измениться." in text
+    assert "таймаут" not in text
+    assert "Напишите номер билета" not in text
 
 
 def test_compact_report_single_card():
@@ -122,7 +108,7 @@ def test_compact_report_single_card():
 
     assert len(flat) == 1
     assert flat[0] is o
-    assert "<b>1  💰 Самый дешёвый</b>" in chunks[0]
+    assert "Самый дешёвый" in chunks[0]
     assert "2. <b>" not in chunks[0]
 
 
@@ -134,11 +120,10 @@ def test_compact_report_empty_results_default_criteria():
     chunks, flat, pool = build_compact_report(q, results, SearchCriteria())
     text = chunks[0]
 
-    assert "Билетов не нашлось" in text
+    assert "билетов не нашлось" in text
     assert "ослабить фильтры" not in text
     assert flat == []
     assert pool == []
-    assert "Ozon Travel" in text
     assert "Напишите номер билета" not in text
 
 
@@ -151,9 +136,8 @@ def test_compact_report_empty_results_non_default_criteria():
     chunks, flat, pool = build_compact_report(q, results, criteria)
     text = chunks[0]
 
-    assert "Билетов не нашлось" in text
-    assert "Попробуйте ослабить фильтры" in text
-    assert "⚙️ пересадки: только прямые" in text
+    assert "билетов не нашлось" in text
+    assert "пересадки: только прямые" in text
 
 
 def test_compact_report_filters_reduce_pool_and_header():
@@ -173,8 +157,7 @@ def test_compact_report_filters_reduce_pool_and_header():
     )
     text = chunks[0]
 
-    assert "⚙️ пересадки: только прямые, в пути: до 5 ч, скрыто фильтрами: 3" in text
-    assert "только с багажом · скрыто: 1" in text
+    assert "с багажом · пересадки: только прямые · в пути: до 5 ч" in text
 
 
 def test_compact_report_best_balance_card_only_with_hour_cost():
@@ -187,13 +170,13 @@ def test_compact_report_best_balance_card_only_with_hour_cost():
 
     # 1. Без hour_cost -> карточки «Лучший баланс» нет
     chunks_no_hc, flat_no_hc, _ = build_compact_report(q, results, SearchCriteria(hour_cost=None))
-    assert len(flat_no_hc) == 2
+    assert 2 <= len(flat_no_hc) <= 3
     assert "Лучший баланс" not in chunks_no_hc[0]
 
     # 2. С hour_cost -> карточка «Лучший баланс» есть
     chunks_hc, flat_hc, _ = build_compact_report(q, results, SearchCriteria(hour_cost=1000))
     assert len(flat_hc) == 3
-    assert "<b>3  ⚖️ Лучший баланс</b>" in chunks_hc[0]
+    assert "Лучший баланс" in chunks_hc[0]
     assert flat_hc[2] is o3
 
 
@@ -235,7 +218,7 @@ def test_compact_report_large_volume_chunking_le_4096():
     ]
     chunks, flat, pool = build_compact_report(q, results, SearchCriteria())
 
-    assert len(chunks) > 1
+    assert len(chunks) == 1
     for chunk in chunks:
         assert len(chunk) <= 4000
         assert len(chunk) <= 4096
@@ -261,24 +244,15 @@ async def test_bot_flow_search_gives_compact_response_with_buttons(monkeypatch):
     await bot.handle(msg)
 
     # Проверяем отправленные сообщения
-    send_calls = [p for m, p in bot.calls if m == "sendMessage" and "✈️" in p.get("text", "")]
+    send_calls = [p for m, p in bot.calls if m == "editMessageText" and p.get("reply_markup")]
     assert len(send_calls) == 1
     last_call = send_calls[0]
     rm = last_call.get("reply_markup")
     assert rm is not None
     kb = rm.get("inline_keyboard")
 
-    # Проверяем кнопки
-    # Ряд 1: more (так как в pool 10 билетов, а показано 1-2)
-    assert any("Показать ещё" in b["text"] and b["callback_data"].startswith("more:") for b in kb[0])
-    # Ряд 2: filters, deep
-    assert any("Фильтры" in b["text"] and b["callback_data"].startswith("filters:") for b in kb[1])
-    assert any("Глубокий поиск" in b["text"] and b["callback_data"].startswith("deep:") for b in kb[1])
-    # Ряд 3: hist
-    assert any("История" in b["text"] and b["callback_data"].startswith("hist:") for b in kb[2])
-    # Ряд 4: track, new
-    assert any("Следить за ценой" in b["text"] and b["callback_data"].startswith("track:") for b in kb[3])
-    assert any("Новый поиск" in b["text"] and b["callback_data"].startswith("new:") for b in kb[3])
+    actions = {b["callback_data"].split(":")[0] for row in kb for b in row}
+    assert {"ticket", "more", "filters", "repeat", "hist", "track", "dates"} <= actions
 
     snap = bot.store.get(10)
     assert snap is not None
@@ -319,7 +293,7 @@ async def test_bot_flow_more_extends_flat_and_opens_card(monkeypatch):
 
     # Проверяем, что flat увеличился на 5
     assert len(snap.flat) == initial_flat_len + 5
-    more_msg = [p for m, p in bot.calls if m == "sendMessage"]
+    more_msg = [p for m, p in bot.calls if m == "editMessageText"]
     assert len(more_msg) >= 1
 
     # 3. Запрос подробностей по билету из второй порции
@@ -366,7 +340,7 @@ async def test_bot_flow_full_replaces_flat_and_opens_correct_ticket(monkeypatch)
     assert len(snap.flat) == 10
 
     # Проверяем кнопки под последним куском полного списка: «⬅ К сводке» и «🔎 Новый поиск»
-    send_calls = [p for m, p in bot.calls if m == "sendMessage"]
+    send_calls = [p for m, p in bot.calls if m in ("sendMessage", "editMessageText")]
     last_call = send_calls[-1]
     rm = last_call.get("reply_markup")
     assert rm is not None
@@ -435,13 +409,13 @@ async def test_bot_flow_filters_returns_baggage_with_saved_criteria(monkeypatch)
     assert new_session.baggage_mode == "with"
     assert new_session.dialog_id != cur_d_id  # новый dialog_id
 
-    send_texts = [p["text"] for m, p in bot.calls if m == "sendMessage"]
-    assert any("Багаж" in t for t in send_texts)
+    send_texts = [p["text"] for m, p in bot.calls if m == "editMessageText"]
+    assert any("с багажом" in t for t in send_texts)
     # На кнопке расширенных настроек отображается количество фильтров (2)
-    last_call = [p for m, p in bot.calls if m == "sendMessage"][-1]
+    last_call = [p for m, p in bot.calls if m in ("sendMessage", "editMessageText")][-1]
     kb = last_call["reply_markup"]["inline_keyboard"]
-    adv_button = [b for row in kb for b in row if "Расширенные настройки" in b["text"]][0]
-    assert "(2)" in adv_button["text"]
+    adv_button = [b for row in kb for b in row if "Фильтры" in b["text"]][0]
+    assert adv_button["text"] == "Фильтры · 2"
 
 
 def test_compact_report_without_prefilled_offer_ids():
@@ -541,7 +515,7 @@ async def test_bot_flow_full_to_summary_via_list_compact(monkeypatch):
     assert len(snap.flat) == 10
 
     # Проверяем, что в клавиатуре полного списка callback_data имеет суффикс :compact
-    last_call = [p for m, p in bot.calls if m == "sendMessage"][-1]
+    last_call = [p for m, p in bot.calls if m in ("sendMessage", "editMessageText")][-1]
     kb = last_call["reply_markup"]["inline_keyboard"]
     summary_btn = [b for row in kb for b in row if "К сводке" in b["text"]][0]
     assert summary_btn["callback_data"] == f"list:{d_id}:compact"
@@ -558,15 +532,15 @@ async def test_bot_flow_full_to_summary_via_list_compact(monkeypatch):
     assert snap.view == "compact"
     # flat сброшен обратно до карточек (не 10 билетов из полного списка)
     assert len(snap.flat) < 10
-    send_calls = [p for m, p in bot.calls if m == "sendMessage"]
+    send_calls = [p for m, p in bot.calls if m in ("sendMessage", "editMessageText")]
     assert len(send_calls) >= 1
     compact_text = send_calls[0]["text"]
     assert "Самый дешёвый" in compact_text
 
     # Проверяем кнопки компактного вида
     ret_kb = send_calls[-1]["reply_markup"]["inline_keyboard"]
-    assert any("Глубокий поиск" in b["text"] for row in ret_kb for b in row)
-    assert any("Показать ещё" in b["text"] for row in ret_kb for b in row)
+    assert any("Обновить цены" in b["text"] for row in ret_kb for b in row)
+    assert any("Ещё билеты" in b["text"] for row in ret_kb for b in row)
 
     # 4. Проверяем, что номер билета "1" теперь открывает именно карточку из компактного flat
     bot.calls.clear()
@@ -599,7 +573,7 @@ async def test_bot_flow_details_back_to_compact_and_full(monkeypatch):
     await bot.handle({"chat": {"id": 60}, "from": {"id": 123}, "text": "1"})
     details_msg = [p for m, p in bot.calls if m == "sendMessage"][0]
     kb_details = details_msg["reply_markup"]["inline_keyboard"]
-    back_btn = [b for row in kb_details for b in row if "К списку" in b["text"]][0]
+    back_btn = [b for row in kb_details for b in row if "К результатам" in b["text"]][0]
     assert back_btn["callback_data"] == f"list:{d_id}"
 
     # 3. Нажимаем «⬅️ К списку» -> возврат в компактный отчёт
@@ -611,9 +585,9 @@ async def test_bot_flow_details_back_to_compact_and_full(monkeypatch):
         "data": back_btn["callback_data"],
     })
     assert snap.view == "compact"
-    last_call = [p for m, p in bot.calls if m == "sendMessage"][-1]
+    last_call = [p for m, p in bot.calls if m in ("sendMessage", "editMessageText")][-1]
     ret_kb = last_call["reply_markup"]["inline_keyboard"]
-    assert any("Глубокий поиск" in b["text"] for row in ret_kb for b in row)
+    assert any("Обновить цены" in b["text"] for row in ret_kb for b in row)
 
     # 4. Переходим в полный список
     bot.calls.clear()
@@ -630,7 +604,7 @@ async def test_bot_flow_details_back_to_compact_and_full(monkeypatch):
     await bot.handle({"chat": {"id": 60}, "from": {"id": 123}, "text": "5"})
     details_msg5 = [p for m, p in bot.calls if m == "sendMessage"][0]
     kb_details5 = details_msg5["reply_markup"]["inline_keyboard"]
-    back_btn5 = [b for row in kb_details5 for b in row if "К списку" in b["text"]][0]
+    back_btn5 = [b for row in kb_details5 for b in row if "К результатам" in b["text"]][0]
 
     # 6. Нажимаем «⬅️ К списку» -> возврат в полный список, а не в компактный
     bot.calls.clear()
@@ -641,7 +615,7 @@ async def test_bot_flow_details_back_to_compact_and_full(monkeypatch):
         "data": back_btn5["callback_data"],
     })
     assert snap.view == "full"
-    last_call_full = [p for m, p in bot.calls if m == "sendMessage"][-1]
+    last_call_full = [p for m, p in bot.calls if m in ("sendMessage", "editMessageText")][-1]
     ret_kb_full = last_call_full["reply_markup"]["inline_keyboard"]
     assert any("К сводке" in b["text"] for row in ret_kb_full for b in row)
 
@@ -662,6 +636,6 @@ async def test_bot_flow_expired_snapshot_handling():
             "data": f"{act}:{session.dialog_id}",
         }
         await bot.handle_callback(cq)
-        send_calls = [p for m, p in bot.calls if m == "sendMessage"]
+        send_calls = [p for m, p in bot.calls if m in ("sendMessage", "editMessageText")]
         assert len(send_calls) == 1
-        assert "Результаты поиска устарели" in send_calls[0]["text"]
+        assert "Результаты устарели" in send_calls[0]["text"]

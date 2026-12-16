@@ -48,7 +48,7 @@ try:
                 # 2. С hour_cost -> карточка «Лучший баланс» есть
                 chunks_hc, flat_hc, _ = build_compact_report(q, results, SearchCriteria(hour_cost=1000))
                 assert len(flat_hc) == 3
-                assert "<b>3  ⚖️ Лучший баланс</b>" in chunks_hc[0]
+                assert "Лучший баланс" in chunks_hc[0]
                 assert flat_hc[2] is o3
 
             _orig_func.__code__ = _adapted_test.__code__
@@ -189,9 +189,10 @@ def test_build_compact_report_with_middle_card():
     assert len(flat) == 3
     assert flat == [cheap, fast, middle]
     text = chunks[0]
-    assert "<b>1  💰 Самый дешёвый</b>" in text
-    assert "<b>2  ⚡ Самый быстрый</b>" in text
-    assert "<b>3  ⚖️ Золотая середина (на 2 ч 30 м быстрее, +120 ₽)</b>" in text
+    assert "1 · <b>3 000 ₽</b> · Самый дешёвый" in text
+    assert "2 · <b>5 000 ₽</b> · Самый быстрый" in text
+    assert "3 · <b>3 120 ₽</b> · Золотая середина" in text
+    assert "на 2 ч 30 м быстрее, +120 ₽" in text
 
 
 def test_roundtrip_transfers_and_duration():

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date, datetime
+import time
 import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -58,16 +59,7 @@ def test_compact_keyboard_contains_history_button():
     d_id = "d_abc"
     kb = compact_keyboard(d_id, has_more=True)
 
-    # Строка истории
-    hist_rows = [row for row in kb if any(b[1] == f"hist:{d_id}" for b in row)]
-    assert len(hist_rows) == 1
-    assert hist_rows[0] == [("📊 История", f"hist:{d_id}")]
-
-    # Находится перед строкой с новым поиском
-    hist_idx = kb.index(hist_rows[0])
-    new_rows = [i for i, row in enumerate(kb) if any(b[1].startswith("new:") for b in row)]
-    assert len(new_rows) == 1
-    assert hist_idx < new_rows[0]
+    assert ("История цен", f"hist:{d_id}") in [b for row in kb for b in row]
 
 
 def test_on_callback_hist_dialog_id(tmp_path):
@@ -78,36 +70,19 @@ def test_on_callback_hist_dialog_id(tmp_path):
     chat_id = 10
 
     q = Query(origin="KUF", destination="EVN", depart=date(2026, 12, 1), return_date=date(2026, 12, 5))
-    store.put(chat_id, q, [], "any", [])
+    store.put(chat_id, q, [], "any", [], result_id="dialog123")
+    other = Query("MOW", "LED", date(2026, 12, 10))
+    store.put(chat_id, other, [], "any", [], result_id="new-dialog")
 
-    # Из store
     res = dialog.on_callback(chat_id, "hist:dialog123")
     assert len(res) == 1
     assert isinstance(res[0], HistoryRequest)
-    assert res[0].query.origin == "KUF"
-    assert res[0].query.destination == "EVN"
+    assert res[0].query == q
 
-    # Из session, если store пуст
-    store._data.clear()
-    dialog.sessions[chat_id] = Session(
-        step=Step.DONE,
-        origin="MOW",
-        destination="LED",
-        depart=date(2026, 12, 10),
-        dialog_id="dialog_sess",
-    )
-    res_sess = dialog.on_callback(chat_id, "hist:dialog_sess")
-    assert len(res_sess) == 1
-    assert isinstance(res_sess[0], HistoryRequest)
-    assert res_sess[0].query.origin == "MOW"
-    assert res_sess[0].query.destination == "LED"
-
-    # Если данных нет вообще -> Reply с фразой «Пока мало данных…»
-    dialog.sessions.clear()
     res_empty = dialog.on_callback(chat_id, "hist:unknown")
     assert len(res_empty) == 1
     assert isinstance(res_empty[0], Reply)
-    assert "Пока мало данных" in res_empty[0].text
+    assert "Результаты устарели" in res_empty[0].text
 
 
 def test_on_callback_hist_sub(tmp_path):
@@ -147,7 +122,7 @@ async def test_bot_process_history_request_with_png(tmp_path, monkeypatch):
         bot.history.annotate(
             q,
             [SiteResult("aviasales", True, [Offer("aviasales", price=10000 - day * 200, offer_id=f"o{day}")])],
-            now=1000000.0 + day * 86400,
+            now=time.time() - (15 - day) * 86400,
             search_id=f"s{day}",
         )
 
@@ -161,7 +136,7 @@ async def test_bot_process_history_request_with_png(tmp_path, monkeypatch):
     photo = bot.photos[0]
     assert photo["chat_id"] == 100
     assert photo["png"] == b"fake_png_data"
-    assert "📊 <b>История цены</b>" in photo["caption"]
+    assert "📊 <b>История цен</b>" in photo["caption"]
 
 
 @pytest.mark.asyncio
@@ -175,7 +150,7 @@ async def test_bot_process_history_request_fallback_text(tmp_path, monkeypatch):
         bot.history.annotate(
             q,
             [SiteResult("aviasales", True, [Offer("aviasales", price=10000, offer_id=f"o{day}")])],
-            now=1000000.0 + day * 86400,
+            now=time.time() - (15 - day) * 86400,
             search_id=f"s{day}",
         )
 
@@ -186,7 +161,7 @@ async def test_bot_process_history_request_fallback_text(tmp_path, monkeypatch):
     assert len(bot.photos) == 0
     send_calls = [p for m, p in bot.calls if m == "sendMessage"]
     assert len(send_calls) == 1
-    assert "📊 <b>История цены</b>" in send_calls[0]["text"]
+    assert "📊 <b>История цен</b>" in send_calls[0]["text"]
 
 
 @pytest.mark.asyncio
@@ -200,7 +175,7 @@ async def test_bot_process_history_request_no_data(tmp_path):
     assert len(bot.photos) == 0
     send_calls = [p for m, p in bot.calls if m == "sendMessage"]
     assert len(send_calls) == 1
-    assert "Пока мало данных" in send_calls[0]["text"]
+    assert "Пока нет замеров" in send_calls[0]["text"]
 
 
 @pytest.mark.asyncio
@@ -212,14 +187,14 @@ async def test_bot_process_history_request_error_handling(tmp_path, monkeypatch)
     def _broken_stats(q):
         raise RuntimeError("database crashed")
 
-    monkeypatch.setattr(bot.history, "route_stats", _broken_stats)
+    monkeypatch.setattr(bot.history, "route_series", _broken_stats)
 
     await bot._process_actions(100, [HistoryRequest(query=q)])
 
     assert len(bot.photos) == 0
     send_calls = [p for m, p in bot.calls if m == "sendMessage"]
     assert len(send_calls) == 1
-    assert "Не удалось построить график" in send_calls[0]["text"]
+    assert "Не удалось открыть историю цен" in send_calls[0]["text"]
 
 
 @pytest.mark.asyncio
@@ -229,7 +204,7 @@ async def test_history_rate_limit(tmp_path, monkeypatch):
     chat_id = 1
     d_id = "test_rate"
     q = Query(origin="MOW", destination="LED", depart=date(2026, 12, 10))
-    bot.store.put(chat_id, q, [], "any", [])
+    bot.store.put(chat_id, q, [], "any", [], result_id=d_id)
 
     monkeypatch.setattr("avia.charts.render_price_chart", lambda *args, **kwargs: None)
 
@@ -269,7 +244,7 @@ async def test_history_rate_limit(tmp_path, monkeypatch):
     await bot.handle_callback(cq_other)
     ans3 = [p for m, p in bot.calls if m == "answerCallbackQuery" and p.get("callback_query_id") == "cq_3"]
     assert len(ans3) == 1
-    assert ans3[0].get("text") is None
+    assert ans3[0].get("text") == "Результаты устарели"
 
     # По истечении 5 секунд первый чат снова работает
     bot._hist_times[chat_id] -= 6.0
@@ -345,7 +320,7 @@ async def test_bot_history_request_advice_inclusion_and_resilience(tmp_path, mon
         bot.history.annotate(
             q,
             [SiteResult("aviasales", True, [Offer("aviasales", price=10000, offer_id=f"o{day}")])],
-            now=1000000.0 + day * 86400,
+            now=time.time() - (15 - day) * 86400,
             search_id=f"s{day}",
         )
 
@@ -358,6 +333,6 @@ async def test_bot_history_request_advice_inclusion_and_resilience(tmp_path, mon
 
     assert len(bot.photos) == 1
     photo = bot.photos[0]
-    assert "📊 <b>История цены</b>" in photo["caption"]
+    assert "📊 <b>История цен</b>" in photo["caption"]
     assert "💡 <b>Совет: брать</b>" in photo["caption"]
 

@@ -12,6 +12,13 @@ from typing import Sequence
 from .criteria import SearchCriteria
 from .models import Query
 
+NOTIFICATION_MODES = {
+    "all": "Все события",
+    "drop": "Только снижение",
+    "changes": "Рост и снижение",
+    "budget": "Только в пределах бюджета",
+}
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS subscriptions (
     id                     INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -30,7 +37,8 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     last_notified_at       REAL,
     last_notified_price    INTEGER,
     last_notified_offer_id TEXT,
-    min_price              INTEGER
+    min_price              INTEGER,
+    notification_mode      TEXT NOT NULL DEFAULT 'all'
 );
 CREATE INDEX IF NOT EXISTS ix_subscriptions_chat_active ON subscriptions (chat_id, active);
 
@@ -134,6 +142,7 @@ class Subscription:
     last_notified_price: int | None = None
     last_notified_offer_id: str | None = None
     min_price: int | None = None
+    notification_mode: str = "all"
 
     def query(self) -> Query:
         return Query(
@@ -164,6 +173,10 @@ class SubscriptionStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as db:
             db.executescript(SCHEMA)
+            db.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(subscriptions)")}
+            if "notification_mode" not in columns:
+                db.execute("ALTER TABLE subscriptions ADD COLUMN notification_mode TEXT NOT NULL DEFAULT 'all'")
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=10)
@@ -194,6 +207,7 @@ class SubscriptionStore:
                 else None
             ),
             min_price=int(row["min_price"]) if row["min_price"] is not None else None,
+            notification_mode=row["notification_mode"],
         )
 
     def create(
@@ -315,14 +329,81 @@ class SubscriptionStore:
             )
             return cur.rowcount > 0
 
-    def set_threshold(self, sub_id: int, chat_id: int, price: int | None) -> bool:
+    def set_threshold(self, sub_id: int, chat_id: int, price: int | None, *, mode: str | None = None) -> bool:
+        if mode is not None and mode not in NOTIFICATION_MODES:
+            return False
         thresh = int(price) if price is not None else None
         with self._connect() as db:
             cur = db.execute(
-                "UPDATE subscriptions SET threshold = ? WHERE id = ? AND chat_id = ? AND active = 1",
-                (thresh, sub_id, int(chat_id)),
+                """
+                UPDATE subscriptions
+                SET threshold = ?,
+                    notification_mode = CASE
+                        WHEN ? IS NULL AND notification_mode = 'budget' THEN 'all'
+                        ELSE COALESCE(?, notification_mode)
+                    END
+                WHERE id = ? AND chat_id = ? AND active = 1
+                """,
+                (thresh, thresh, mode if thresh is not None else None, sub_id, int(chat_id)),
             )
             return cur.rowcount > 0
+
+    def set_notification_mode(self, sub_id: int, chat_id: int, mode: str) -> bool:
+        if mode not in NOTIFICATION_MODES:
+            return False
+        with self._connect() as db:
+            cur = db.execute(
+                """
+                UPDATE subscriptions SET notification_mode = ?
+                WHERE id = ? AND chat_id = ? AND active = 1
+                    AND (? != 'budget' OR threshold IS NOT NULL)
+                """,
+                (mode, sub_id, int(chat_id), mode),
+            )
+            return cur.rowcount > 0
+
+    def restore(self, sub_id: int, chat_id: int, today: date, limit: int) -> bool:
+        with self._connect() as db:
+            cur = db.execute(
+                """
+                UPDATE subscriptions AS old SET active = 1
+                WHERE id = ? AND chat_id = ? AND active = 0 AND depart >= ?
+                    AND (SELECT COUNT(*) FROM subscriptions AS active
+                         WHERE active.chat_id = old.chat_id AND active.active = 1) < ?
+                    AND NOT EXISTS (
+                        SELECT 1 FROM subscriptions AS active
+                        WHERE active.chat_id = old.chat_id AND active.active = 1
+                            AND active.origin = old.origin AND active.destination = old.destination
+                            AND active.depart = old.depart AND active.return_date IS old.return_date
+                            AND active.adults = old.adults AND active.baggage_mode = old.baggage_mode
+                            AND active.criteria = old.criteria
+                    )
+                """,
+                (sub_id, int(chat_id), today.isoformat(), limit),
+            )
+            return cur.rowcount > 0
+
+    def last_price(self, sub_id: int) -> tuple[int, str, float] | None:
+        with self._connect() as db:
+            row = db.execute(
+                """
+                SELECT price, currency, observed_at FROM sub_prices WHERE sub_id = ?
+                ORDER BY observed_at DESC, id DESC LIMIT 1
+                """,
+                (sub_id,),
+            ).fetchone()
+        return (int(row["price"]), row["currency"], float(row["observed_at"])) if row else None
+
+    def price_series(self, sub_id: int, since: float) -> list[tuple[float, int]]:
+        with self._connect() as db:
+            rows = db.execute(
+                """
+                SELECT observed_at, price FROM sub_prices
+                WHERE sub_id = ? AND observed_at >= ? ORDER BY observed_at, id
+                """,
+                (sub_id, since),
+            ).fetchall()
+        return [(float(row["observed_at"]), int(row["price"])) for row in rows]
 
     def expire_past(self, today: date) -> int:
         with self._connect() as db:
@@ -668,4 +749,10 @@ def evaluate(
     ):
         reasons = [r for r in reasons if r != "новый минимум" and not r.startswith("упала на ")]
 
+    if sub.notification_mode == "budget":
+        return [r for r in reasons if r.startswith("ниже вашего порога")]
+    if sub.notification_mode == "drop":
+        return [r for r in reasons if r == "новый минимум" or r.startswith("упала")]
+    if sub.notification_mode == "changes":
+        return [r for r in reasons if r == "новый минимум" or r.startswith(("упала", "подорожала"))]
     return reasons

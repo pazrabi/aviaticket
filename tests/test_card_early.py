@@ -260,15 +260,15 @@ async def test_flag_off_one_card_after_all_sites_texts_as_now(tmp_path, monkeypa
     search = await run(bot, monkeypatch, PLAN_MAIN)
 
     assert builds == [False]  # одна сборка, без pending_sites (без него вывод тот же — test_compact_report_*)
-    cards = cards_sent(bot)
+    cards = card_edits(bot)
     assert len(cards) == 1
     assert cards[0].t >= 45  # ждала aviasales
-    assert card_edits(bot) == []
+    assert not cards_sent(bot)
     assert [cards[0].params["text"]] == full_chunks(search)
     assert not any("ещё ищет" in t for t in texts(bot))
     # сообщение ожидания — первым, убрано после карточки
     assert bot.calls[0].method == "sendMessage" and not is_card(bot.calls[0])
-    assert bot.calls[-1].method == "deleteMessage"
+    assert bot.calls[-1].method == "editMessageText"
     assert bot.calls[-1].params["message_id"] == 301
     assert puts == [sorted(LIVE)]
     assert_search_closed(bot)
@@ -326,7 +326,7 @@ async def test_early_card_at_four_sites_then_edit_to_full(tmp_path, monkeypatch)
     assert 6 <= card.t < 30  # по четырём сайтам, не по времени и не по aviasales
     assert card.busy  # поиск идёт дальше: busy держим до конца, как в kt1-all
     early_text = html_to_plain(card.params["text"])
-    assert PENDING.format("Aviasales") in early_text
+    assert "Проверено 4 из 5 сервисов · поиск продолжается" in early_text
     assert TRIAL not in early_text  # пробный сайт в живом поиске не участвует — «ещё ищет» про него нет
     assert money(PRICES["kupibilet"], "RUB") in early_text
     assert money(PRICES["aviasales"], "RUB") not in early_text
@@ -341,7 +341,7 @@ async def test_early_card_at_four_sites_then_edit_to_full(tmp_path, monkeypatch)
     assert "ещё ищет" not in html_to_plain(edit.params["text"])
     # клавиатура та же: кнопки того же диалога, «Следить» и «Глубокий поиск» на месте
     callbacks = {b["callback_data"] for row in edit.params["reply_markup"]["inline_keyboard"] for b in row}
-    assert {f"track:{DIALOG_ID}", f"deep:{DIALOG_ID}", f"new:{DIALOG_ID}"} <= callbacks
+    assert {f"track:{DIALOG_ID}", f"repeat:{DIALOG_ID}", f"dates:{DIALOG_ID}"} <= callbacks
     # снимок выдачи: сначала ранний (4 сайта), после правки — полный (5)
     assert puts == [sorted(LIVE[1:]), sorted(LIVE)]
     assert bot.calls[-1].method == "deleteMessage" and bot.calls[-1].params["message_id"] == 301
@@ -366,8 +366,7 @@ async def test_early_card_at_30s_with_two_sites(tmp_path, monkeypatch):
     assert len(cards) == 1
     assert 30 <= cards[0].t < 60
     early_text = html_to_plain(cards[0].params["text"])
-    for label in ("Aviasales", "Яндекс Путешествия", "Ozon Travel"):
-        assert PENDING.format(label) in early_text
+    assert "Проверено 2 из 5 сервисов · поиск продолжается" in early_text
     edits = card_edits(bot)
     assert len(edits) == 1 and edits[0].t >= 70
     assert [edits[0].params["text"]] == full_chunks(search)
@@ -389,10 +388,10 @@ async def test_no_prices_by_30s_one_card_at_end(tmp_path, monkeypatch):
 
     search = await run(bot, monkeypatch, plan)
 
-    cards = cards_sent(bot)
+    cards = card_edits(bot)
     assert len(cards) == 1
     assert cards[0].t >= 60
-    assert card_edits(bot) == []
+    assert not cards_sent(bot)
     assert [cards[0].params["text"]] == full_chunks(search)
     assert not any("ещё ищет" in t for t in texts(bot))
     assert puts == [["aviasales", "ozon_travel", "yandex_travel"]]
@@ -412,9 +411,9 @@ async def test_all_sites_answered_before_trigger_one_card(tmp_path, monkeypatch)
 
     search = await run(bot, monkeypatch, plan)
 
-    cards = cards_sent(bot)
+    cards = card_edits(bot)
     assert len(cards) == 1 and cards[0].t >= 20
-    assert card_edits(bot) == []
+    assert not cards_sent(bot)
     assert [cards[0].params["text"]] == full_chunks(search)
     assert_search_closed(bot)
 
@@ -434,7 +433,7 @@ async def test_safety_after_early_card_edits_to_what_answered(tmp_path, monkeypa
     assert len(edits) == 1
     assert 90 <= edits[0].t < 140  # предохранитель 90 с
     full_text = html_to_plain(edits[0].params["text"])
-    assert "💤 Aviasales: пока недоступен" in full_text  # «сайт временно недоступен», как сейчас
+    assert "Проверено 4 из 5 сервисов" in full_text
     assert "ещё ищет" not in full_text
     assert puts == [sorted(LIVE[1:]), sorted(LIVE[1:])]
     assert_search_closed(bot)
@@ -552,9 +551,9 @@ async def test_no_early_card_when_filters_leave_nothing(tmp_path, monkeypatch):
 
     await run(bot, monkeypatch, plan, baggage_mode="with")
 
-    cards = cards_sent(bot)  # «Билетов не нашлось» с «ещё ищет» не шлём: ждём, одна карточка в конце
+    cards = card_edits(bot)  # «Билетов не нашлось» с «ещё ищет» не шлём: ждём, одна карточка в конце
     assert len(cards) == 1 and cards[0].t >= 45
-    assert card_edits(bot) == []
+    assert not cards_sent(bot)
     assert money(PRICES["aviasales"], "RUB") in html_to_plain(cards[0].params["text"])
     row = last_search_row(tmp_path)
     assert row["card_seconds"] == row["total_seconds"]
@@ -569,9 +568,9 @@ async def test_safety_before_early_seconds_one_card(tmp_path, monkeypatch):
 
     await run(bot, monkeypatch, plan)
 
-    cards = cards_sent(bot)
+    cards = card_edits(bot)
     assert len(cards) == 1 and 15 <= cards[0].t < 60  # предохранитель раньше CARD_EARLY_SECONDS
-    assert card_edits(bot) == []
+    assert not cards_sent(bot)
     assert not any("ещё ищет" in t for t in texts(bot))
     assert_search_closed(bot)
 
@@ -585,9 +584,8 @@ def test_compact_report_pending_lines_only_when_given():
 
     assert same == base
     plain = html_to_plain(early[0])
-    pending = "⏳ Aviasales ещё ищет\n⏳ Ozon Travel ещё ищет\n"
-    assert pending + "⚠️ Туту: таймаут" in plain  # над сайтами с ошибкой
-    assert html_to_plain(base[0]) == plain.replace(pending, "")
+    assert "Проверено 1 из 4 сервисов · поиск продолжается" in plain
+    assert "Проверено 1 из 2 сервисов" in html_to_plain(base[0])
 
 
 # --- метрики в searches --------------------------------------------------------------------------------------

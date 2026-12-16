@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date
+from datetime import timedelta, date
 from pathlib import Path
 import sqlite3
 import time
@@ -175,7 +175,7 @@ async def test_button_handler_without_snapshot(tmp_path):
     replies = bot.dialog.on_callback(123, "deep:none_dialog")
     assert len(replies) == 1
     assert isinstance(replies[0], Reply)
-    assert replies[0].text == "Сначала запустите обычный поиск"
+    assert replies[0].text == "Результаты устарели. Начните новый поиск."
 
     # 2. Вызов через handle_callback бота
     cq = {
@@ -188,7 +188,7 @@ async def test_button_handler_without_snapshot(tmp_path):
 
     # Бот ответил пользователю сообщением
     send_calls = [p for m, p in bot.calls if m == "sendMessage"]
-    assert any("Сначала запустите обычный поиск" in p.get("text", "") for p in send_calls)
+    assert any("Результаты устарели. Начните новый поиск." in p.get("text", "") for p in send_calls)
 
 
 @pytest.mark.asyncio
@@ -211,7 +211,7 @@ async def test_button_handler_with_snapshot_and_cache(tmp_path, monkeypatch):
     chat_id = 777
     bot.users.register(chat_id, "test_user", "Tester")
 
-    q = Query(origin="MOW", destination="LED", depart=date(2026, 12, 10))
+    q = Query(origin="MOW", destination="LED", depart=date.today() + timedelta(days=30))
     quick_offers = [Offer(site="site1", price=6000, duration="1 ч 30 м", offer_id="id_quick")]
     deep_offers = [Offer(site="site1", price=4500, duration="1 ч 20 м", offer_id="id_deep")]
 
@@ -222,9 +222,10 @@ async def test_button_handler_with_snapshot_and_cache(tmp_path, monkeypatch):
         [SiteResult("site1", True, quick_offers)],
         "any",
         quick_offers,
+        result_id="test_dialog",
     )
     d_id = "test_dialog"
-    bot.dialog.sessions[chat_id] = Session(step=Step.DONE, dialog_id=d_id, origin="MOW", destination="LED", depart=date(2026, 12, 10))
+    bot.dialog.sessions[chat_id] = Session(step=Step.DONE, dialog_id=d_id, origin="MOW", destination="LED", depart=q.depart)
 
     search_calls: list[dict] = []
 
@@ -256,10 +257,10 @@ async def test_button_handler_with_snapshot_and_cache(tmp_path, monkeypatch):
     assert row["cls"] == "deep"
 
     # 3. Отчёт содержит первую строку «🔬 Глубокий поиск: полная выдача»
-    send_calls = [p for m, p in bot.calls if m == "sendMessage" and "Глубокий поиск" in p.get("text", "")]
+    send_calls = [p for m, p in bot.calls if m == "sendMessage" and "Все варианты" in p.get("text", "")]
     assert len(send_calls) >= 1
     report_text = send_calls[-1]["text"]
-    assert report_text.splitlines()[0] == "🔬 Глубокий поиск: полная выдача"
+    assert report_text.splitlines()[0] == "Все варианты"
 
     # 4. Проверяем, что 1 поиск списался из дневного лимита
     user_info = bot.users.get(chat_id)
@@ -286,10 +287,10 @@ async def test_button_handler_with_snapshot_and_cache(tmp_path, monkeypatch):
     assert user_info_after.total_searches == 1
 
     # Отчёт отправлен из кеша с пометкой о возрасте кеша
-    cached_sends = [p for m, p in bot.calls if m == "sendMessage" and "Глубокий поиск" in p.get("text", "")]
+    cached_sends = [p for m, p in bot.calls if m == "sendMessage" and "Все варианты" in p.get("text", "")]
     assert len(cached_sends) >= 1
     cached_report = cached_sends[-1]["text"]
-    assert cached_report.splitlines()[0] == "🔬 Глубокий поиск: полная выдача"
+    assert cached_report.splitlines()[0] == "Все варианты"
     assert "из кеша, возраст" in cached_report
 
 
