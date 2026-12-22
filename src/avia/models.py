@@ -26,6 +26,7 @@ class Leg:
     layovers: list[str] | None = None
     depart_at: str | None = None
     arrive_at: str | None = None
+    layover_times: list[list[str]] | None = None  # местные ISO [прилёт, вылет] для каждой строки layovers
 
 
 @dataclass
@@ -64,6 +65,7 @@ class Offer:
     min_price: int | None = None    # минимальная цена этого билета за прошлые наблюдения
     alts: list[OfferAlt] | None = None
     ticket_hash: str | None = None
+    layover_times: list[list[str]] | None = None
 
 
 @dataclass

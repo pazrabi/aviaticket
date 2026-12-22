@@ -4,7 +4,12 @@ version = "0.1.0"
 requires-python = ">=3.10"
 dependencies = [
     "matplotlib>=3.8",
+    "Pillow>=9.3",
 ]
+
+[tool.setuptools.package-data]
+"avia.clouds" = ["assets/*.ttf", "assets/*.jpg", "assets/*.txt"]
+"avia" = ["data/*.gz"]
 
 [project.optional-dependencies]
 ml = [

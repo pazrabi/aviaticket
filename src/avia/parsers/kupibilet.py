@@ -302,6 +302,7 @@ def _parse_segment(
 
     # Описание пересадок (город/аэропорт, время ожидания)
     layovers: list[str] | None = None
+    layover_times: list[list[str]] = []
     if len(seg_flights) > 1:
         lay_list: list[str] = []
         for i in range(len(seg_flights) - 1):
@@ -333,6 +334,9 @@ def _parse_segment(
                         diff_sec = None
 
             time_str = _format_layover_time(diff_sec) if diff_sec is not None else ""
+            if city_name or time_str:
+                times = [_format_local_iso(arr_iso), _format_local_iso(dep_iso)]
+                layover_times.append([t for t in times if t] if all(times) else [])
             if city_name and time_str:
                 lay_list.append(f"{city_name}, {time_str}")
             elif city_name:
@@ -351,6 +355,7 @@ def _parse_segment(
         "flight_numbers": flight_numbers,
         "aircraft": aircraft,
         "layovers": layovers,
+        "layover_times": layover_times or None,
         "depart_at": depart_at,
         "arrive_at": arrive_at,
     }
@@ -481,6 +486,7 @@ def parse_kupibilet(snapshot: Snapshot, query: Query) -> list[Offer]:
                     flight_numbers=info1["flight_numbers"],
                     aircraft=info1["aircraft"],
                     layovers=info1["layovers"],
+                    layover_times=info1["layover_times"],
                     depart_at=info1["depart_at"],
                     arrive_at=info1["arrive_at"],
                 )
@@ -540,6 +546,7 @@ def parse_kupibilet(snapshot: Snapshot, query: Query) -> list[Offer]:
                 flight_numbers=info0["flight_numbers"],
                 aircraft=info0["aircraft"],
                 layovers=info0["layovers"],
+                layover_times=info0["layover_times"],
                 depart_at=info0["depart_at"],
                 arrive_at=info0["arrive_at"],
                 carry_on=carry_on,

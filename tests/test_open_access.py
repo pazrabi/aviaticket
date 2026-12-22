@@ -19,7 +19,8 @@ def msg(uid, text="/start", chat_type="private"):
 async def test_stranger_registered_and_served():
     bot = make_bot()
     await bot.handle(msg(555))
-    assert any(m == "sendMessage" for m, _ in bot.calls)
+    assert [m for m, _ in bot.calls] == ["sendPhoto"]
+    assert bot.calls[0][1]["chat_id"] == 555
     u = bot.users.get(555)
     assert u and u.username == "u555" and not u.blocked
 

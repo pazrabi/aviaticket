@@ -86,6 +86,7 @@ def test_parse_kupibilet_full_transfers():
     two_legs = offers[1]
     assert two_legs.price == 18125
     assert two_legs.transfers == 1
+    assert two_legs.layover_times == [["2026-12-12T17:55", "2026-12-13T07:05"]]
     assert two_legs.airline == "SCAT"  # первый перелёт выполняет SCAT (DV)
     assert two_legs.depart_time == "12:35"
     assert two_legs.arrive_time == "09:05"

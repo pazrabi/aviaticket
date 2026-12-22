@@ -1,0 +1,13 @@
+<svg class="art" role="img" aria-label="Aviaticket. Поиск авиабилетов" data-art="start" viewBox="0 0 640 314" xmlns="http://www.w3.org/2000/svg">
+<defs><linearGradient id="sky" x2=".28" y2="1"><stop stop-color="#122265"/><stop offset=".44" stop-color="#405ce0"/><stop offset=".73" stop-color="#f79994"/><stop offset="1" stop-color="#ffce91"/></linearGradient><radialGradient id="halo"><stop stop-color="#fff5c3"/><stop offset="1" stop-color="#ffb57d" stop-opacity="0"/></radialGradient><linearGradient id="wing" x2="0.8" y2="0.6"><stop stop-color="#feffff"/><stop offset=".7" stop-color="#ffddc3"/><stop offset="1" stop-color="#e09baf"/></linearGradient><filter id="grain"><feTurbulence type="fractalNoise" baseFrequency=".63" numOctaves="3" stitchTiles="stitch"/></filter></defs>
+<path fill="url(#sky)" d="M0 0h640v314H0z"/><circle cx="488" cy="205" r="187" fill="url(#halo)"/><circle cx="488" cy="205" r="74" fill="#ffefbf"/>
+<path d="M0 171 Q75 164 123 172L62 175 240 184 0 184M576 158l43-3 21 1v6zM377 202l-111 2 62-6z" fill="#ffe2ce" opacity=".56"/>
+<path d="M0 208 94 195 170 219 231 209 274 217 328 202 394 223 457 215 508 236 580 193 640 202V315H0Z" fill="#ca839e"/>
+<path d="M0 228 82 206 131 231 180 214 245 243 297 235 348 254 419 229 461 253 546 221 580 232 640 201V315H0Z" fill="#735cb0"/>
+<path d="M0 190 96 236 150 226 271 276 334 258 396 270 453 254 495 262 640 221V315H0Z" fill="#384ba3"/>
+<path d="M0 238 73 260 155 247 225 271 316 283 426 274 521 250 564 259 640 222V315H0Z" fill="#1e3282"/>
+<path d="M0 246 72 265 133 265 205 291 296 302 403 286 470 292 557 275 640 253V315H0Z" fill="#111e58"/>
+<path d="M-20 312Q260 244 430 126M-20 305Q249 244 420 125" fill="none" stroke="#fff4e2" stroke-width="2.6" opacity=".86"/>
+<g transform="translate(472 101) rotate(-30)"><path d="M-78 3 -91 -27 -80 -27 -50 -6 -15 -7 -50 -64 -33 -63 23 -6 75 -5 Q102 -2 106 4 Q106 9 73 10L23 10 -36 66 -53 65 -15 10 -56 9 -81 25 -91 24Z" fill="url(#wing)"/><path d="M-81 4 105 4Q102 11 75 10L24 10 -36 66 -53 65 -15 10 -56 9 -81 25 -91 24Z" fill="#f3a98f"/><path d="M-12 9 23 10 -36 66 -53 65Z" fill="#ffdfc5"/><path d="M-89 -27 -80 -27 -65 -16 -79 -12ZM-51 64 -47 57 -30 59 -36 66Z" fill="#ff6245"/></g>
+<rect width="640" height="314" filter="url(#grain)" opacity=".10" style="mix-blend-mode:screen"/>
+<g fill="white" font-family="Arial,sans-serif"><text x="32" y="106" font-size="68" letter-spacing="-3.5" font-weight="bold" font-style="italic">Aviaticket</text><text x="36" y="140" font-size="17" font-weight="bold" letter-spacing="3.5">ПОИСК АВИАБИЛЕТОВ</text></g></svg>

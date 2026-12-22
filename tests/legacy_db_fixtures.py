@@ -53,6 +53,7 @@ def _people(path: Path) -> None:
         users.register(tg_id, username=f"user{tg_id}", first_name=f"Имя{tg_id}", now=BASE_TS + i)
     users.charge_search(PEOPLE[0], daily_limit=5, now=BASE_TS + 10)
     users.set_blocked(PEOPLE[2], True)
+    users.set_display_settings(PEOPLE[0], '{"zone":"Asia/Irkutsk"}')
 
 
 def _subscriptions(path: Path) -> None:
@@ -66,6 +67,7 @@ def _subscriptions(path: Path) -> None:
     with sqlite3.connect(path) as db:
         db.execute("DELETE FROM subscriptions WHERE id = (SELECT MAX(id) FROM subscriptions)")
     fill_generic(path, "notifications")
+    fill_generic(path, "subscription_cards")
 
 
 def build_legacy_state(state_dir: Path, *, kt2_columns: bool = True) -> None:

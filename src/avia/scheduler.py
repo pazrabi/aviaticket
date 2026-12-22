@@ -9,6 +9,8 @@ import time
 from typing import Any, Callable
 
 from . import advice
+from .clouds.content import Change
+from .clouds.tracking import Notice, flight_filter, make_notice
 from .filters import apply_criteria
 from .formatting import date_ru, money, site_label
 from .history import PriceHistory
@@ -102,10 +104,12 @@ class Scheduler:
         max_groups_per_run: int = 5,
         trial_sites: set[str] = frozenset(),
         prefilter: Any | None = None,
+        notify_card: Callable[[Subscription, Notice], Any] | None = None,
     ) -> None:
         self.store = store
         self.search_fn = search_fn
         self.notify_fn = notify_fn
+        self.notify_card = notify_card
         self.history = history
         self.rules = rules if rules is not None else NotifyRules()
         self.clock = clock
@@ -182,7 +186,9 @@ class Scheduler:
             try:
                 first_sub = group_subs[0]
                 query = first_sub.query()
-                if self.prefilter is not None and await self._prefilter_skips(group_subs, today_val):
+                # Минимум по маршруту в кэше ничего не говорит о цене выбранного вылета.
+                if (self.prefilter is not None and not any(s.flight_filter for s in group_subs)
+                        and await self._prefilter_skips(group_subs, today_val)):
                     continue
                 try:
                     results = await self.search_fn(query)
@@ -229,6 +235,7 @@ class Scheduler:
                             if r.ok and r.site not in t_sites
                             for o in r.offers
                             if o.currency == sub_query.currency
+                            and (not sub.flight_filter or flight_filter(o) == sub.flight_filter)
                         ]
                         if not candidates:
                             self.store.mark_checked(sub.id, self.clock())
@@ -238,7 +245,7 @@ class Scheduler:
 
                         now = self.clock()
                         recent_prices: list[int] | None = None
-                        if self.history is not None:
+                        if self.history is not None and not sub.flight_filter:
                             try:
                                 route_prices = await asyncio.to_thread(
                                     self.history.route_search_minima,
@@ -269,14 +276,17 @@ class Scheduler:
                             reference_price=ref,
                         )
 
+                        initial = {}
+                        if self.notify_card is not None and ref is None and not sub.last_notified_price:
+                            initial["initial_card"] = Notice("", Change(sub_query, best)).dumps()
                         self.store.record_price(
-                            sub.id, best.price, best.currency, best.offer_id, now
+                            sub.id, best.price, best.currency, best.offer_id, now, **initial
                         )
                         self.store.mark_checked(sub.id, now)
 
                         if reasons:
                             extra_lines: list[str] | None = None
-                            if self.history is not None:
+                            if self.history is not None and not sub.flight_filter:
                                 try:
                                     stats = await asyncio.to_thread(
                                         self.history.route_stats, sub_query
@@ -312,14 +322,20 @@ class Scheduler:
                                     )
                                     extra_lines = None
 
-                            text = build_notification(
-                                sub, best, reasons, now=now, extra_lines=extra_lines
-                            )
-                            markup = build_notification_markup(sub, best)
                             try:
-                                await self.notify_fn(sub.chat_id, text, markup)
+                                card_args = {}
+                                if self.notify_card is not None:
+                                    last = Notice.load(sub_query, self.store.card(sub.id))
+                                    baseline = sub.last_notified_price or ref
+                                    notice = make_notice(sub_query, best, candidates, baseline, last, reasons,
+                                                         sub.threshold, (extra_lines or [""])[0])
+                                    card_args["card"] = notice.dumps()
+                                    await self.notify_card(sub, notice)
+                                else:
+                                    text = build_notification(sub, best, reasons, now=now, extra_lines=extra_lines)
+                                    await self.notify_fn(sub.chat_id, text, build_notification_markup(sub, best))
                                 self.store.record_notification(
-                                    sub.id, best.offer_id, best.price, reasons, now
+                                    sub.id, best.offer_id, best.price, reasons, now, **card_args
                                 )
                                 notifications_sent += 1
                             except Exception:

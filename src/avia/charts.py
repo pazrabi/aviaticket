@@ -1,8 +1,9 @@
-"""Отрисовка графиков цен авиабилетов с помощью matplotlib."""
+"""История цен в цветах «За облаками». Рисуем на отдельном Figure без глобального состояния pyplot."""
+
 from __future__ import annotations
 
-from datetime import datetime
 import io
+from datetime import datetime, timezone
 
 
 def render_price_chart(
@@ -11,102 +12,78 @@ def render_price_chart(
     title: str,
     now_price: int | None = None,
 ) -> bytes | None:
-    """Рендерит график динамики цен маршрута в PNG bytes.
-
-    Возвращает None, если matplotlib не установлен или точек меньше 2.
-    """
+    """PNG для Telegram. Если данных мало или отрисовка недоступна, остаётся сводка текстом."""
+    if len(series) < 2:
+        return None
     try:
-        import matplotlib
-        matplotlib.use("Agg")
         import matplotlib.dates as mdates
-        import matplotlib.pyplot as plt
         import matplotlib.ticker as ticker
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
+        from matplotlib.font_manager import FontProperties
+
+        from .clouds.canvas import (
+            ASSETS,
+            BASE,
+            CREAM,
+            ICE,
+            INK,
+            MIST,
+            PEACH,
+            STEEL,
+            WHITE,
+            Canvas,
+        )
     except ImportError:
         return None
 
-    if not series or len(series) < 2:
-        return None
+    ordered = sorted(series, key=lambda x: x[0])
+    times = [datetime.fromtimestamp(ts, timezone.utc) for ts, _ in ordered]
+    prices = [v for _, v in ordered]
+    dates_in_title = title.rpartition(", ")
+    route = dates_in_title[0] or title
+    subtitle = ("История цен · " + dates_in_title[2]) if dates_in_title[1] else "История цен"
+    hours = (times[-1] - times[0]).total_seconds() / 3600
+    if hours < 24:
+        subtitle += " · UTC"
+    header = Canvas(184, "sunset")
+    header.text(34, 74, route, 49, WHITE, 680, 588)
+    header.text(36, 124, subtitle, 35, CREAM, 540, 554)
+    fig = Figure(figsize=(9, 5.6), dpi=150, facecolor=BASE)
+    canvas = FigureCanvasAgg(fig)
+    fig.figimage(header.img, 0, 840 - header.img.height, origin="upper")
+    ax = fig.add_axes((0.21, 0.134, 0.738, 0.478), facecolor=BASE)
+    ax.set_axisbelow(True)
+    font = FontProperties(fname=str(ASSETS / "GolosText.ttf"), size=15)
 
-    sorted_series = sorted(series, key=lambda p: p[0])
-    times = [datetime.fromtimestamp(ts) for ts, _ in sorted_series]
-    prices = [p for _, p in sorted_series]
+    def label(x: float, y: float, text: str, color: str, align: str = "left") -> None:
+        fig.text(x, y, text, fontproperties=font, color=color, ha=align, va="center")
 
-    fig, ax = plt.subplots(figsize=(9, 5), dpi=100)
-    try:
-        # Аккуратный светлый стиль, белый фон
-        fig.patch.set_facecolor("#ffffff")
-        ax.set_facecolor("#ffffff")
+    def rub(n: float, _pos=None):
+        return f"{round(n):,}".replace(",", " ") + " ₽"
 
-        # Линия цен
-        ax.plot(
-            times,
-            prices,
-            color="#1a73e8",
-            linewidth=2.0,
-            marker="o",
-            markersize=4,
-            label="Цена",
-        )
-
-        # Пунктирная линия медианы с подписью «обычно»
-        if median is not None:
-            med_val = float(median)
-            ax.axhline(
-                med_val,
-                color="#f2994a",
-                linestyle="--",
-                linewidth=1.5,
-                label="обычно",
-            )
-            ax.text(
-                times[0],
-                med_val,
-                " обычно",
-                va="bottom",
-                ha="left",
-                fontsize=9,
-                color="#f2994a",
-            )
-
-        # Выделенная точка «сейчас» на последнем значении
-        last_dt = times[-1]
-        last_val = now_price if now_price is not None else prices[-1]
-        ax.scatter([last_dt], [last_val], color="#e53935", s=70, zorder=5, label="сейчас")
-        ax.annotate(
-            "сейчас",
-            (last_dt, last_val),
-            textcoords="offset points",
-            xytext=(0, 8),
-            ha="center",
-            fontsize=9,
-            fontweight="bold",
-            color="#e53935",
-        )
-
-        # Подписи оси дат (ДД.ММ)
-        ax.xaxis.set_major_formatter(mdates.DateFormatter("%d.%m"))
-        fig.autofmt_xdate(rotation=0, ha="center")
-
-        # Цены с пробелом-разделителем тысяч и знаком ₽
-        def _price_formatter(x: float, pos: object) -> str:
-            return f"{int(round(x)):,}".replace(",", " ") + " ₽"
-
-        ax.yaxis.set_major_formatter(ticker.FuncFormatter(_price_formatter))
-
-        # Оформление: аккуратный стиль без толстых рамок
-        ax.set_title(title, fontsize=13, pad=12, fontweight="bold")
-        ax.spines["top"].set_visible(False)
-        ax.spines["right"].set_visible(False)
-        ax.spines["left"].set_color("#cccccc")
-        ax.spines["bottom"].set_color("#cccccc")
-        ax.yaxis.grid(True, linestyle="--", alpha=0.4, color="#cccccc")
-        ax.xaxis.grid(False)
-
-        ax.legend(frameon=False, loc="best")
-
-        fig.tight_layout()
-        buf = io.BytesIO()
-        fig.savefig(buf, format="png", dpi=100)
-        return buf.getvalue()
-    finally:
-        plt.close(fig)
+    latest = now_price if now_price is not None else prices[-1]
+    label(0.04, 0.608, "Сейчас " + rub(latest), CREAM)
+    if median is not None:
+        label(0.957, 0.608, "Обычно " + rub(median), PEACH, "right")
+        ax.axhline(median, color=PEACH, linestyle=(0, (5, 5)), linewidth=1.6)
+    ax.plot(times, prices, color=CREAM, linewidth=2.7, solid_capstyle="round", zorder=3)
+    if len(prices) < 32:
+        ax.scatter(times, prices, color=INK, s=35, edgecolors=CREAM, linewidths=1.8, zorder=4)
+    ax.scatter([times[-1]], [latest], color=CREAM, s=105, zorder=5)
+    ax.margins(x=0.04, y=0.21)
+    ax.yaxis.set_major_locator(ticker.MaxNLocator(nbins=3, integer=True, min_n_ticks=2))
+    ax.yaxis.set_major_formatter(ticker.FuncFormatter(rub))
+    ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=2, maxticks=5, tz=timezone.utc))
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M" if hours < 24 else "%d.%m", tz=timezone.utc))
+    ax.tick_params(axis="both", length=0, pad=9, colors=MIST)
+    for tick in ax.get_xticklabels() + ax.get_yticklabels():
+        tick.set_fontproperties(font)
+        tick.set_fontsize(12.5)
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    ax.yaxis.grid(True, linestyle=(0, (3, 5)), color=STEEL)
+    ax.axhline(y=ax.get_ylim()[0], color=ICE, linewidth=0.5)
+    output = io.BytesIO()
+    canvas.print_png(output)
+    return output.getvalue()

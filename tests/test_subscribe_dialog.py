@@ -176,7 +176,8 @@ def test_my_subscriptions_list_empty_and_items(dialog, subs):
     # Пустой список
     rep_empty = dialog.on_callback(chat_id, "menu:track")[0]
     assert "Пока нет отслеживаний" in rep_empty.text
-    assert rep_empty.keyboard == [[("Найти билеты", "menu:go")]]
+    display = [("Вид сообщений", "view:open"), ("Небо", "sky:open")]
+    assert rep_empty.keyboard == [[("Найти билеты", "menu:go")], display]
 
     # Создаём подписку 1: Самара → Ереван, 01.12–04.12, 1 пасс. · пересадки: только прямые · порог 9 000 ₽ · от 9 500 ₽
     q1 = Query(
@@ -212,6 +213,7 @@ def test_my_subscriptions_list_empty_and_items(dialog, subs):
         [("Самара → Ереван · 1 дек", f"sub:{sub1.id}")],
         [("Москва → Сочи · 15 янв", f"sub:{sub2.id}")],
         [("Найти билеты", "menu:go")],
+        display,
     ]
 
 

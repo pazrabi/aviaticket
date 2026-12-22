@@ -46,6 +46,7 @@ class Place:
 # Алиасы и проверенные русские имена городов для обратной совместимости
 CITIES: dict[str, str] = {
     "москва": "MOW", "санкт-петербург": "LED", "питер": "LED", "спб": "LED",
+    "петербург": "LED", "минводы": "MRV", "мин воды": "MRV",
     "самара": "KUF", "екатеринбург": "SVX", "казань": "KZN", "сочи": "AER",
     "новосибирск": "OVB", "уфа": "UFA", "минск": "MSQ", "алматы": "ALA",
     "астана": "NQZ", "ташкент": "TAS", "самарканд": "SKD", "бишкек": "FRU",
@@ -247,6 +248,8 @@ def suggest_cities(word: str, limit: int = 3) -> list[str]:
     w = normalize(word)
     if not w or limit <= 0:
         return []
+    if w in CITIES:
+        return [place_name(CITIES[w])]
     cat = _get_catalog()
 
     # 1. Сначала ищем по проверенным синонимам и городам CITIES

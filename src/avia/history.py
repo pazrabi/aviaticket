@@ -297,15 +297,19 @@ class PriceHistory:
                 # предыдущую цену ищем только среди записей с тем же состоянием багажа
                 b_state = baggage_state(o)
                 baggage = "with" if b_state is True else ("without" if b_state is False else None)
+                # Идентификатор предложения сам по себе не содержит маршрут и число пассажиров.
+                # Два тарифа в одном замере не являются изменением цены во времени.
+                match = ("WHERE offer_id = ? AND currency = ? AND baggage IS ? "
+                         "AND origin = ? AND destination = ? AND depart = ? AND return_date IS ? "
+                         "AND adults = ? AND search_id IS NOT ? ")
+                params = (o.offer_id, o.currency, baggage, q.origin, q.destination,
+                          depart_date.isoformat(), ret, q.adults, search_id)
                 last = db.execute(
-                    "SELECT price, observed_at FROM price_history "
-                    "WHERE offer_id = ? AND currency = ? AND baggage IS ? "
-                    "ORDER BY observed_at DESC, id DESC LIMIT 1",
-                    (o.offer_id, o.currency, baggage),
+                    "SELECT price, observed_at FROM price_history " + match +
+                    "ORDER BY observed_at DESC, id DESC LIMIT 1", params,
                 ).fetchone()
                 low = db.execute(
-                    "SELECT MIN(price) FROM price_history WHERE offer_id = ? AND currency = ? AND baggage IS ?",
-                    (o.offer_id, o.currency, baggage),
+                    "SELECT MIN(price) FROM price_history " + match, params,
                 ).fetchone()
                 if last is not None:
                     o.prev_price, o.prev_at = int(last[0]), float(last[1])

@@ -19,6 +19,10 @@ CREATE TABLE IF NOT EXISTS users (
     search_count  INTEGER NOT NULL DEFAULT 0,
     total_searches INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS display_settings (
+    tg_id INTEGER PRIMARY KEY,
+    settings TEXT NOT NULL
+);
 """
 
 
@@ -81,6 +85,16 @@ class UserStore:
         with self._connect() as db:
             row = db.execute("SELECT * FROM users WHERE tg_id = ?", (int(tg_id),)).fetchone()
         return self._row(row) if row else None
+
+    def display_settings(self, tg_id: int) -> str | None:
+        with self._connect() as db:
+            row = db.execute("SELECT settings FROM display_settings WHERE tg_id = ?", (tg_id,)).fetchone()
+            return row[0] if row else None
+
+    def set_display_settings(self, tg_id: int, value: str) -> None:
+        with self._connect() as db:
+            db.execute("INSERT INTO display_settings(tg_id, settings) VALUES (?, ?) "
+                       "ON CONFLICT(tg_id) DO UPDATE SET settings = excluded.settings", (tg_id, value))
 
     def set_blocked(self, tg_id: int, blocked: bool) -> bool:
         with self._connect() as db:

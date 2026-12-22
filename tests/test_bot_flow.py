@@ -29,9 +29,10 @@ class RecordingBot(Bot):
 
     async def call(self, method: str, **params):
         self.calls.append((method, params))
-        if method == "sendMessage":
+        if method in {"sendMessage", "sendPhoto"}:
             self.next_msg_id += 1
-            return {"message_id": self.next_msg_id, "chat": {"id": params.get("chat_id")}}
+            media = {"photo": [{"file_id": "cover"}]} if method == "sendPhoto" else {}
+            return {"message_id": self.next_msg_id, "chat": {"id": params.get("chat_id")}, **media}
         if method == "answerCallbackQuery":
             return True
         if method == "deleteMessage":
@@ -87,7 +88,8 @@ async def test_bot_access_control():
     }
     await bot.handle(auth_msg)
     assert len(bot.calls) > 0
-    assert any(m == "sendMessage" for m, _ in bot.calls)
+    assert [m for m, _ in bot.calls] == ["sendPhoto"]
+    assert "Куда летим?" in bot.calls[0][1]["caption"]
 
 
 @pytest.mark.asyncio

@@ -15,6 +15,8 @@ from .criteria import (
     DAY_PARTS,
     SearchCriteria,
 )
+from .clouds.content import Change, clock
+from .clouds.tracking import Notice, flight_filter
 from .formatting import (
     build_compact_report,
     build_more_report,
@@ -47,23 +49,21 @@ MAX_SUBSCRIPTIONS = 3
 # сайты, умеющие «туда и обратно» (все пять сайтов); пустое множество включает заглушку «скоро»
 ROUND_TRIP_SITES: frozenset[str] = frozenset({"aviasales", "kupibilet", "yandex_travel", "tutu", "ozon_travel"})
 
-MENU_TEXT = (
-    "✈️ <b>Aviaticket</b>\n"
-    "Сравниваю цены на авиабилеты и сообщаю, когда они меняются.\n\n"
-    "Напишите, например, <i>Самара Ереван 18.12</i>, или начните поиск кнопкой."
+HOME_CAPTION = (
+    "<b>Куда летим?</b>\nСравню цены и сообщу о снижении.\n\n"
+    "Можно одной строкой\n<i>Петербург Минводы 21.01</i>"
 )
+MENU_TEXT = "<b>Aviaticket</b>\n" + HOME_CAPTION
 
 HELP = (
-    "ℹ️ <b>Как пользоваться</b>\n\n"
-    "1. Нажмите «🔎 Найти билет» и ответьте на вопросы: откуда, куда, даты, багаж.\n"
-    "2. Бот опросит сервисы и покажет самый дешёвый и самый быстрый варианты.\n"
-    "3. Нажмите на вариант, чтобы открыть билет.\n"
-    "4. «Следить за ценой маршрута» — включит уведомления о подходящих вариантах.\n\n"
-    "⚡ <b>Быстрый поиск командой</b>\n"
+    "<b>Как найти билет</b>\n"
+    "Напишите города и дату или нажмите «Найти билеты».\n"
     "<code>/price Москва Алматы 10.12</code>\n"
-    "<code>/price MOW TAS 2026-12-10 2</code> — 2 пассажира\n\n"
-    "Города можно писать по-русски или кодом IATA.\n"
-    "Чтобы выбрать аэропорт, напишите, например: Москва Домодедово или DME."
+    "<code>/price MOW TAS 10.12 2</code> — на двоих.\n\n"
+    "Нажмите время под табло, чтобы открыть билет. Время местное, +1 означает прилёт на следующий день. "
+    "В «Ещё» есть текстовый список.\n\n"
+    "В билете можно следить за конкретным вылетом или всем маршрутом.\n"
+    "/tracking — мои маршруты\n/view — вид сообщений\n/sky — небо по времени города"
 )
 
 
@@ -86,6 +86,10 @@ class Reply:
     keyboard: list[list[tuple[str, str]]] | None = None
     edit: bool = False
     answer: str | None = None
+    surface: str = ""
+    result_id: str = ""
+    offer: Offer | None = None
+    page: int = 0
 
 
 @dataclass
@@ -216,11 +220,19 @@ class Dialog:
         self.sessions[chat_id] = Session(step=Step.MENU)
         return Reply(
             text=MENU_TEXT,
+            surface="home",
             keyboard=[
                 [("Найти билеты", "menu:go")],
-                [("Мои отслеживания", "menu:track")],
+                [("Маршруты", "menu:track"), ("Помощь", "menu:help")],
             ],
         )
+
+    @staticmethod
+    def _help_reply(answer: str | None = None) -> Reply:
+        return Reply(text=HELP, answer=answer, keyboard=[
+            [("Найти билеты", "menu:go")],
+            [("Вид сообщений", "view:open"), ("Небо", "sky:open")],
+        ])
 
     def _start_search(self, chat_id: int | str) -> Reply:
         session = Session(step=Step.ORIGIN, dialog_id=secrets.token_hex(6))
@@ -522,7 +534,8 @@ class Dialog:
             [("К результатам", f"list:{result_id}")],
             [("Следить за ценой маршрута", f"track:{result_id}")],
         ])
-        return Reply(text=format_details(offer, snap.query, show_link=False), keyboard=rows, edit=edit)
+        return Reply(text=format_details(offer, snap.query, show_link=False), keyboard=rows, edit=edit,
+                     surface="ticket", result_id=result_id, offer=offer)
 
     def _subscription_lines(self, sub: Subscription) -> list[str]:
         route = f"{escape(city_name(sub.origin))} → {escape(city_name(sub.destination))}"
@@ -530,6 +543,8 @@ class Dialog:
         if sub.return_date:
             dates += f" – {date_ru(sub.return_date)}"
         lines = [f"<b>{route}</b> · {dates}", f"{sub.adults} пасс."]
+        if sub.flight_filter:
+            lines.append("Только вылет в " + escape(sub.flight_filter[:5]))
         filters = _format_filters(sub.baggage_mode, sub.criteria)
         if filters:
             lines.append(escape(" · ".join(filters)))
@@ -563,15 +578,16 @@ class Dialog:
 
     def _my_subscriptions(self, chat_id: int | str) -> list[Reply]:
         subs = self.subs.list_active(int(chat_id)) if self.subs else []
-        rows = [[("Найти билеты", "menu:go")]]
+        rows = [[("Найти билеты", "menu:go")], [("Вид сообщений", "view:open"), ("Небо", "sky:open")]]
         if not subs:
             text = ("Отслеживание недоступно." if self.subs is None
-                    else "<b>Пока нет отслеживаний</b>\nНайдите маршрут и нажмите «Следить за ценой маршрута».")
+                    else "<b>Пока нет отслеживаний</b>\nНайдите маршрут и нажмите «Следить за ценой».")
             return [Reply(text=text, keyboard=rows)]
         blocks = ["\n".join(self._subscription_lines(sub)) for sub in subs]
         for sub in reversed(subs):
             route = f"{city_name(sub.origin)} → {city_name(sub.destination)}"
-            rows.insert(0, [(f"{route} · {date_ru(sub.depart)}", f"sub:{sub.id}")])
+            scope = " · " + sub.flight_filter[:5] if sub.flight_filter else ""
+            rows.insert(0, [(f"{route} · {date_ru(sub.depart)}{scope}", f"sub:{sub.id}")])
         return [Reply(text="🔔 <b>Мои отслеживания</b>\n\n" + "\n\n".join(blocks), keyboard=rows)]
 
     def _owned_subscription(self, chat_id: int | str, sub_id: str) -> Subscription | None:
@@ -642,10 +658,14 @@ class Dialog:
         updated = self.subs.get(sub.id)
         return [self._subscription_reply(updated, answer=answer, edit=True)] if updated else []
 
-    def _on_track_callback(self, chat_id: int | str, snap: SearchSnapshot) -> list[Reply]:
+    def _on_track_callback(self, chat_id: int | str, snap: SearchSnapshot,
+                           selected: Offer | None = None) -> list[Reply]:
         if self.subs is None:
             return [Reply(answer="Отслеживание недоступно")]
 
+        pin = flight_filter(selected) if selected else ""
+        if selected and (not pin or bool(snap.query.return_date) != bool(selected.back)):
+            return [Reply(text="Для этого вылета мало данных. Можно следить за маршрутом.")]
         active_subs = self.subs.list_active(int(chat_id))
         existing = next(
             (
@@ -659,6 +679,7 @@ class Dialog:
                     and s.adults == snap.query.adults
                     and s.baggage_mode == snap.baggage_mode
                     and s.criteria == snap.criteria
+                    and s.flight_filter == pin
                 )
             ),
             None,
@@ -682,6 +703,7 @@ class Dialog:
                 snap.baggage_mode,
                 snap.criteria,
                 now=now,
+                flight_filter=pin,
             )
             already_exists = False
 
@@ -690,6 +712,7 @@ class Dialog:
             for r in snap.results
             for o in r.offers
             if o.price is not None and o.currency == snap.query.currency
+            and (not pin or flight_filter(o) == pin)
         ]
         best_offer = min(matching_offers, key=lambda o: o.price) if matching_offers else None
 
@@ -700,12 +723,14 @@ class Dialog:
                 best_offer.currency,
                 best_offer.offer_id or None,
                 now,
+                initial_card=Notice("", Change(snap.query, best_offer)).dumps(),
             )
             sub = self.subs.get(sub.id) or sub
 
         reply = self._subscription_reply(sub, answer="Отслеживание уже включено" if already_exists
                                          else "Отслеживание включено")
-        title = "Уже слежу за ценой маршрута" if already_exists else "Слежу за ценой маршрута"
+        subject = ("вылета в " + clock(selected)) if selected else "маршрута"
+        title = ("Уже слежу" if already_exists else "Слежу") + " за ценой " + subject
         reply.text = f"🔔 <b>{title}</b>\n\n{reply.text}"
         return [reply]
 
@@ -736,13 +761,7 @@ class Dialog:
         if data == "menu:track":
             return self._my_subscriptions(chat_id)
         if data == "menu:help":
-            return [
-                Reply(
-                    text=HELP,
-                    answer="Помощь",
-                    keyboard=[[("🔎 Найти билет", "menu:go")]],
-                )
-            ]
+            return [self._help_reply(answer="Помощь")]
         if data == "menu:menu":
             return [self.start_menu(chat_id)]
 
@@ -757,7 +776,7 @@ class Dialog:
         if action == "hist":
             return self._on_hist_callback(chat_id, parts)
 
-        if action in {"track", "deep", "more", "full", "list", "filters", "ticket", "repeat", "dates", "relax"}:
+        if action in {"track", "pin", "deep", "more", "full", "list", "filters", "ticket", "repeat", "dates", "relax"}:
             result_id = sub_id_or_dialog_id
             params = self.store.parameters(chat_id, result_id)
             snap = self._result(chat_id, result_id)
@@ -776,8 +795,10 @@ class Dialog:
                 return [self._expired_reply(result_id, params)]
             if action == "track":
                 return self._on_track_callback(chat_id, snap)
-            if action == "ticket":
+            if action in {"ticket", "pin"}:
                 offer = next((o for o in snap.pool if compute_offer_id(o) == value), None)
+                if action == "pin" and offer:
+                    return self._on_track_callback(chat_id, snap, offer)
                 return [self._ticket_reply(snap, result_id, offer, edit=True)]
             if action in {"filters", "relax"}:
                 session = self._load_parameters(chat_id, snap.query, snap.baggage_mode, snap.criteria)
@@ -951,7 +972,8 @@ class Dialog:
                 navigation.append(("Назад", f"more:{result_id}:{page - 1}"))
             if len(rest) > page * 5:
                 navigation.append(("Дальше", f"more:{result_id}:{page + 1}"))
-            return [Reply(text=text, keyboard=rows + [navigation, [("По всем продавцам", f"deep:{result_id}")]], edit=True)]
+            return [Reply(text=text, keyboard=rows + [navigation, [("По всем продавцам", f"deep:{result_id}")]],
+                          edit=True, surface="more", result_id=result_id, page=page)]
         if action not in {"list", "full"}:
             return []
         if action == "full" or (value != "compact" and snap.view == "full"):
@@ -973,7 +995,9 @@ class Dialog:
                                     empty=not flat, dropped_baggage=snap.dropped_baggage,
                                     dropped_criteria=snap.dropped_criteria,
                                     direct_only=snap.criteria.max_transfers == 0)
-        return [Reply(text=chunk, keyboard=rows if i == len(chunks) - 1 else None, edit=len(chunks) == 1)
+        return [Reply(text=chunk, keyboard=rows if i == len(chunks) - 1 else None, edit=len(chunks) == 1,
+                      surface="board" if len(chunks) == 1 and snap.view == "compact" and snap.flat else "",
+                      result_id=result_id)
                 for i, chunk in enumerate(chunks)]
 
     def _set_city(self, session: Session, text: str) -> Reply:
@@ -1013,7 +1037,7 @@ class Dialog:
             return [self.start_menu(chat_id)]
 
         if text == "/help":
-            return [Reply(text=HELP, keyboard=[[("🔎 Найти билет", "menu:go")]])]
+            return [self._help_reply()]
 
         session = self.sessions.get(chat_id)
         quick_allowed = session is None or session.step in {Step.MENU, Step.DONE}

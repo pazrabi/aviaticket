@@ -63,6 +63,7 @@ def test_parse_tutu_first_fixture_count_and_fields():
     # Длительность с учётом часовых поясов: 2026-12-12T23:00+03:00 -> 2026-12-13T12:15+05:00 = 11ч 15м
     assert first.duration == "11ч 15м"
     assert first.transfers == 1
+    assert first.layover_times == [["2026-12-13T07:10", "2026-12-13T11:45"]]
     assert first.baggage == "без багажа"
     assert first.site == "tutu"
     assert first.url == (
