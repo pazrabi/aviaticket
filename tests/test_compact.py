@@ -415,7 +415,7 @@ async def test_bot_flow_filters_returns_baggage_with_saved_criteria(monkeypatch)
     last_call = [p for m, p in bot.calls if m in ("sendMessage", "editMessageText")][-1]
     kb = last_call["reply_markup"]["inline_keyboard"]
     adv_button = [b for row in kb for b in row if "Фильтры" in b["text"]][0]
-    assert adv_button["text"] == "Фильтры · 2"
+    assert adv_button["text"] == "🎛️ Фильтры · 2"
 
 
 def test_compact_report_without_prefilled_offer_ids():

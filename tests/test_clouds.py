@@ -570,8 +570,11 @@ async def test_compact_home_and_preview_other_real_offers(tg):
 
 @pytest.mark.asyncio
 async def test_custom_emoji_buttons_and_non_premium_fallback(tg):
-    from avia.clouds.messages import icon_ids
+    from avia.clouds.icons import PACK, custom_icons, dialog_label, icon_ids, icon_rejected
 
+    default_icons = icon_ids("")
+    assert len(default_icons) == 24 and len(set(default_icons.values())) == 24
+    assert icon_ids("0") == {}
     icons = icon_ids("search=5432109876543210,bell=987,info=oops,choice=0,invalid=123,other")
     assert icons == {"🔎": "5432109876543210", "🔔": "987"}
     tg.bot._icon_ids = icons
@@ -583,7 +586,101 @@ async def test_custom_emoji_buttons_and_non_premium_fallback(tg):
     button = tg.button("Найти билеты")
     assert button["icon_custom_emoji_id"] == icons["🔎"] and button["text"] == "Найти билеты"
     assert button["style"] == "success" and button["callback_data"] == "menu:go"
+    assert tg.bot._icons_retry_at == 0.0
+
+    # Отказ по правам (premium / 403) включает паузу и повторяет отправку с обычными значками.
+    tg.failures.append({"error_code": 400, "description": "Bad Request: PREMIUM_ACCOUNT_REQUIRED"})
+    sent_before = len(tg.sent)
+    await tg.say("/start")
+    assert len(tg.sent) == sent_before + 1
+    assert tg.button("Найти билеты")["text"] == "🔎 Найти билеты"
+    assert tg.bot._icons_retry_at > 0
+    await tg.say("/start")
+    assert all("icon_custom_emoji_id" not in x for x in tg.buttons)
+    assert tg.button("Найти билеты")["text"] == "🔎 Найти билеты"
+
+    # Несвязанная ошибка 400 не считается отказом от значков.
+    assert not icon_rejected({"error_code": 400, "description": "Bad Request: message is not modified"})
+    assert icon_rejected({"error_code": 400, "description": "BUTTON_ICON_INVALID"})
+    assert icon_rejected({"error_code": 403, "description": "USER_PREMIUM_REQUIRED"})
+
+    # Вспомогательные проверки маппинга и пропуска админских кнопок.
+    admin_markup = {"inline_keyboard": [[{"text": "🔎 Проверка", "callback_data": "adm:check"}]]}
+    assert custom_icons(admin_markup, icons) is admin_markup
+    assert custom_icons({"inline_keyboard": [[{"text": "⏱ Время", "callback_data": "adv:1:s_dur"}]]}, default_icons)[
+        "inline_keyboard"
+    ][0][0]["icon_custom_emoji_id"] == PACK["clock"][1]
+    assert dialog_label(View(icons=False), "adv:1:dp_night", "✅ 🌙 ночь") == "✓ ночь"
+    assert dialog_label(View(icons=False), "adv:1:done", "✅ Готово") == "Готово"
+    assert dialog_label(View(icons=True), "sky:open", "Небо") in {"☀️ Небо", "🌙 Небо"}
+    assert dialog_label(View(icons=True), "trip:1:one", "Только туда") == "✈️ Только туда"
+    assert dialog_label(View(icons=True), "trip:1:rt", "Туда и обратно") == "🔄 Туда и обратно"
+    assert dialog_label(View(icons=True), "pax:1:menu", "Пассажиры") == "👤 Пассажиры"
+    assert dialog_label(View(icons=True), "adv:1:menu", "Фильтры") == "🎛️ Фильтры"
+    assert dialog_label(View(icons=True), "submode:1:drop", "Только падение") == "📉 Только падение"
+
     tg.bot.users.set_display_settings(11, View(icons=False).dumps())
+    tg.bot._icons_retry_at = 0.0
     await tg.say("/start")
     assert all("icon_custom_emoji_id" not in x for x in tg.buttons)
     assert tg.button("Найти билеты")["text"] == "Найти билеты"
+
+
+@pytest.mark.asyncio
+async def test_custom_emoji_silent_strip_does_not_resend_and_backs_off(tg, monkeypatch):
+    from avia.clouds.icons import icon_ids
+
+    tg.bot._icon_ids = icon_ids("")
+    calls = []
+
+    def strip_request(req):
+        method = req.url.path.split("/")[-1]
+        calls.append(method)
+        if "multipart/" in req.headers["content-type"]:
+            message = BytesParser(policy=default).parsebytes(
+                b"Content-Type: " + req.headers["content-type"].encode() + b"\r\n\r\n" + req.content
+            )
+            body = {
+                p.get_param("name", header="content-disposition"): p.get_payload(decode=True)
+                for p in message.iter_parts()
+            }
+            markup = json.loads(body["reply_markup"].decode())
+        else:
+            markup = json.loads(req.content).get("reply_markup", {})
+        stripped = {
+            "inline_keyboard": [
+                [{k: v for k, v in b.items() if k != "icon_custom_emoji_id"} for b in row]
+                for row in markup.get("inline_keyboard", [])
+            ]
+        }
+        tg.sent.append((method, {"reply_markup": markup}))
+        res = {"message_id": 200 + len(calls), "reply_markup": stripped}
+        if method in ("sendPhoto", "editMessageMedia"):
+            res["photo"] = [{"file_id": "cached-photo"}]
+        return httpx.Response(200, json={"ok": True, "result": res})
+
+    await tg.bot.http.aclose()
+    tg.bot.http = httpx.AsyncClient(transport=httpx.MockTransport(strip_request))
+    await tg.say("/start")
+    assert calls == ["sendPhoto"]
+    assert any("icon_custom_emoji_id" in b for b in tg.buttons)
+    assert tg.bot._icons_retry_at > 0
+
+    await tg.say("/start")
+    assert calls == ["sendPhoto", "sendPhoto"]
+    assert all("icon_custom_emoji_id" not in b for b in tg.buttons)
+    assert tg.button("Найти билеты")["text"] == "🔎 Найти билеты"
+
+
+@pytest.mark.asyncio
+async def test_board_timetable_buttons_stay_iconless_while_actions_use_pack(tg):
+    from avia.clouds.icons import PACK, icon_ids
+
+    tg.bot._icon_ids = icon_ids("")
+    await tg.say("LED MRV 21.01")
+    assert all("icon_custom_emoji_id" not in b for b in tg.buttons[:4])
+    assert tg.button("Следить за ценой")["icon_custom_emoji_id"] == PACK["bell"][1]
+    assert tg.button("Даты")["icon_custom_emoji_id"] == PACK["date"][1]
+    assert tg.button("Условия")["icon_custom_emoji_id"] == PACK["filter"][1]
+    await tg.press("Следить за ценой")
+    assert tg.button("Весь маршрут")["icon_custom_emoji_id"] == PACK["flight"][1]
