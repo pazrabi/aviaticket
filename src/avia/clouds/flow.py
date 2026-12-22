@@ -194,7 +194,7 @@ class CloudUI:
                 return self.expired(chat, sid)
             if group == "board":
                 if key == "watch":
-                    return watch_menu(snap)
+                    return watch_menu(snap, v)
                 if key in ("text", "extra") and snap.flat and snap.view == "compact":
                     return board_page(snap, v, section=key)
                 return self.expired(chat, sid)
@@ -203,9 +203,9 @@ class CloudUI:
                 return self.expired(chat, sid)
             journey = Journey.search(snap, offer)
             if rest == ["watch"]:
-                return watch_menu(snap, offer)
+                return watch_menu(snap, v, offer)
             if rest == ["choose"]:
-                return watch_menu(snap, journey.event.former or offer)
+                return watch_menu(snap, v, journey.event.former or offer)
         action = rest[-1] if rest else ""
         handlers = {
             "ticket": journey.ticket,

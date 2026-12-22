@@ -31,6 +31,8 @@ from .content import (
     travel_time,
     way,
 )
+from .icons import dialog_label, icon
+from .icons import icon_ids as icon_ids  # Совместимость с прежним импортом настроек.
 from .preferences import View
 from .tracking import Notice, flight_filter
 
@@ -61,38 +63,6 @@ def btn(label: str, data: str, style: str = "") -> Button:
     return result
 
 
-def icon(view: View, symbol: str, label: str) -> str:
-    return f"{symbol} {label}" if view.icons else label
-
-
-def icon_ids(raw: str) -> dict[str, str]:
-    symbols = {"search": "🔎", "bell": "🔔", "info": "ℹ️", "ticket": "🎫", "choice": "🔀"}
-    result = {}
-    for pair in raw.split(","):
-        name, _, value = pair.strip().partition("=")
-        if name in symbols and 1 <= len(value) <= 20 and value.isascii() and value.isdigit() and int(value):
-            result[symbols[name]] = value
-    return result
-
-
-def custom_icons(markup: dict, icons: dict[str, str]) -> dict:
-    """Замена только видимых значков. Исходная клавиатура остаётся для повторной отправки."""
-    if not icons or "inline_keyboard" not in markup:
-        return markup
-    rows = []
-    changed = False
-    for row in markup["inline_keyboard"]:
-        buttons = []
-        for button in row:
-            symbol, _, label = button["text"].partition(" ")
-            if label and symbol in icons:
-                button = {**button, "text": label, "icon_custom_emoji_id": icons[symbol]}
-                changed = True
-            buttons.append(button)
-        rows.append(buttons)
-    return {**markup, "inline_keyboard": rows} if changed else markup
-
-
 def styled(markup: dict | None, view: View) -> dict | None:
     """Разметка существующих шагов диалога, включая старые кнопки после обновления."""
     if not markup:
@@ -107,9 +77,7 @@ def styled(markup: dict | None, view: View) -> dict | None:
                 b["style"] = "danger"
             elif key in ("menu:track", "menu:help") or action in {"ticket", "repeat", "sub", "trip", "sug"}:
                 b["style"] = BLUE
-            symbol = {"menu:go": "🔎", "menu:track": "🔔", "menu:help": "ℹ️"}.get(key)
-            if symbol and b["text"][:1].isalpha():
-                b["text"] = icon(view, symbol, b["text"])
+            b["text"] = dialog_label(view, key, b["text"])
     return markup
 
 
@@ -192,7 +160,7 @@ def board_page(
             rows.append([btn("Ещё билеты", f"more:{sid}:1", BLUE)])
         rows.extend(
             [
-                [btn("История цен", f"hist:{sid}"), btn("Обновить", f"repeat:{sid}")],
+                [btn(icon(view, "hist", "История цен"), f"hist:{sid}"), btn("Обновить", f"repeat:{sid}")],
                 [btn("Показать текстом", f"board:{sid}:text"), btn("Все продавцы", f"deep:{sid}")],
                 [main],
             ]
@@ -212,10 +180,10 @@ def board_page(
         else:
             rows.extend(
                 [
-                    [btn(icon(view, "🔔", "Следить за ценой"), f"board:{sid}:watch")],
+                    [btn(icon(view, "bell", "Следить за ценой"), f"board:{sid}:watch")],
                     [
-                        btn("Даты", f"dates:{sid}"),
-                        btn("Условия" + (" ✓" if filters else ""), f"filters:{sid}"),
+                        btn(icon(view, "date", "Даты"), f"dates:{sid}"),
+                        btn(icon(view, "filter", "Условия" + (" ✓" if filters else "")), f"filters:{sid}"),
                         btn("Ещё", f"board:{sid}:extra"),
                     ],
                 ]
@@ -226,7 +194,7 @@ def board_page(
     return Page("\n".join(lines), rows, illustration, caption)
 
 
-def watch_menu(snap: SearchSnapshot, selected: Offer | None = None) -> Page:
+def watch_menu(snap: SearchSnapshot, view: View, selected: Offer | None = None) -> Page:
     sid = snap.result_id
     q = snap.query
     title = f"<b>За чем следить?</b>\n{escape(route(q))} · {dates(q)}\n"
@@ -240,10 +208,10 @@ def watch_menu(snap: SearchSnapshot, selected: Offer | None = None) -> Page:
             label = f"{times(o, q.depart)} · обратно {clock(o.back)}"
         if selected:
             title += f"\n<b>Вылет в {clock(o)}</b>\n{escape(o.airline or site_label(o.site))} · {escape(way(o))}\n"
-            label = f"Только вылет в {clock(o)}"
+            label = icon(view, "pin", f"Только вылет в {clock(o)}")
         rows.append([btn(compact(label, 36), f"pin:{sid}:{compute_offer_id(o)}", BLUE if selected else "")])
     title += "\n<b>Весь маршрут</b>\nМинимальная цена с учётом ваших условий."
-    whole = [btn("Весь маршрут", f"track:{sid}", "" if rows and selected else BLUE)]
+    whole = [btn(icon(view, "flight", "Весь маршрут"), f"track:{sid}", "" if rows and selected else BLUE)]
     if not selected:
         rows.insert(0, whole)
     else:
@@ -264,7 +232,7 @@ def seller_buttons(o: Offer, view: View, all_sites: bool = False) -> Rows:
             rows.append(
                 [
                     {
-                        "text": text if all_sites else icon(view, "🎫", text),
+                        "text": text if all_sites else icon(view, "ticket", text),
                         "url": item.url,
                         "style": BLUE if rows else GREEN,
                     }
@@ -334,15 +302,15 @@ class Journey:
         o, q = e.current, e.query
         rows = seller_buttons(o, view)
         if e.comparable:
-            rows.append([btn(icon(view, "🔀", "Что изменилось?"), ref + ":change", BLUE)])
+            rows.append([btn(icon(view, "choice", "Что изменилось?"), ref + ":change", BLUE)])
         layovers = o.layovers or (o.back and o.back.layovers)
-        watch = btn("Подписка" if self.is_notice else "Следить", self.watch)
+        watch = btn(icon(view, "bell", "Подписка" if self.is_notice else "Следить"), self.watch)
         if layovers:
             rows.append(
                 [btn("Пересадка" if not o.back and o.transfers == 1 else "Пересадки", ref + ":via"), watch]
             )
         else:
-            rows.append([btn(icon(view, "🔔", "Подписка" if self.is_notice else "Следить за ценой"), self.watch)])
+            rows.append([btn(icon(view, "bell", "Подписка" if self.is_notice else "Следить за ценой"), self.watch)])
         rows.append([self.back(), btn("Подробнее", ref + ":details")])
         hints = []
         if view.caption:
@@ -372,7 +340,7 @@ class Journey:
         rows.extend(
             [
                 [{"text": "Скопировать маршрут", "copy_text": {"text": "\n".join(share)[:240]}}],
-                [btn("История цен", self.history), btn("Подписка" if self.is_notice else "Следить", self.watch)],
+                [btn(icon(view, "hist", "История цен"), self.history), btn(icon(view, "bell", "Подписка" if self.is_notice else "Следить"), self.watch)],
                 [btn("‹ К билету", self.prefix + ":ticket")],
             ]
         )
@@ -402,7 +370,7 @@ class Journey:
         rows = [
             [
                 btn(
-                    icon(view, "🎫", "Билет · " + " · ".join(filter(None, [clock(o), fare(o)]))),
+                    icon(view, "ticket", "Билет · " + " · ".join(filter(None, [clock(o), fare(o)]))),
                     self.prefix + ":ticket",
                     BLUE,
                 )
@@ -414,7 +382,7 @@ class Journey:
             rows.append([btn("Настройки подписки", self.watch)])
         else:
             rows.append([btn("За чем следить?", self.prefix + ":choose")])
-        rows.append([self.back(), btn("История", self.history)])
+        rows.append([self.back(), btn(icon(view, "hist", "История"), self.history)])
 
         def line(item: Offer):
             body = f"{fare(item)} · {times(item, q.depart)}\n{way(item)} · {baggage(item)}"
@@ -439,9 +407,9 @@ class Journey:
         change = e.changed or e.conditions_changed
         action = self.prefix + (":change" if change else ":ticket")
         label = "Что изменилось?" if change else "К билету"
-        rows = [[btn(icon(view, "🔀" if change else "🎫", label), action, BLUE)]]
+        rows = [[btn(icon(view, "choice" if change else "ticket", label), action, BLUE)]]
         if view.history:
-            rows.append([btn("История цен", self.history), btn("Подписка", self.watch)])
+            rows.append([btn(icon(view, "hist", "История цен"), self.history), btn(icon(view, "bell", "Подписка"), self.watch)])
         tag = e.difference(view.delta)
         text = f"<b>{escape(route(e.query, True))}</b>\n<b>{escape(fare(e.current))}</b>"
         text += (" · " + escape(tag) if tag else "") + "\n" + escape("\n".join(e.lines(view)))

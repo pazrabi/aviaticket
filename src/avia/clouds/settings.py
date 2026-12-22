@@ -9,6 +9,7 @@ from html import escape
 from . import art
 from .canvas import cover
 from .content import Change, fare, route
+from .icons import icon
 from .messages import BLUE, GREEN, Page, btn
 from .preferences import (
     DELTAS,
@@ -70,7 +71,7 @@ def view_page(v: View, tab: str, example: Change | None = None, *, index: int = 
         ]
         if count > 1:
             rows.append([choice("Другой пример", "next")])
-    rows.append([btn("Отмена", "view:cancel"), btn("Готово", f"view:{v.packed()}:{tab}:save", GREEN)])
+    rows.append([btn("Отмена", "view:cancel"), btn(icon(v, "done", "Готово"), f"view:{v.packed()}:{tab}:save", GREEN)])
     label = "<b>Вид уведомлений</b>"
     if example is None:
         selected = [LABELS[k].lower() for k in LABELS if getattr(v, k) and k not in ("cover", "icons", "caption")]
@@ -119,9 +120,9 @@ def sky_page(view: View) -> Page:
     if not view.cover:
         text += "\nОбложка скрыта. Включите её в /view."
     rows = [
-        [btn("Изменить город" if now else "По времени моего города", "sky:page:0", BLUE)],
+        [btn(icon(view, "origin", "Изменить город" if now else "По времени моего города"), "sky:page:0", BLUE)],
         [btn(("✓ " if not now else "") + "Всегда закат", "sky:reset")],
-        [btn("Готово", "menu:menu", GREEN)],
+        [btn(icon(view, "done", "Готово"), "menu:menu", GREEN)],
     ]
     return Page(text, rows, partial(cover, scene), text, scene)
 

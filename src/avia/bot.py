@@ -31,7 +31,8 @@ from .card_early import (
 )
 from .chat_state import open_chat_state
 from .clouds.flow import COMMANDS, UI_PREFIXES, CloudUI
-from .clouds.messages import custom_icons, icon_ids, styled
+from .clouds.icons import custom_icons, icon_ids, icon_rejected
+from .clouds.messages import styled
 from .config import Settings, load_settings
 from .criteria import SearchCriteria
 from .deep_cache import DeepCache
@@ -283,6 +284,7 @@ class Bot:
         self.users = UserStore(db_path(settings.storage_dir, "users"))
         self.cloud = CloudUI(self)
         self._icon_ids = icon_ids(settings.cloud_icon_ids) if settings.cloud_cards else {}
+        self._icons_retry_at = 0.0
         self._early_boards: dict[int, int | None] = {}
         if getattr(settings, "phones", None) is not None:
             self.phones = settings.phones
@@ -373,7 +375,7 @@ class Bot:
             retries = 0 if method in TG_NO_RETRY_METHODS else TG_MAX_RETRIES
         payload = {k: v for k, v in params.items() if v is not None}
         original = payload.get("reply_markup")
-        if original and self._icon_ids:
+        if original and self._icon_ids and self.s.cloud_cards and time.monotonic() >= self._icons_retry_at:
             payload["reply_markup"] = custom_icons(original, self._icon_ids)
         if method in {"sendMessage", "editMessageText"}:
             payload["link_preview_options"] = {"is_disabled": True}
@@ -388,10 +390,21 @@ class Bot:
             else:
                 r = await self.http.post(url, json=payload)
             data = r.json()
+            with_icons = original is not payload.get("reply_markup")
             if data.get("ok"):
-                return data["result"]
-            if data.get("error_code") == 400 and original is not payload.get("reply_markup"):
-                # Бот может потерять право на custom emoji. Отказ не расходует повторы на 429.
+                result = data["result"]
+                if with_icons and isinstance(result, dict):
+                    # Клиент может получить клавиатуру без значков даже при успешной отправке.
+                    rows = (result.get("reply_markup") or {}).get("inline_keyboard")
+                    if rows and not any(b.get("icon_custom_emoji_id") for row in rows for b in row):
+                        self._icons_retry_at = time.monotonic() + 300
+                        log.warning("Telegram убрал значки из клавиатуры, на 5 минут включены обычные")
+                return result
+            if with_icons and icon_rejected(data):
+                # Отказ по правам затрагивает весь набор. Единичный неверный ID — только эту клавиатуру.
+                reason = str(data.get("description", "")).lower()
+                if data.get("error_code") == 403 or "premium" in reason or "not allowed" in reason:
+                    self._icons_retry_at = time.monotonic() + 300
                 payload["reply_markup"] = original
                 log.warning("Telegram отклонил клавиатуру с эмодзи, повтор с обычными значками")
                 continue
