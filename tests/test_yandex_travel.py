@@ -73,6 +73,7 @@ def test_parse_first_fixture_cont0():
     # Длительность: 19:50 UTC (12.12) -> 13:25 UTC (13.12) = 17 часов 35 минут
     assert first.duration == "17ч 35м"
     assert first.transfers == 1
+    assert first.layover_times == [["2026-12-13T03:30", "2026-12-13T15:10"]]
     assert first.baggage == "без багажа"
     assert first.site == "yandex_travel"
     assert first.url is None

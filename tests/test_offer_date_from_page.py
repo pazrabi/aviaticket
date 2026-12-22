@@ -131,10 +131,17 @@ def _settings(tmp_path: Path, site: str) -> Settings:
     return Settings(sites=[SITES[site]], storage_dir=tmp_path, debug_dir=tmp_path / "debug")
 
 
-def _canon(offers: Any) -> str:
+def _canon(offers: Any, *, legacy: bool = False) -> str:
     """Все поля всех офферов (и счётчики разбора) — строка для сравнения байт в байт."""
     meta = {"total": getattr(offers, "total", None), "skipped": getattr(offers, "skipped", None)}
     rows = [dataclasses.asdict(o) for o in offers]
+    if legacy:
+        # В эталоне a1fbd8b время стыковки ещё не сохранялось. Все исходные поля
+        # сверяем с прежним эталоном, новое — в тестах соответствующих парсеров.
+        for row in rows:
+            row.pop("layover_times", None)
+            if row.get("back"):
+                row["back"].pop("layover_times", None)
     return json.dumps({"meta": meta, "offers": rows}, ensure_ascii=False, sort_keys=True)
 
 
@@ -153,12 +160,12 @@ def _pipe(site: str, snap: Snapshot, q: Query, tmp_path: Path) -> list[Offer]:
     return offers
 
 
-def _pipe_canon(site: str, snap: Snapshot, q: Query, tmp_path: Path) -> str:
+def _pipe_canon(site: str, snap: Snapshot, q: Query, tmp_path: Path, *, legacy: bool = False) -> str:
     try:
         offers, page_url, partial = asyncio.run(_process_snapshot(SITES[site], snap, q, _settings(tmp_path, site)))
     except ParserEmptyError as exc:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
-    return json.dumps({"page_url": page_url, "partial": partial, "offers": json.loads(_canon(offers))},
+    return json.dumps({"page_url": page_url, "partial": partial, "offers": json.loads(_canon(offers, legacy=legacy))},
                       ensure_ascii=False, sort_keys=True)
 
 
@@ -531,7 +538,8 @@ def flag0_entries(tmp_path: Path) -> dict[str, dict[str, str]]:
         for qq in (q, _shift(q, 1)):
             snap = _snapshot(site, name, qq)
             key = f"{site}/{Path(name).name}|{qq.origin}-{qq.destination}|{qq.depart}|{qq.return_date}|{qq.adults}"
-            out[key] = {"raw": _canon(_parse(site, snap, qq)), "pipe": _pipe_canon(site, snap, qq, tmp_path)}
+            out[key] = {"raw": _canon(_parse(site, snap, qq), legacy=True),
+                        "pipe": _pipe_canon(site, snap, qq, tmp_path, legacy=True)}
     return out
 
 

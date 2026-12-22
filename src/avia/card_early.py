@@ -64,6 +64,7 @@ class CompactView:
     filtered: list[SiteResult]
     dropped_criteria: int
     dropped_baggage: int
+    history_hint: str | None = None
 
     @property
     def has_more(self) -> bool:
@@ -81,6 +82,7 @@ class EarlyCard:
     seconds: float  # от старта поиска до карточки (searches.card_seconds)
     sites_ok: int  # сайтов с ценами в карточке (searches.card_sites_ok)
     min_price: float | None  # минимум цены в карточке (searches.card_min_price)
+    photo: bool = False
 
 
 def card_metrics(

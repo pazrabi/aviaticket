@@ -60,6 +60,7 @@ def test_parse_aviasales_ticket_details():
     assert s7.arrive_time == "12:15"
     assert s7.duration == "11ч 15м"
     assert s7.transfers == 1
+    assert s7.layover_times == [["2026-12-11T07:10", "2026-12-11T11:45"]]
     assert s7.baggage == "без багажа"
 
     # Билет авиакомпании Azal (цена 23842)

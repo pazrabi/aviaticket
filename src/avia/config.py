@@ -251,6 +251,8 @@ class Settings:
     sub_notify_min_pct: float = 0.0
     # КТ6, работа 2: дата вылета со страницы у ozon_travel и текстового разбора yandex_travel (0 — из запроса)
     offer_date_from_page: bool = False
+    cloud_cards: bool = True       # False: аварийный текстовый режим без загрузки иллюстраций
+    cloud_icon_ids: str = ""       # опциональные custom_emoji_id для кнопок
 
     def __post_init__(self) -> None:
         if self.backup_dir is None:
@@ -550,6 +552,8 @@ def load_settings(path: Path | None = None) -> Settings:
         tg_api_base=os.getenv("TG_API_BASE", ""),
         tg_allowed_ids=allowed,
         tg_open=os.getenv("TG_OPEN", "0") == "1",
+        cloud_cards=os.getenv("CLOUD_CARDS", "1") != "0",
+        cloud_icon_ids=os.getenv("CLOUD_ICON_IDS", ""),
         daily_search_limit=int(os.getenv("DAILY_SEARCH_LIMIT", "40")),
         search_budget_per_hour=search_budget_per_hour,
         new_users_per_day=new_users_per_day,

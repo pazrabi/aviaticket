@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     last_notified_price    INTEGER,
     last_notified_offer_id TEXT,
     min_price              INTEGER,
-    notification_mode      TEXT NOT NULL DEFAULT 'all'
+    notification_mode      TEXT NOT NULL DEFAULT 'all',
+    flight_filter          TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS ix_subscriptions_chat_active ON subscriptions (chat_id, active);
 
@@ -61,6 +62,11 @@ CREATE TABLE IF NOT EXISTS notifications (
     sent_at  REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_notifications_sub ON notifications (sub_id, sent_at);
+
+CREATE TABLE IF NOT EXISTS subscription_cards (
+    sub_id INTEGER PRIMARY KEY,
+    payload TEXT NOT NULL
+);
 """
 
 
@@ -143,6 +149,7 @@ class Subscription:
     last_notified_offer_id: str | None = None
     min_price: int | None = None
     notification_mode: str = "all"
+    flight_filter: str = ""
 
     def query(self) -> Query:
         return Query(
@@ -177,6 +184,8 @@ class SubscriptionStore:
             columns = {row[1] for row in db.execute("PRAGMA table_info(subscriptions)")}
             if "notification_mode" not in columns:
                 db.execute("ALTER TABLE subscriptions ADD COLUMN notification_mode TEXT NOT NULL DEFAULT 'all'")
+            if "flight_filter" not in columns:
+                db.execute("ALTER TABLE subscriptions ADD COLUMN flight_filter TEXT NOT NULL DEFAULT ''")
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=10)
@@ -208,6 +217,7 @@ class SubscriptionStore:
             ),
             min_price=int(row["min_price"]) if row["min_price"] is not None else None,
             notification_mode=row["notification_mode"],
+            flight_filter=row["flight_filter"],
         )
 
     def create(
@@ -217,6 +227,8 @@ class SubscriptionStore:
         baggage_mode: str,
         criteria: SearchCriteria,
         now: float | None = None,
+        *,
+        flight_filter: str = "",
     ) -> Subscription:
         now = time.time() if now is None else float(now)
         chat_id = int(chat_id)
@@ -249,7 +261,7 @@ class SubscriptionStore:
             ).fetchall()
             for row in rows:
                 existing_sub = self._row_to_sub(row)
-                if existing_sub.criteria == criteria:
+                if existing_sub.criteria == criteria and existing_sub.flight_filter == flight_filter:
                     return existing_sub
 
             cur = db.execute(
@@ -258,8 +270,8 @@ class SubscriptionStore:
                     chat_id, origin, destination, depart, return_date,
                     adults, baggage_mode, criteria, threshold, active,
                     created_at, last_checked_at, last_notified_at,
-                    last_notified_price, last_notified_offer_id, min_price
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, NULL, NULL, NULL, NULL, NULL)
+                    last_notified_price, last_notified_offer_id, min_price, flight_filter
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, NULL, NULL, NULL, NULL, NULL, ?)
                 """,
                 (
                     chat_id,
@@ -271,6 +283,7 @@ class SubscriptionStore:
                     baggage_mode,
                     criteria_to_json(criteria),
                     now,
+                    flight_filter,
                 ),
             )
             sub_id = int(cur.lastrowid)
@@ -293,6 +306,7 @@ class SubscriptionStore:
             last_notified_price=None,
             last_notified_offer_id=None,
             min_price=None,
+            flight_filter=flight_filter,
         )
 
     def get(self, sub_id: int) -> Subscription | None:
@@ -377,6 +391,7 @@ class SubscriptionStore:
                             AND active.depart = old.depart AND active.return_date IS old.return_date
                             AND active.adults = old.adults AND active.baggage_mode = old.baggage_mode
                             AND active.criteria = old.criteria
+                            AND active.flight_filter = old.flight_filter
                     )
                 """,
                 (sub_id, int(chat_id), today.isoformat(), limit),
@@ -410,6 +425,10 @@ class SubscriptionStore:
             cur = db.execute(
                 "UPDATE subscriptions SET active = 0 WHERE active = 1 AND depart < ?",
                 (today.isoformat(),),
+            )
+            db.execute(
+                "DELETE FROM subscription_cards WHERE sub_id IN "
+                "(SELECT id FROM subscriptions WHERE depart < ?)", (today.isoformat(),)
             )
             return int(cur.rowcount)
 
@@ -445,8 +464,13 @@ class SubscriptionStore:
         currency: str,
         offer_id: str | None,
         now: float,
+        *,
+        initial_card: str | None = None,
     ) -> None:
         with self._connect() as db:
+            if initial_card:
+                db.execute("INSERT OR IGNORE INTO subscription_cards(sub_id, payload) VALUES (?, ?)",
+                           (sub_id, initial_card))
             db.execute(
                 """
                 INSERT INTO sub_prices (sub_id, price, currency, offer_id, observed_at)
@@ -490,6 +514,11 @@ class SubscriptionStore:
                 return None
             return int(row["price"])
 
+    def card(self, sub_id: int) -> str | None:
+        with self._connect() as db:
+            row = db.execute("SELECT payload FROM subscription_cards WHERE sub_id = ?", (sub_id,)).fetchone()
+            return row[0] if row else None
+
     def record_notification(
         self,
         sub_id: int,
@@ -497,8 +526,13 @@ class SubscriptionStore:
         price: int,
         reasons: list[str],
         now: float,
+        *,
+        card: str | None = None,
     ) -> None:
         with self._connect() as db:
+            if card:
+                db.execute("INSERT INTO subscription_cards(sub_id, payload) VALUES (?, ?) "
+                           "ON CONFLICT(sub_id) DO UPDATE SET payload = excluded.payload", (sub_id, card))
             db.execute(
                 """
                 INSERT INTO notifications (sub_id, offer_id, price, reasons, sent_at)

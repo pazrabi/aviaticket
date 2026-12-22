@@ -447,6 +447,7 @@ def _parse_route_leg(
 
     # Описание пересадок (город/аэропорт, время ожидания)
     layovers: list[str] | None = None
+    layover_times: list[list[str]] = []
     if len(segs) > 1:
         lay_list: list[str] = []
         for i in range(len(segs) - 1):
@@ -467,6 +468,9 @@ def _parse_route_leg(
             else:
                 lay_str = ""
             if lay_str:
+                times = [_format_local_iso(p_s.get("arrivalDateTime")),
+                         _format_local_iso(n_s.get("departureDateTime"))]
+                layover_times.append([t for t in times if t] if all(times) else [])
                 lay_list.append(lay_str)
         layovers = lay_list if lay_list else None
 
@@ -479,6 +483,7 @@ def _parse_route_leg(
         "flight_numbers": flight_numbers,
         "aircraft": aircraft,
         "layovers": layovers,
+        "layover_times": layover_times or None,
         "depart_at": depart_at,
         "arrive_at": arrive_at,
         "segment_ids": segment_ids,
@@ -778,6 +783,7 @@ def parse_tutu(snapshot: Snapshot, query: Query) -> list[Offer]:
                     flight_numbers=back_info["flight_numbers"],
                     aircraft=back_info["aircraft"],
                     layovers=back_info["layovers"],
+                    layover_times=back_info["layover_times"],
                     depart_at=back_info["depart_at"],
                     arrive_at=back_info["arrive_at"],
                 )
@@ -896,6 +902,7 @@ def parse_tutu(snapshot: Snapshot, query: Query) -> list[Offer]:
                 flight_numbers=out_info["flight_numbers"],
                 aircraft=out_info["aircraft"],
                 layovers=out_info["layovers"],
+                layover_times=out_info["layover_times"],
                 depart_at=out_info["depart_at"],
                 arrive_at=out_info["arrive_at"],
                 carry_on=carry_on,

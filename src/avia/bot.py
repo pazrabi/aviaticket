@@ -5,6 +5,7 @@ import asyncio
 from datetime import date, datetime, timezone
 from html import escape
 import inspect
+import json
 import logging
 import math
 import secrets
@@ -29,6 +30,8 @@ from .card_early import (
     sites_with_prices,
 )
 from .chat_state import open_chat_state
+from .clouds.flow import COMMANDS, UI_PREFIXES, CloudUI
+from .clouds.messages import custom_icons, icon_ids, styled
 from .config import Settings, load_settings
 from .criteria import SearchCriteria
 from .deep_cache import DeepCache
@@ -278,6 +281,9 @@ class Bot:
         self._new_day_start: float | None = None  # местные сутки счётчика новых людей (NEW_USERS_PER_DAY)
         self._new_day_count: int = 0  # новых людей за эти сутки
         self.users = UserStore(db_path(settings.storage_dir, "users"))
+        self.cloud = CloudUI(self)
+        self._icon_ids = icon_ids(settings.cloud_icon_ids) if settings.cloud_cards else {}
+        self._early_boards: dict[int, int | None] = {}
         if getattr(settings, "phones", None) is not None:
             self.phones = settings.phones
         else:
@@ -358,7 +364,7 @@ class Bot:
             return f"{base}/bot{self.s.tg_token}/{method}"
         return API.format(token=self.s.tg_token, method=method)
 
-    async def call(self, method: str, *, retries: int | None = None, **params):
+    async def call(self, method: str, *, retries: int | None = None, files: dict | None = None, **params):
         """Запрос к Bot API. На 429 ждёт retry_after и повторяет, не больше retries раз (retries >= 0).
 
         retries=None: TG_MAX_RETRIES, а для методов из TG_NO_RETRY_METHODS — 0.
@@ -366,14 +372,29 @@ class Bot:
         if retries is None:
             retries = 0 if method in TG_NO_RETRY_METHODS else TG_MAX_RETRIES
         payload = {k: v for k, v in params.items() if v is not None}
+        original = payload.get("reply_markup")
+        if original and self._icon_ids:
+            payload["reply_markup"] = custom_icons(original, self._icon_ids)
         if method in {"sendMessage", "editMessageText"}:
             payload["link_preview_options"] = {"is_disabled": True}
         url = self._api_url(method)
-        for attempt in range(retries + 1):
-            r = await self.http.post(url, json=payload)
+        attempt = 0
+        while True:
+            if files:
+                # Bot API принимает клавиатуру и InputMediaPhoto в multipart как строки JSON.
+                form = {k: v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+                        for k, v in payload.items()}
+                r = await self.http.post(url, data=form, files=files)
+            else:
+                r = await self.http.post(url, json=payload)
             data = r.json()
             if data.get("ok"):
                 return data["result"]
+            if data.get("error_code") == 400 and original is not payload.get("reply_markup"):
+                # Бот может потерять право на custom emoji. Отказ не расходует повторы на 429.
+                payload["reply_markup"] = original
+                log.warning("Telegram отклонил клавиатуру с эмодзи, повтор с обычными значками")
+                continue
             pause = _retry_after(data)
             if pause is None:
                 break
@@ -384,6 +405,7 @@ class Bot:
                 break
             log.warning("telegram %s: 429, повтор %d из %d через %g с", method, attempt + 1, retries, pause)
             await self._sleep(pause)
+            attempt += 1
         raise RuntimeError(f"telegram {method}: {data}")
 
     async def send(self, chat_id: int, text: str, reply_markup: dict | None = None):
@@ -438,11 +460,16 @@ class Bot:
         chat_id: int,
         actions: list[Reply | SearchRequest | HistoryRequest],
         message_id: int | None = None,
+        message_photo: bool = False,
     ):
         for item in actions:
             if isinstance(item, Reply):
+                if item.surface and await self.cloud.reply(chat_id, item, message_id if item.edit else None, message_photo):
+                    continue
                 reply_markup = to_reply_markup(item.keyboard)
-                if item.edit and message_id is not None:
+                if reply_markup and self.s.cloud_cards:
+                    reply_markup = styled(reply_markup, await self.cloud.prefs(chat_id))
+                if item.edit and message_id is not None and not message_photo:
                     try:
                         await self.call(
                             "editMessageText",
@@ -479,6 +506,8 @@ class Bot:
                     return
             if subscription:
                 conditions = subscription.criteria.describe()
+                if subscription.flight_filter:
+                    conditions.insert(0, "вылет в " + subscription.flight_filter[:5])
                 if subscription.baggage_mode != "any":
                     conditions.insert(0, "с багажом" if subscription.baggage_mode == "with" else "без багажа")
                 if conditions:
@@ -486,6 +515,7 @@ class Bot:
             else:
                 lines.append("Минимальные цены по маршруту без фильтров")
             lines.append("Последние 30 дней")
+            show_chart = self.s.cloud_cards and (await self.cloud.prefs(chat_id)).images
 
             def load_history():
                 if subscription and self.subs:
@@ -498,9 +528,12 @@ class Bot:
                     return observations, None, None
                 median = round(statistics.median(price for _, price in observations))
                 chart = None
-                if _history_is_enough(observations):
+                if show_chart and _history_is_enough(observations):
                     title = f"{city_name(q.origin)} → {city_name(q.destination)}, {dates}"
-                    chart = charts.render_price_chart(observations, median, title, now_price=observations[-1][1])
+                    try:
+                        chart = charts.render_price_chart(observations, median, title, now_price=observations[-1][1])
+                    except Exception:
+                        log.exception("График недоступен, показываю последние замеры")
                 return observations, median, chart
 
             observations, median, chart = await asyncio.to_thread(load_history)
@@ -517,7 +550,8 @@ class Bot:
                     for observed_at, price in observations[-3:]:
                         observed = datetime.fromtimestamp(observed_at, timezone.utc).strftime("%d.%m %H:%M")
                         lines.append(f"{observed} · {money(price, q.currency)}")
-                    lines.append("График появится, когда накопятся замеры.")
+                    if show_chart and not _history_is_enough(observations):
+                        lines.append("График появится, когда накопятся замеры.")
             else:
                 lines.append("Пока нет замеров за этот период.")
             if len(observations) >= 10:
@@ -531,9 +565,12 @@ class Bot:
                     lines.extend(["", *advice.format_advice(report)[:2]])
             caption = "\n".join(lines)
             if chart is not None:
-                await self.send_photo(chat_id, chart, caption=caption)
-            else:
-                await self.send(chat_id, caption)
+                try:
+                    await self.send_photo(chat_id, chart, caption=caption)
+                    return
+                except Exception:
+                    log.warning("Не удалось отправить график, показываю сводку")
+            await self.send(chat_id, caption)
         except Exception:
             log.exception("history chart failed")
             await self.send(chat_id, "Не удалось открыть историю цен. Попробуйте позже.")
@@ -783,7 +820,11 @@ class Bot:
                 result_id = self._card_session(chat_id, req).dialog_id
                 self._put_view(chat_id, req, view, result_id)
                 reply_markup = self._compact_markup(result_id, view, req)
-                if len(view.chunks) == 1 and await self._edit_card(
+                shown, sent = await self.cloud.board(chat_id, result_id, wait_msg_id)
+                if shown:
+                    if not isinstance(sent, dict) or sent.get("message_id", wait_msg_id) == wait_msg_id:
+                        wait_msg_id = None
+                elif len(view.chunks) == 1 and await self._edit_card(
                     chat_id, wait_msg_id, view.chunks[0], reply_markup,
                 ):
                     wait_msg_id = None
@@ -804,6 +845,7 @@ class Bot:
                 reply_markup=to_reply_markup(compact_keyboard(result_id, has_more=False, empty=True)),
             )
         finally:
+            self._early_boards.pop(chat_id, None)
             if charged_at is not None and not keep_charge:
                 self._refund_search(chat_id, charged_at)
             # Без await между ними: иначе новый поиск успеет взять busy, а мы снимем его SEARCHING
@@ -860,7 +902,7 @@ class Bot:
             history_hint=hint_line,
             **extra,
         )
-        return CompactView(chunks, flat, pool, filtered, dropped_criteria, dropped_baggage)
+        return CompactView(chunks, flat, pool, filtered, dropped_criteria, dropped_baggage, hint_line)
 
     def _card_session(self, chat_id: int, req: SearchRequest) -> Session:
         q = req.query
@@ -905,6 +947,7 @@ class Bot:
             result_id=result_id,
             dropped_baggage=view.dropped_baggage,
             dropped_criteria=view.dropped_criteria,
+            history_hint=view.history_hint,
         )
 
     async def _early_card_phase(
@@ -966,7 +1009,9 @@ class Bot:
             self._put_view(chat_id, req, view, session.dialog_id)
         except Exception:
             log.exception("Не удалось сохранить предварительные результаты")
-        sent = await self.send(chat_id, view.chunks[0], reply_markup=reply_markup)
+        shown, sent = await self.cloud.board(chat_id, session.dialog_id, None, pending=len(watch.pending()))
+        if not shown:
+            sent = await self.send(chat_id, view.chunks[0], reply_markup=reply_markup)
         # карточка у человека: дальше ничто не должно вернуть None, иначе в конце уйдёт вторая карточка
         card = EarlyCard(
             message_id=sent.get("message_id") if isinstance(sent, dict) else None,
@@ -974,7 +1019,10 @@ class Bot:
             seconds=seconds,
             sites_ok=sites_with_prices(results),
             min_price=min_price(view.filtered),
+            photo=bool(isinstance(sent, dict) and sent.get("photo")),
         )
+        if shown and card.message_id is not None:
+            self._early_boards[chat_id] = card.message_id
         log.info("ранняя карточка, chat_id=%s: %.1f с, сайтов с ценами %d", chat_id, seconds, card.sites_ok)
         return card
 
@@ -985,8 +1033,14 @@ class Bot:
         """
         if not view.chunks:
             return
+        # Уже открытый билет или пересадка остаются на экране. Полное табло
+        # тогда уходит отдельным сообщением, сохраняя навигацию в обоих.
+        mid = self._early_boards.get(chat_id, early.message_id)
+        shown, _ = await self.cloud.board(chat_id, early.dialog_id, mid, photo=early.photo)
+        if shown:
+            return
         reply_markup = self._compact_markup(early.dialog_id, view)
-        if await self._edit_card(chat_id, early.message_id, view.chunks[0], reply_markup):
+        if not early.photo and await self._edit_card(chat_id, mid, view.chunks[0], reply_markup):
             await self._send_chunks(chat_id, view.chunks[1:], None)
             return
         await self._send_chunks(chat_id, view.chunks, reply_markup)
@@ -1318,13 +1372,11 @@ class Bot:
         user_id = user.get("id")
         if not isinstance(user_id, int) or user.get("is_bot"):
             return False
+        if chat is not None and chat.get("type", "private") != "private":
+            return False
         is_admin = user_id in self.s.tg_allowed_ids
-        if not is_admin:
-            if not self.s.tg_open:
-                return False
-            # подписки привязаны к tg id = id личного чата, группы и каналы не обслуживаем
-            if chat is not None and chat.get("type", "private") != "private":
-                return False
+        if not is_admin and not self.s.tg_open:
+            return False
         try:
             rec = self.users.register(user_id, user.get("username"), user.get("first_name"))
         except Exception:
@@ -1342,6 +1394,9 @@ class Bot:
             return
         text = (msg.get("text") or "").strip()
         cmd = text.split()[0].split("@")[0] if text else ""
+        if cmd in COMMANDS:
+            await self.cloud.command(chat_id, cmd, text)
+            return
         if cmd == "/admin":
             if msg.get("from", {}).get("id") in self.s.tg_allowed_ids:
                 await self._show_admin_panel(chat_id, section="home")
@@ -2061,6 +2116,8 @@ class Bot:
         }
 
     async def handle_callback(self, cq: dict):
+        if ((cq.get("message") or {}).get("chat") or {}).get("type", "private") != "private":
+            return
         user_id = cq.get("from", {}).get("id")
         data = cq.get("data", "")
         cq_id = cq.get("id")
@@ -2084,6 +2141,17 @@ class Bot:
         if chat_id is None:
             chat_id = user_id
         message_id = msg.get("message_id")
+        if message_id is not None and self._early_boards.get(chat_id) == message_id:
+            self._early_boards[chat_id] = None
+
+        if data.startswith(UI_PREFIXES):
+            if cq_id:
+                try:
+                    await self.call("answerCallbackQuery", callback_query_id=cq_id)
+                except Exception:
+                    log.warning("Не удалось подтвердить нажатие кнопки")
+            await self.cloud.callback(chat_id, data, message_id, bool(msg.get("photo")))
+            return
 
         if data.startswith("hist:"):
             now = time.time()
@@ -2112,7 +2180,7 @@ class Bot:
                 log.warning("answerCallbackQuery не прошёл, выполняю действие без ответа: %s", e)
             answered = True  # попытка ответа была, повторять в finally незачем
 
-            await self._process_actions(chat_id, actions, message_id=message_id)
+            await self._process_actions(chat_id, actions, message_id=message_id, message_photo=bool(msg.get("photo")))
         finally:
             self._save_chat_state(chat_id)
             if not answered:
@@ -2498,6 +2566,7 @@ class Bot:
                 history=self.history,
                 trial_sites=trial_sites,
                 prefilter=getattr(self, "sub_prefilter", None),
+                notify_card=self.cloud.notify if self.s.cloud_cards else None,
                 **rules_kw,
             )
             self._scheduler_task = asyncio.create_task(scheduler.run_forever())

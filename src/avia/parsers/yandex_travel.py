@@ -460,6 +460,7 @@ def _parse_leg(
 
     # Пересадки (layovers)
     layover_list: list[str] = []
+    layover_times: list[list[str]] = []
     if len(flight_keys) > 1:
         for i in range(len(flight_keys) - 1):
             prev_fl = flights_ref.get(flight_keys[i])
@@ -510,6 +511,9 @@ def _parse_leg(
                     pass
 
             time_str = _format_layover_time(diff_sec) if diff_sec is not None else ""
+            if place or time_str:
+                times = [_format_iso_datetime(p_loc), _format_iso_datetime(n_loc)]
+                layover_times.append([t for t in times if t] if all(times) else [])
             if place and time_str:
                 layover_list.append(f"{place}, {time_str}")
             elif place:
@@ -531,6 +535,7 @@ def _parse_leg(
         "flight_numbers": flight_numbers,
         "aircraft": aircraft,
         "layovers": layovers,
+        "layover_times": layover_times or None,
         "depart_at": depart_at,
         "arrive_at": arrive_at,
     }
@@ -1182,6 +1187,7 @@ def parse_yandex_travel(snapshot: Snapshot, query: Query) -> list[Offer]:
                         flight_numbers=back_info["flight_numbers"],
                         aircraft=back_info["aircraft"],
                         layovers=back_info["layovers"],
+                        layover_times=back_info["layover_times"],
                         depart_at=back_info["depart_at"],
                         arrive_at=back_info["arrive_at"],
                     )
@@ -1219,6 +1225,7 @@ def parse_yandex_travel(snapshot: Snapshot, query: Query) -> list[Offer]:
                         flight_numbers=out_info["flight_numbers"],
                         aircraft=out_info["aircraft"],
                         layovers=out_info["layovers"],
+                        layover_times=out_info["layover_times"],
                         depart_at=out_info["depart_at"],
                         arrive_at=out_info["arrive_at"],
                         carry_on=carry_on,

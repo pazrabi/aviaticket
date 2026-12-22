@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from dataclasses import dataclass
 import logging
 import math
@@ -122,6 +123,14 @@ class SpeedTable:
                 self._last_refresh = time.monotonic()
             return
 
+        grouped: dict[tuple[str, str, str], deque[sqlite3.Row]] = {}
+        pair_total_counts: dict[tuple[str, str], int] = {}
+
+        site_class_fetches: dict[tuple[str, str], list[float]] = {}
+        site_fetches: dict[str, list[float]] = {}
+        phone_site_class_fetches: dict[tuple[str, str, str], list[float]] = {}
+        phone_site_fetches: dict[tuple[str, str], list[float]] = {}
+
         conn = None
         try:
             conn = sqlite3.connect(self.metrics_path, timeout=5)
@@ -158,7 +167,35 @@ class SpeedTable:
                     """,
                     (since_ts,),
                 )
-                rows = cur.fetchall()
+                # Для медиан используем все успешные замеры. Строки для доли успехов
+                # нужны только за последние window запусков каждой пары в своём классе.
+                for r in cur:
+                    dev = str(r["device"]).strip()
+                    s_name = str(r["site"]).strip()
+                    if not dev or not s_name:
+                        continue
+                    prio = r["priority"]
+                    c_name = "live" if (prio is None or int(prio) == 0) else "bg"
+                    key = (s_name, dev, c_name)
+                    if key not in grouped:
+                        grouped[key] = deque(maxlen=window)
+                    grouped[key].append(r)
+                    pair = (s_name, dev)
+                    pair_total_counts[pair] = pair_total_counts.get(pair, 0) + 1
+
+                    is_captcha = bool(r["captcha"])
+                    is_empty_partial = bool(r["partial"]) and int(r["offers"] or 0) == 0
+                    is_ok = bool(r["ok"]) and not is_captcha and not is_empty_partial
+
+                    fs = r["fetch_seconds"]
+                    if fs is None or float(fs) <= 0:
+                        fs = r["elapsed"]
+                    if fs is not None and float(fs) > 0 and is_ok:
+                        val = float(fs)
+                        site_class_fetches.setdefault((s_name, c_name), []).append(val)
+                        site_fetches.setdefault(s_name, []).append(val)
+                        phone_site_class_fetches.setdefault((s_name, dev, c_name), []).append(val)
+                        phone_site_fetches.setdefault((s_name, dev), []).append(val)
 
                 # Для последовательных неудач и кулдауна берём последние запуски каждой пары (сайт, телефон)
                 all_recent_cur = conn.execute(
@@ -243,48 +280,13 @@ class SpeedTable:
                 quarantine_seconds=effective_quarantine_sec,
             )
 
-        # 2. Агрегация замеров по (сайт, телефон, класс) за окно
-        grouped: dict[tuple[str, str, str], list[sqlite3.Row]] = {}
-        pair_total_counts: dict[tuple[str, str], int] = {}
-
-        site_class_fetches: dict[tuple[str, str], list[float]] = {}
-        site_fetches: dict[str, list[float]] = {}
-        phone_site_class_fetches: dict[tuple[str, str, str], list[float]] = {}
-        phone_site_fetches: dict[tuple[str, str], list[float]] = {}
-
-        for r in rows:
-            dev = str(r["device"]).strip()
-            s_name = str(r["site"]).strip()
-            if not dev or not s_name:
-                continue
-            prio = r["priority"]
-            c_name = "live" if (prio is None or int(prio) == 0) else "bg"
-            key = (s_name, dev, c_name)
-            grouped.setdefault(key, []).append(r)
-            pair = (s_name, dev)
-            pair_total_counts[pair] = pair_total_counts.get(pair, 0) + 1
-
-            is_captcha = bool(r["captcha"])
-            is_empty_partial = bool(r["partial"]) and int(r["offers"] or 0) == 0
-            is_ok = bool(r["ok"]) and not is_captcha and not is_empty_partial
-
-            fs = r["fetch_seconds"]
-            if fs is None or float(fs) <= 0:
-                fs = r["elapsed"]
-            if fs is not None and float(fs) > 0 and is_ok:
-                val = float(fs)
-                site_class_fetches.setdefault((s_name, c_name), []).append(val)
-                site_fetches.setdefault(s_name, []).append(val)
-                phone_site_class_fetches.setdefault((s_name, dev, c_name), []).append(val)
-                phone_site_fetches.setdefault((s_name, dev), []).append(val)
-
         for pair, cnt in pair_total_counts.items():
             if pair in new_pairs:
                 new_pairs[pair].total_runs = max(new_pairs[pair].total_runs, cnt)
             else:
                 new_pairs[pair] = PairStatus(total_runs=cnt)
 
-        # 3. Медианы по сайту
+        # 2. Медианы по сайту
         new_site_medians: dict[tuple[str, str], float] = {}
         for sc_key, times in site_class_fetches.items():
             if times:
@@ -295,7 +297,7 @@ class SpeedTable:
             if times:
                 new_site_overall_medians[s_name] = round(statistics.median(times), 2)
 
-        # 4. Множители скорости телефонов
+        # 3. Множители скорости телефонов
         # Множитель телефона = медиана по сайтам, где у телефона есть данные,
         # отношения (его медиана на сайте / медиана сайта по всем телефонам); если данных нет совсем — 1.0.
         all_phones: set[str] = (
@@ -331,12 +333,11 @@ class SpeedTable:
                 else:
                     new_phone_multipliers[(dev, c_name)] = mult_overall
 
-        # 5. Статистика пар (сайт, телефон, класс) по последним window запускам пары (SPEED_PAIR_WINDOW, 30)
+        # 4. Статистика пар (сайт, телефон, класс) по последним window запускам пары (SPEED_PAIR_WINDOW, 30)
         new_stats: dict[tuple[str, str, str], SpeedStats] = {}
 
-        for key, r_list in grouped.items():
+        for key, recent_p_runs in grouped.items():
             s_name, dev, c_name = key
-            recent_p_runs = r_list[-window:]
             n = len(recent_p_runs)
             ok_count = 0
             ok_fetches: list[float] = []
@@ -363,11 +364,6 @@ class SpeedTable:
                 else:
                     if val is not None:
                         fail_fetches.append(val)
-
-            for r in r_list:
-                ts = float(r["ts"])
-                if ts > last_run_ts:
-                    last_run_ts = ts
 
             p = (ok_count + 1) / (n + 2)
             p_lower = wilson_lower(p, n, z=0.84)
@@ -429,7 +425,7 @@ class SpeedTable:
                 p_lower=round(p_lower, 4),
             )
 
-        # 6. Обновляем кэш
+        # 5. Обновляем кэш
         with self._lock:
             self._stats = new_stats
             self._pairs = new_pairs

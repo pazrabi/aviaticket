@@ -90,7 +90,11 @@ def get_hedge_stats(
         live_safety = float(getattr(settings, "live_safety_seconds", 90.0))
         safety_half = live_safety / 2.0
 
+        total_cnt = fail_cnt = 0
+        durations: list[float] = []
         with metrics._connect() as conn:
+            # На старте одновременных поисков не удерживаем в памяти все строки
+            # за неделю. Для перцентилей нужны только положительные длительности.
             rows = conn.execute(
                 """
                 SELECT outcome, offers, fetch_seconds
@@ -99,21 +103,16 @@ def get_hedge_stats(
                 ORDER BY ts ASC
                 """,
                 (str(site_name), str(device), since_ts),
-            ).fetchall()
-
-        total_cnt = len(rows)
-        fail_cnt = 0
-        durations: list[float] = []
-
-        for r in rows:
-            outc = (r["outcome"] or "").lower()
-            off = int(r["offers"] or 0)
-            if outc != "ok" and not (outc == "partial" and off > 0):
-                fail_cnt += 1
-
-            fs = r["fetch_seconds"]
-            if fs is not None and float(fs) > 0:
-                durations.append(float(fs))
+            )
+            for r in rows:
+                total_cnt += 1
+                outc = (r["outcome"] or "").lower()
+                off = int(r["offers"] or 0)
+                if outc != "ok" and not (outc == "partial" and off > 0):
+                    fail_cnt += 1
+                fs = r["fetch_seconds"]
+                if fs is not None and float(fs) > 0:
+                    durations.append(float(fs))
 
         fail_share = (fail_cnt / total_cnt) if total_cnt > 0 else 0.0
         p90 = _calc_percentile(durations, 90.0) if durations else 0.0

@@ -25,6 +25,8 @@ class SearchSnapshot:
     dropped_criteria: int = 0
     result_id: str | None = None
     initial_count: int | None = None
+    previous_best: Offer | None = None
+    history_hint: str | None = None
 
     def offer_by_number(self, n: int) -> Offer | None:
         """Возвращает билет по сквозному номеру из отчёта (нумерация с 1)."""
@@ -56,6 +58,7 @@ class ResultStore:
         dropped_baggage: int = 0,
         dropped_criteria: int = 0,
         result_id: str | None = None,
+        history_hint: str | None = None,
     ) -> SearchSnapshot:
         """Сохраняет снимок поиска чата."""
         snapshot = SearchSnapshot(
@@ -72,10 +75,22 @@ class ResultStore:
             dropped_criteria=dropped_criteria,
             result_id=result_id,
             initial_count=len(flat) if view == "compact" else None,
+            history_hint=history_hint,
         )
         previous = self._data.get(chat_id)
         if previous is not None:
             self._remember_query(chat_id, previous)
+            if (previous.query == query and previous.criteria == snapshot.criteria
+                    and previous.baggage_mode == baggage_mode
+                    and snapshot.created_at - previous.created_at <= self._ttl):
+                # Ранняя и полная выдачи одного поиска — один замер.
+                if result_id and previous.result_id == result_id:
+                    snapshot.previous_best = previous.previous_best
+                else:
+                    snapshot.previous_best = min(
+                        (o for o in previous.pool if o.currency == query.currency),
+                        key=lambda o: o.price, default=None,
+                    )
         self._data[chat_id] = snapshot
         self._remember_query(chat_id, snapshot)
         return snapshot

@@ -41,7 +41,8 @@ def msg(uid: int, text: str = "/start", chat_type: str = "private") -> dict:
 
 
 def texts_to(bot: RecordingBot, chat_id: int) -> list[str]:
-    return [p.get("text", "") for m, p in bot.calls if m == "sendMessage" and p.get("chat_id") == chat_id]
+    return [p.get("text", p.get("caption", "")) for m, p in bot.calls
+            if m in {"sendMessage", "sendPhoto"} and p.get("chat_id") == chat_id]
 
 
 @pytest.fixture

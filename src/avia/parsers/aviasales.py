@@ -217,6 +217,7 @@ def _parse_segment(
 
     # Описание пересадок (город/аэропорт, время ожидания)
     layover_list: list[str] = []
+    layover_times: list[list[str]] = []
     for i in range(len(sorted_legs) - 1):
         _, prev_l = sorted_legs[i]
         _, next_l = sorted_legs[i + 1]
@@ -225,6 +226,10 @@ def _parse_segment(
 
         p_arr = _safe_float(prev_l.get("arrival_unix_timestamp"), -1.0)
         n_dep = _safe_float(next_l.get("departure_unix_timestamp"), -1.0)
+        if place_name or (p_arr > 0 and n_dep >= p_arr):
+            times = [_format_iso_datetime(prev_l.get("local_arrival_date_time")),
+                     _format_iso_datetime(next_l.get("local_departure_date_time"))]
+            layover_times.append([t for t in times if t] if all(times) else [])
         if p_arr > 0 and n_dep >= p_arr:
             time_str = _format_layover_time(n_dep - p_arr)
             layover_list.append(f"{place_name}, {time_str}")
@@ -250,6 +255,7 @@ def _parse_segment(
         "flight_numbers": flight_numbers,
         "aircraft": aircraft,
         "layovers": layovers,
+        "layover_times": layover_times or None,
         "depart_at": depart_at,
         "arrive_at": arrive_at,
         "first_dep_ts": first_dep_ts,
@@ -432,6 +438,7 @@ def parse_aviasales(snapshot: Snapshot, query: Query) -> list[Offer]:
                             flight_numbers=info1["flight_numbers"],
                             aircraft=info1["aircraft"],
                             layovers=info1["layovers"],
+                            layover_times=info1["layover_times"],
                             depart_at=info1["depart_at"],
                             arrive_at=info1["arrive_at"],
                         )
@@ -502,6 +509,7 @@ def parse_aviasales(snapshot: Snapshot, query: Query) -> list[Offer]:
                         flight_numbers=info0["flight_numbers"],
                         aircraft=info0["aircraft"],
                         layovers=info0["layovers"],
+                        layover_times=info0["layover_times"],
                         depart_at=info0["depart_at"],
                         arrive_at=info0["arrive_at"],
                         carry_on=carry_on,
