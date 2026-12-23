@@ -92,6 +92,12 @@ def baggage(o: Offer, brief: bool = False) -> str:
     return compact(o.baggage, 36) or "багаж не указан"
 
 
+def with_airline(text: str, leg: Offer | Leg) -> str:
+    name = compact(leg.airline)
+    # Без названия некоторые сервисы возвращают внутренний числовой ID.
+    return f"{text} · {name}" if any(c.isalpha() for c in name) else text
+
+
 def transfer(leg: Offer | Leg) -> str:
     if leg.transfers is None:
         return "пересадки не указаны"
