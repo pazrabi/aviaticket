@@ -40,7 +40,7 @@ def supported(site: SiteConfig, q: Query) -> bool:
         return False
     if q.return_date and (not site.url_template_rt or q.return_date < q.depart):
         return False
-    return site.parser not in {"city_travel", "ttravel"} or q.adults == 1
+    return site.parser not in {"city_travel", "ttravel", "tutu"} or q.adults == 1
 
 
 def _desktop_url(site: SiteConfig, q: Query, extra: dict[str, str] | None) -> str:

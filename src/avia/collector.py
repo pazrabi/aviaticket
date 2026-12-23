@@ -466,6 +466,10 @@ async def fetch_snapshot(
 
                 return await read_city(page, url, lambda: captcha_seen)
             page.on("response", on_response)
+            if desktop and site.parser == "tutu":
+                from .chrome_tutu import read_tutu
+
+                return await read_tutu(page, url, payloads, lambda: captcha_seen, site.settle_ms)
 
             await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
             if desktop and (captcha_seen or await check_captcha_dom(page) or is_blocked(await page.inner_text("body"))):

@@ -8,7 +8,7 @@ cd "$HOME/state"
 export PYTHONPATH="$HOME/app/src"
 export PYTHONNOUSERSITE=1
 # Список на узле и список в CHROME_WORKERS у бота ограничивают друг друга.
-export AVIA_WORKER_SITES=city_travel,ttravel
+export AVIA_WORKER_SITES=city_travel,ttravel,tutu
 # При необходимости отдельный Node хранится в ~/bin/node.
 if [ -x "$HOME/bin/node" ]; then
     export PLAYWRIGHT_NODEJS_PATH="$HOME/bin/node"

@@ -59,7 +59,11 @@ API Туту возвращает только одну страницу (limit=
 это нормальное поведение из-за пагинации; парсер извлекает и возвращает все фактически присутствующие
 в ответе предложения.
 
-Эмпирический признак полноты выдачи (results_complete):
+В серверном Chromium выбираем «Сначала дешёвые». Берём последовательные страницы
+одной выдачи, проверяем направления, даты и наличие тарифа с заявленной минимальной
+ценой. Как в карточках Туту, цену с копейками округляем вверх до целых рублей.
+
+Эмпирический признак полноты телефонной выдачи (results_complete):
 ------------------------------------------------------
 Поиск Туту подгружает предложения асинхронно. На практике при поиске возвращается сначала
 промежуточный чанк (около 65 предложений), а затем финальный (около 87 предложений).
@@ -68,13 +72,17 @@ API Туту возвращает только одну страницу (limit=
 """
 from __future__ import annotations
 
-from datetime import datetime
 import json
 import logging
+import re
+from datetime import datetime
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
+from ..chrome_tutu import MAX_PAGES, OffersPage, rubles
 from ..collector import Snapshot
 from ..models import Leg, Offer, Query
+from ..places import airports_of
 from . import ParsedOffers, register_parser
 from .travelpayouts import format_duration
 
@@ -494,12 +502,16 @@ def _parse_route_leg(
 def results_complete(snapshot: Snapshot | None) -> bool:
     """Проверяет полноту результатов поиска Туту по снимку сетевых ответов.
 
-    Выдача считается полной (True), если среди ответов '/avia/offers/v2' есть хотя бы два,
+    В Chromium нужны все страницы с общей суммой и подтверждённым минимумом.
+    На телефоне выдача полна, если среди ответов '/avia/offers/v2' есть хотя бы два,
     или один с offersCurrentAmount >= 20, или один, где offersCurrentAmount равен offersTotalAmount
     (показано всё, что нашлось). Иначе False.
     """
     if not snapshot or not snapshot.json_payloads:
         return False
+    if snapshot.desktop:
+        batch = _desktop_chunk(snapshot)
+        return bool(batch and batch[1])
 
     v2_count = 0
     for url, body in snapshot.json_payloads:
@@ -600,12 +612,7 @@ def merge_tutu_payloads(payload1: str | dict | list, payload2: str | dict | list
     return merge_tutu_chunks(c1, c2)
 
 
-@register_parser("tutu")
-def parse_tutu(snapshot: Snapshot, query: Query) -> list[Offer]:
-    """Разбирает JSON-ответы Туту (/avia/offers/v2) из snapshot в список Offer."""
-    if not snapshot or not snapshot.json_payloads:
-        return []
-
+def _phone_chunk(snapshot: Snapshot) -> dict[str, Any] | None:
     # Берём ответы, чей URL содержит '/avia/offers/v2'.
     # Ответы с replayed=True представляют собой вторую страницу (результат replay_post).
     # Для обычных ответов побеждает ответ с большим summary.offersCurrentAmount (при равенстве более поздний).
@@ -655,7 +662,7 @@ def parse_tutu(snapshot: Snapshot, query: Query) -> list[Offer]:
 
     if not replayed_chunks:
         if best_chunk is None:
-            return []
+            return None
         final_chunk = best_chunk
     else:
         if best_chunk is not None:
@@ -673,11 +680,118 @@ def parse_tutu(snapshot: Snapshot, query: Query) -> list[Offer]:
                 except Exception as exc:
                     logger.warning("Ошибка слияния replayed-ответов Туту: %s", exc)
 
-    if final_chunk is None:
-        if best_chunk is not None:
-            final_chunk = best_chunk
-        else:
+    return final_chunk if final_chunk is not None else best_chunk
+
+
+def _desktop_chunk(snapshot: Snapshot, query: Query | None = None) -> tuple[dict[str, Any], bool] | None:
+    """Не соединяем страницы с разными итогами и не выдаём минимум без билета."""
+    if snapshot.blocked or not 1 <= len(snapshot.json_payloads) <= MAX_PAGES:
+        return None
+    first = None
+    merged = None
+    ids: set[str] = set()
+    lowest = None
+    for url, body in snapshot.json_payloads:
+        page = OffersPage.decode(url, body)
+        if page is None or page.offset != len(ids):
+            return None
+        if first is None:
+            first = page
+        if (page.total, page.minimum) != (first.total, first.minimum):
+            return None
+        for key, item in page.items.items():
+            if not isinstance(item, dict) or item.get("id") != key or key in ids:
+                return None
+            ids.add(key)
+            variants = item.get("offerVariants")
+            if not isinstance(variants, list) or not variants:
+                return None
+            for variant in variants:
+                price = variant.get("price") if isinstance(variant, dict) else None
+                amount = rubles(price.get("value")) if isinstance(price, dict) else None
+                if amount is None:
+                    return None
+                lowest = min(lowest, amount) if lowest is not None else amount
+        merged = page.chunk if merged is None else merge_tutu_chunks(merged, page.chunk)
+    if first is None or merged is None or lowest != first.minimum:
+        return None
+    if not _matches_search(merged, snapshot.url, query):
+        return None
+    return merged, len(ids) == first.total
+
+
+def _desktop_route(url: str) -> list[tuple[str, str, str]]:
+    """Идентификаторы городов из адреса, построенного координатором для этого запроса."""
+    target = urlsplit(url)
+    params = parse_qs(target.query, keep_blank_values=True)
+    count = sum(k.startswith("route[") for k in params)
+    if (target.scheme != "https" or target.netloc != "avia.tutu.ru" or not target.path.startswith("/f/")
+            or params.get("class") != ["Y"] or params.get("travelers") != ["1"] or count not in (1, 2)):
+        return []
+    route = []
+    for i in range(count):
+        values = params.get(f"route[{i}]", [])
+        match = re.fullmatch(r"(\d+)-(\d{8})-(\d+)", values[0]) if len(values) == 1 else None
+        if not match or match[1] == match[3]:
             return []
+        if i and (match[1], match[3]) != (route[0][1], route[0][0]):
+            return []
+        day = datetime.strptime(match[2], "%d%m%Y").date()
+        route.append((match[1], match[3], day.isoformat()))
+    return route
+
+
+def _matches_search(chunk: dict[str, Any], url: str, query: Query | None) -> bool:
+    """Проверяем города и даты из адреса и аэропорты исходного запроса на обоих плечах."""
+    try:
+        expected = _desktop_route(url)
+        if not expected:
+            return False
+        if query is not None:
+            dates = [d.isoformat() for d in (query.depart, query.return_date) if d]
+            if query.adults != 1 or query.currency != "RUB" or dates != [r[2] for r in expected]:
+                return False
+            airports = [{code, *(a.code for a in airports_of(code))} for code in (query.origin, query.destination)]
+        common = chunk["dictionary"]["common"]
+        points = chunk["dictionary"]["avia"]["points"]
+
+        def city(point: dict[str, Any]) -> str:
+            return str(common["cities"][str(point["cityId"])]["monolithId"])
+
+        for item in chunk["offers"]["actual"].values():
+            routes = item["routeIds"]
+            if not isinstance(routes, list) or len(routes) != len(expected):
+                return False
+            for i, route_id in enumerate(routes):
+                ids = common["routes"][route_id]["segmentIds"]
+                first, last = common["segments"][ids[0]], common["segments"][ids[-1]]
+                start = points[str(first["departureGeoPointId"])]
+                end = points[str(last["arrivalGeoPointId"])]
+                if (city(start), city(end), first["departureDateTime"][:10]) != expected[i]:
+                    return False
+                if query is not None and (
+                    start["airportCode"] not in airports[i] or end["airportCode"] not in airports[1 - i]
+                ):
+                    return False
+        return True
+    except (ValueError, KeyError, TypeError, IndexError):
+        return False
+
+
+@register_parser("tutu")
+def parse_tutu(snapshot: Snapshot, query: Query) -> list[Offer]:
+    """Разбирает JSON-ответы Туту (/avia/offers/v2) из snapshot в список Offer."""
+    if not snapshot or not snapshot.json_payloads:
+        return []
+    if snapshot.desktop:
+        batch = _desktop_chunk(snapshot, query)
+        if not batch:
+            return []
+        final_chunk = batch[0]
+    else:
+        final_chunk = _phone_chunk(snapshot)
+    if not final_chunk:
+        return []
 
     offers_data = final_chunk.get("offers")
     if not isinstance(offers_data, dict):
@@ -838,7 +952,7 @@ def parse_tutu(snapshot: Snapshot, query: Query) -> list[Offer]:
                     frac = int(raw_fraction)
                     if frac <= 0 or amt <= 0:
                         continue
-                    p = amt // frac
+                    p = (amt + frac - 1) // frac if snapshot.desktop else amt // frac
                     if p <= 0:
                         continue
                 except (ValueError, TypeError, ZeroDivisionError):
@@ -922,6 +1036,8 @@ def parse_tutu(snapshot: Snapshot, query: Query) -> list[Offer]:
 
     offers = list(offers_by_key.values())
     offers.sort(key=lambda o: o.price)
+    if snapshot.desktop and offers and offers[0].price != rubles(final_chunk["summary"]["totalMinPrice"]):
+        return []
     return ParsedOffers(offers, total=len(actual_offers), skipped=len(actual_offers) - made)
 
 
