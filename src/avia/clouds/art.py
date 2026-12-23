@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from ..formatting import date_ru, money, site_label
 from ..models import Leg, Offer, Query
-from .canvas import BASE, CREAM, ICE, INK, MIST, PEACH, SUN, WHITE, Canvas
+from .canvas import BASE, CREAM, ICE, INK, MIST, PEACH, SUN, WHITE, Canvas, fits_line
 from .content import (
     Change,
     Connection,
@@ -26,6 +26,7 @@ from .content import (
     transfer,
     travel_time,
     way,
+    with_airline,
 )
 from .preferences import View, sky
 
@@ -35,54 +36,69 @@ def _heading(c: Canvas, title: str, line: str) -> None:
     c.text(36, 122, line, 35, SUN, 525, 566)
 
 
+def _board_lines(o: Offer, width: int) -> tuple[str, ...]:
+    path = capital(way(o))
+    conditions = with_airline(baggage(o, True), o)
+    line = f"{path} · {conditions}"
+    # Переносим багаж вместе с перевозчиком, чтобы не обрезать название.
+    if not fits_line(line, width, 490):
+        return path, capital(conditions)
+    return (line,)
+
+
 def board(q: Query, offers: list[Offer], mode: str) -> bytes:
     """Сохраняем порядок предложений на кнопках и в нумерованном текстовом списке."""
     if not 1 <= len(offers) <= 5:
         raise ValueError("На табло помещается от одного до пяти рейсов")
     step = 194 if q.return_date else 147
-    y0 = 246
-    bottom = y0 + step * len(offers)
-    c = Canvas(bottom + 69, mode)
+    y = 246
+    width, margin, duration_width = 960, 37, 192
+    right = width - margin
+    detail_width = right - margin - duration_width - 24
+    line_height = 43
+    details = [_board_lines(o, detail_width) for o in offers]
+    bottom = y + step * len(offers) + line_height * sum(len(lines) - 1 for lines in details)
+    c = Canvas(bottom + 69, mode, width=width)
     count = f"{q.adults} " + ("пассажир" if q.adults == 1 else "пассажира" if q.adults < 5 else "пассажиров")
     _heading(c, route(q), dates(q) + " · " + count)
-    c.label(37, 219, "Вылет")
-    c.label(324, 219, "Прилёт")
-    c.label(862, 219, total_label(q) if q.adults > 1 else "Цена", width=290, align="r")
+    c.label(margin, 219, "Вылет")
+    c.label(346, 219, "Прилёт")
+    c.label(right, 219, total_label(q) if q.adults > 1 else "Цена", width=302, align="r")
     best = min((o.price for o in offers if o.currency == q.currency), default=None)
     arrivals = set()
-    for i, o in enumerate(offers):
-        y = y0 + i * step
+    for i, (o, lines) in enumerate(zip(offers, details)):
         hot = o.currency == q.currency and o.price == best
         if i:
-            c.line(36, y - 14, 864, y - 14)
-        c.clock(37, y, clock(o), hot)
-        c.clock(324, y, clock(o, arrival=True), hot)
-        c.arrow(260, y + 38)
+            c.line(margin - 1, y - 14, right + 1, y - 14)
+        c.clock(margin, y, clock(o), hot)
+        c.clock(346, y, clock(o, arrival=True), hot)
+        c.arrow(267, y + 38, 54)
         day = arrival_date(o, q.depart)
         if day:
             arrivals.add(day)
-            c.text(540, y + 31, shift(o, q.depart), 33, PEACH, 750, 58)
-        c.text(862, y + 60, fare(o), 65, CREAM if hot else WHITE, 720, 263, "r")
-        detail = capital(way(o)) + " · " + baggage(o, True)
-        if len(detail) > 33:
-            detail = capital(transfer(o)) + " · " + baggage(o, True)
-        c.text(37, y + 116, detail, 33, MIST, 490, 581)
-        c.text(863, y + 116, travel_time(o), 32, ICE, 510, 225, "r")
+            c.text(562, y + 31, shift(o, q.depart), 33, PEACH, 750, 58)
+        c.text(right, y + 60, fare(o), 65, CREAM if hot else WHITE, 720, 302, "r")
+        c.text(margin, y + 116, lines[0], 33, MIST, 490, detail_width)
+        c.text(right, y + 116, travel_time(o), 32, ICE, 510, duration_width, "r")
+        if len(lines) > 1:
+            y += line_height
+            c.text(margin, y + 116, lines[1], 33, MIST, 490, right - margin)
         if q.return_date:
             back = (
-                "Обратно " + times(o.back, q.return_date) + " · " + transfer(o.back)
+                "Обратно " + times(o.back, q.return_date) + " · " + with_airline(transfer(o.back), o.back)
                 if o.back
                 else "Расписание обратно не указано"
             )
-            c.text(37, y + 159, back, 33, MIST, 515, 825)
-    c.line(36, bottom - 10, 864, bottom - 10)
+            c.text(margin, y + 159, back, 33, MIST, 515, right - margin)
+        y += step
+    c.line(margin - 1, bottom - 10, right + 1, bottom - 10)
     detail = "Время местное"
     if len(arrivals) == 1:
         day = next(iter(arrivals))
         detail = f"{(day - q.depart).days:+d} · прилёт {date_ru(day)}"
     elif q.return_date:
         detail = "Цена за оба перелёта"
-    c.text(37, bottom + 37, detail, 32, ICE, 530, 654)
+    c.text(margin, bottom + 37, detail, 32, ICE, 530, 654)
     return c.jpeg()
 
 
