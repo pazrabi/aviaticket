@@ -13,7 +13,7 @@ from io import BytesIO
 import httpx
 import pytest
 import pytest_asyncio
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from avia.bot import Bot
 from avia.chat_state import decode_snapshot, encode_snapshot
@@ -216,6 +216,7 @@ async def test_real_chat_search_photo_edit_ticket_via_sellers_and_back(tg):
     await tg.press("Ещё")
     await tg.press("Показать текстом")
     assert "23:10" in tg.body["text"] and "07:45+1" in tg.body["text"]
+    assert "Через Москву · без багажа · Победа · 8 ч 35 мин" in tg.body["text"]
     await tg.press("К табло")
     assert tg.method == "editMessageMedia"
 
@@ -463,6 +464,38 @@ def test_alert_visibility_cannot_hide_change_of_day_or_removed_baggage():
     assert "22 янв" in stops(NIGHT)[0].formatted()
 
 
+def test_board_airlines_fit_beside_duration_and_wrap_with_baggage(monkeypatch):
+    # Проверяем строки после подгонки шрифта и обрезки, на входе в Pillow.
+    rendered = {}
+    draw_text = ImageDraw.ImageDraw.text
+
+    def record(draw, xy, text, *args, **kwargs):
+        rendered[text] = draw.textbbox(xy, text, font=kwargs["font"], anchor=kwargs["anchor"])
+        return draw_text(draw, xy, text, *args, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", record)
+    direct = replace(MORNING, baggage="без багажа", airline="Уральские  авиалинии")
+    connection = replace(NIGHT, layovers=["Екатеринбург, 3 ч"], airline="Uzbekistan Airways")
+    unknown = replace(DAYTIME, airline=None)
+    raw = art.board(TRIP, [direct, connection, unknown], "sunset")
+    check_image(raw)
+    with Image.open(BytesIO(raw)) as im:
+        assert im.width == 1440
+    line = rendered["Прямой · без багажа · Уральские авиалинии"]
+    duration = rendered["3 ч 55 мин"]
+    assert line[2] < duration[0]
+    assert rendered["Пересадка · Екатеринбург"][3] < rendered["Без багажа · Uzbekistan Airways"][1]
+    assert rendered["Без багажа · Uzbekistan Airways"][3] < rendered["Прямой · с багажом"][1]
+
+
+def test_board_text_escapes_airline_and_skips_missing_names():
+    offers = [replace(MORNING, airline=name) for name in ("Air & Air", "   ", "12345")]
+    snap = ResultStore().put(11, TRIP, [], "any", offers, pool=offers, result_id="names", view="compact")
+    page = board_page(snap, View(), section="text")
+    assert "Прямой · с багажом · Air &amp; Air · 3 ч 55 мин" in page.text
+    assert page.text.count("Прямой · с багажом · 3 ч 55 мин") == 2
+
+
 def test_art_for_returns_repeated_times_partial_and_long_values():
     q = replace(TRIP, return_date=DAY + timedelta(days=6), adults=2)
     back = Leg(airline="Россия", depart_time="14:50", arrive_time="18:05", duration="3ч 15м", transfers=0)
@@ -473,6 +506,8 @@ def test_art_for_returns_repeated_times_partial_and_long_values():
     page = board_page(snap, View())
     assert len({x["text"] for x in page.rows[0]}) == 2
     assert "за двоих" in page.text and "Обратно" in page.text and "багаж не указан" in page.text
+    assert "багаж не указан · Победа" in page.text
+    assert "Обратно 14:50 → 18:05 · прямой · Россия" in page.text
     for image in (
         page.render(),
         art.ticket(q, a),

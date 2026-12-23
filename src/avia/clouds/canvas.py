@@ -1,4 +1,4 @@
-"""Локальная отрисовка JPEG. Сетка 900 единиц, ширина готовой карточки 1350 px."""
+"""Локальная отрисовка JPEG. Табло шириной 1440 px, остальные карточки — 1350 px."""
 
 from __future__ import annotations
 
@@ -9,9 +9,9 @@ from io import BytesIO
 from pathlib import Path
 
 try:
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
 except (ImportError, OSError):
-    Image = ImageDraw = ImageFont = None
+    Image = ImageDraw = ImageFont = ImageOps = None
 
 from .preferences import SKIES
 
@@ -20,6 +20,7 @@ INK, BASE, WHITE = "#101d55", "#0e1947", "#fffef9"
 CREAM, SUN, PEACH = "#ffdfae", "#fff2c3", "#ffb99f"
 ICE, MIST, STEEL = "#adbfff", "#c9d6ff", "#3e5497"
 SCALE = 1.5
+MIN_TEXT_SIZE = 29
 _FONTS = threading.local()
 
 
@@ -56,17 +57,27 @@ def _font(family: str, size: int, weight: int) -> ImageFont.FreeTypeFont:
     return _FONTS.get(family, size, weight)
 
 
+def fits_line(value: str, width: int, weight: int) -> bool:
+    """Поместится ли строка Golos Text без многоточия при минимальном размере."""
+    if ImageFont is None:
+        raise RuntimeError("Для отрисовки карточек нужен Pillow")
+    return _font("GolosText", px(MIN_TEXT_SIZE), weight).getlength(value) <= px(width)
+
+
 class Canvas:
     """Каждая картинка получает собственный холст. Время Telegram накладывается справа внизу."""
 
-    def __init__(self, height: int, mode: str, kind: str = "board"):
+    def __init__(self, height: int, mode: str, kind: str = "board", *, width: int = 900):
         if Image is None:
             raise RuntimeError("Для отрисовки карточек нужен Pillow")
         self.height = height
-        self.img = Image.new("RGB", (px(900), px(height)), BASE)
+        self.img = Image.new("RGB", (px(width), px(height)), BASE)
         self.draw = ImageDraw.Draw(self.img)
         start, end = {"board": (0, 184), "ticket": (184, 418), "alert": (418, 612)}[kind]
-        self.img.paste(_landscape(mode).crop((0, px(start), px(900), px(end))), (0, 0))
+        sky = _landscape(mode).crop((0, px(start), px(900), px(end)))
+        if sky.width != self.img.width:
+            sky = ImageOps.fit(sky, (self.img.width, sky.height), centering=(0.5, 0))
+        self.img.paste(sky, (0, 0))
         length = self.img.height - px(end - start)
         if length > 0:
             gradient = Image.new("RGB", (1, 2))
@@ -108,7 +119,7 @@ class Canvas:
 
         length = measure()
         if length > max_px:
-            minimum = px(min(20 if any(symbol in value for symbol in ("₽", "$", "€", "%")) else 29, size))
+            minimum = px(min(20 if any(symbol in value for symbol in ("₽", "$", "€", "%")) else MIN_TEXT_SIZE, size))
             while size_px > minimum and length > max_px:
                 size_px = max(minimum, min(size_px - 1, int(size_px * max_px / length)))
                 font = _font(family, size_px, weight)

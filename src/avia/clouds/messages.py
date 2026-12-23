@@ -30,6 +30,7 @@ from .content import (
     total_label,
     travel_time,
     way,
+    with_airline,
 )
 from .icons import dialog_label, icon
 from .icons import icon_ids as icon_ids  # Совместимость с прежним импортом настроек.
@@ -149,9 +150,10 @@ def board_page(
         number = first + i + 1
         label = labels[i] if departures[i] and labels.count(labels[i]) == 1 else f"{number} · {fare(o)}"
         choices.append(btn(label, f"ticket:{sid}:{compute_offer_id(o)}", BLUE))
-        detail = f"{number}. {fare(o)} · {times(o, q.depart)}\n{capital(way(o))} · {baggage(o)} · {travel_time(o)}"
+        conditions = with_airline(baggage(o), o)
+        detail = f"{number}. {fare(o)} · {times(o, q.depart)}\n{capital(way(o))} · {conditions} · {travel_time(o)}"
         if o.back and q.return_date:
-            detail += "\nОбратно " + times(o.back, q.return_date) + " · " + way(o.back)
+            detail += "\nОбратно " + times(o.back, q.return_date) + " · " + with_airline(way(o.back), o.back)
         lines.append("\n" + escape(detail))
     rows = []
     main = btn("‹ К табло", f"list:{sid}:compact")
