@@ -60,8 +60,8 @@ CHROME_WORKERS='{"moscow":{"target":"local","sites":["city_travel"]},"bulgaria":
 
 ## Автономные проверки
 
-Из корня проекта в виртуальном окружении с установленным Chromium выполните команду ниже. Браузерные тесты перехватывают обращения внутри Playwright и подставляют локальные страницы. Рабочие телефоны, сайты и продакшен не нужны.
+Из корня проекта в виртуальном окружении с установленным Chromium выполните команду ниже. Браузерные тесты перехватывают обращения внутри Playwright и подставляют локальные страницы. При наличии `sshd` и `ssh-keygen` тест канала проверяет эффективные правила OpenSSH с временным ключом без открытия порта. Рабочие телефоны, сайты и продакшен не нужны.
 
 ```sh
-RUN_CHROMIUM_TESTS=1 python -m pytest -q tests/test_chrome_pool.py tests/test_chrome_worker.py tests/test_chrome_socket.py tests/test_chrome_offline.py
+RUN_CHROMIUM_TESTS=1 python -m pytest -q tests/test_chrome_pool.py tests/test_chrome_worker.py tests/test_chrome_socket.py tests/test_chrome_link.py tests/test_chrome_offline.py
 ```
