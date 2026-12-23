@@ -44,8 +44,7 @@ from .parsing import (
     to_iata,
 )
 from .store import ResultStore, SearchSnapshot
-from .subscriptions import NOTIFICATION_MODES, Subscription, SubscriptionStore
-from .users import RecentSearch, UserStore
+from .subscriptions import NOTIFICATION_MODES, RecentSearch, Subscription, SubscriptionStore
 
 log = logging.getLogger("avia.dialog")
 MAX_SUBSCRIPTIONS = 3
@@ -160,11 +159,11 @@ def _edit_filters_button(result_id: str) -> tuple[str, str]:
 def compact_keyboard(
     dialog_id: str, *, has_more: bool, offers: list[Offer] | None = None,
     empty: bool = False, dropped_baggage: int = 0, dropped_criteria: int = 0,
-    direct_only: bool = False, can_edit_filters: bool = True,
+    direct_only: bool = False,
 ) -> list[list[tuple[str, str]]]:
     rows: list[list[tuple[str, str]]] = []
     if empty:
-        if can_edit_filters:
+        if dropped_criteria or dropped_baggage:
             rows.append([_edit_filters_button(dialog_id)])
         if dropped_criteria:
             label = "Показать с пересадками" if direct_only else "Ослабить фильтры"
@@ -232,13 +231,13 @@ class Dialog:
         store: ResultStore | None = None,
         today: Callable[[], date] | None = None,
         subs: SubscriptionStore | None = None,
-        users: UserStore | None = None,
     ):
         self.sessions: dict[int | str, Session] = sessions if sessions is not None else {}
         self.store: ResultStore = store if store is not None else ResultStore()
         self.today: Callable[[], date] = today if today is not None else date.today
         self.subs: SubscriptionStore | None = subs
-        self.users = users
+        if self.subs is not None:
+            self.store.on_search = self.subs.remember_search
 
     def start_menu(self, chat_id: int | str) -> Reply:
         self.sessions[chat_id] = Session(step=Step.MENU)
@@ -265,12 +264,12 @@ class Dialog:
         try:
             if action == "confirm":
                 session = self.sessions.get(chat_id)
-                if (self.users is None or session is None or session.dialog_id != value
+                if (self.subs is None or session is None or session.dialog_id != value
                         or session.clear_through_id is None):
                     return Reply(answer="Подтверждение устарело. Откройте историю заново.")
-                self.users.clear_searches(int(chat_id), session.clear_through_id)
+                self.subs.clear_searches(int(chat_id), session.clear_through_id)
                 session.clear_through_id = None
-            entries = self.users.recent_searches(int(chat_id)) if self.users else []
+            entries = self.subs.recent_searches(int(chat_id)) if self.subs else []
         except sqlite3.Error:
             log.exception("История поиска недоступна")
             return Reply(text="История поиска временно недоступна. Попробуйте позже.",
@@ -1138,7 +1137,6 @@ class Dialog:
             rows = compact_keyboard(result_id, has_more=len(pool) > len(flat), offers=flat,
                                     empty=not flat, dropped_baggage=snap.dropped_baggage,
                                     dropped_criteria=snap.dropped_criteria,
-                                    can_edit_filters=any(r.ok for r in snap.results),
                                     direct_only=snap.criteria.max_transfers == 0)
         return [Reply(text=chunk, keyboard=rows if i == len(chunks) - 1 else None, edit=len(chunks) == 1,
                       surface="board" if len(chunks) == 1 and snap.view == "compact" and snap.flat else "",

@@ -11,7 +11,7 @@ from avia.criteria import SearchCriteria
 from avia.dialog import Dialog, Reply, SearchRequest, Step
 from avia.models import Query, SiteResult
 from avia.store import ResultStore
-from avia.users import UserStore
+from avia.subscriptions import SubscriptionStore
 from tests.test_bot_flow import RecordingBot
 
 TODAY = date(2027, 1, 21)
@@ -21,9 +21,9 @@ FILTERS = SearchCriteria(1, 8, frozenset({"night", "day"}), frozenset({"morning"
 
 @pytest.fixture
 def dialog(tmp_path):
-    users = UserStore(tmp_path / "users.sqlite")
-    users.remember_search(11, TRIP, "without", FILTERS)
-    return Dialog(users=users, today=lambda: TODAY)
+    subs = SubscriptionStore(tmp_path / "subscriptions.sqlite")
+    subs.remember_search(11, TRIP, "without", FILTERS)
+    return Dialog(subs=subs, today=lambda: TODAY)
 
 
 def button(reply, text):
@@ -90,7 +90,7 @@ def test_expired_departure_keeps_conditions_and_valid_return(dialog, overnight):
 def test_second_page_and_stale_buttons_never_open_a_different_trip(dialog):
     for i in range(1, 6):
         q = replace(TRIP, depart=TODAY + timedelta(days=i))
-        dialog.users.remember_search(11, q, "with", FILTERS)
+        dialog.subs.remember_search(11, q, "with", FILTERS)
     first, = dialog.on_text(11, "/history")
     assert len([row for row in first.keyboard if "recent:open" in row[0][1]]) == 5
     second, = dialog.on_callback(11, button(first, "Раньше"))
@@ -98,7 +98,7 @@ def test_second_page_and_stale_buttons_never_open_a_different_trip(dialog):
     summary, = dialog.on_callback(11, entry)
     returned, = dialog.on_callback(11, button(summary, "К истории"))
     assert returned.keyboard == second.keyboard
-    dialog.users.remember_search(11, TRIP, "any", SearchCriteria())
+    dialog.subs.remember_search(11, TRIP, "any", SearchCriteria())
     stale, = dialog.on_callback(11, entry)
     assert "нет в истории" in stale.text
     assert dialog.sessions[11].step == Step.MENU
@@ -109,11 +109,33 @@ def test_old_clear_confirmations_cannot_erase_history(dialog):
     listing, = dialog.on_text(11, "/history")
     confirmation, = dialog.on_callback(11, button(listing, "Очистить историю"))
     clear = button(confirmation, "Да, очистить")
-    dialog.users.remember_search(12, TRIP, "with", FILTERS)
+    dialog.subs.remember_search(12, TRIP, "with", FILTERS)
     dialog.on_callback(12, clear)
     dialog.on_callback(11, button(confirmation, "Отмена"))
     dialog.on_callback(11, clear)
-    assert len(dialog.users.recent_searches(11)) == len(dialog.users.recent_searches(12)) == 1
+    assert len(dialog.subs.recent_searches(11)) == len(dialog.subs.recent_searches(12)) == 1
+
+
+def test_final_board_does_not_restore_history_cleared_after_early_board(dialog):
+    results = [SiteResult("test", True, [])]
+    dialog.store.put(23, TRIP, results, "with", [], criteria=FILTERS, result_id="first")
+    entry, = dialog.subs.recent_searches(23)
+    dialog.subs.clear_searches(23, entry.id)
+    dialog.store.put(23, TRIP, results, "with", [], criteria=FILTERS, result_id="first")
+    assert not dialog.subs.recent_searches(23)
+    dialog.store.put(23, TRIP, results, "with", [], criteria=FILTERS, result_id="second")
+    new, = dialog.subs.recent_searches(23)
+    assert new.id != entry.id and new.query == TRIP and new.criteria == FILTERS
+
+
+def test_history_write_failure_does_not_break_results(dialog, monkeypatch):
+    def failed(*args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(dialog.store, "on_search", failed)
+    snapshot = dialog.store.put(23, TRIP, [], "with", [], criteria=FILTERS, result_id="first")
+    assert dialog.store.get(23) is snapshot
+    assert dialog.store.parameters(23, "first") == (TRIP, "with", FILTERS)
 
 
 @pytest.mark.parametrize("view", ["compact", "full"])
@@ -152,7 +174,7 @@ async def test_history_does_not_spend_quota_or_save_refused_searches(tmp_path, m
     msg = {"chat": {"id": 11, "type": "private"}, "from": {"id": 11}}
     try:
         await bot.handle({**msg, "text": "/price KUF EVN 21.01"})
-        stored = bot.users.recent_searches(11)
+        stored = bot.subs.recent_searches(11)
         assert [item.query for item in stored] == queries == [Query("KUF", "EVN", TODAY)]
         await bot.handle({**msg, "text": "/history"})
         assert bot.users.get(11).total_searches == 1
@@ -167,7 +189,7 @@ async def test_history_does_not_spend_quota_or_save_refused_searches(tmp_path, m
         await bot.handle_callback(confirm)
         assert bot.dialog.sessions[11].dialog_id != previous and bot.dialog.sessions[11].step == Step.BAGGAGE
         await bot.handle({**msg, "text": "/price LED AER 22.01"})
-        assert bot.users.recent_searches(11) == stored and len(queries) == 1
+        assert bot.subs.recent_searches(11) == stored and len(queries) == 1
     finally:
         await bot.http.aclose()
 
@@ -176,7 +198,7 @@ def test_sqlite_error_shows_retry_without_losing_current_dialog(dialog, monkeypa
     def unavailable(user):
         raise sqlite3.OperationalError("database is locked")
 
-    monkeypatch.setattr(dialog.users, "recent_searches", unavailable)
+    monkeypatch.setattr(dialog.subs, "recent_searches", unavailable)
     dialog.on_callback(11, "menu:go")
     failed, = dialog.on_text(11, "/history")
     assert isinstance(failed, Reply) and button(failed, "История поиска") == "menu:history"

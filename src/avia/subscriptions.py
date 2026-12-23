@@ -12,6 +12,8 @@ from typing import Sequence
 from .criteria import SearchCriteria
 from .models import Query
 
+RECENT_SEARCH_LIMIT = 10
+
 NOTIFICATION_MODES = {
     "all": "Все события",
     "drop": "Только снижение",
@@ -67,6 +69,21 @@ CREATE TABLE IF NOT EXISTS subscription_cards (
     sub_id INTEGER PRIMARY KEY,
     payload TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS recent_searches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    origin TEXT NOT NULL,
+    destination TEXT NOT NULL,
+    depart TEXT NOT NULL,
+    return_date TEXT NOT NULL,
+    adults INTEGER NOT NULL,
+    currency TEXT NOT NULL,
+    baggage_mode TEXT NOT NULL,
+    criteria TEXT NOT NULL,
+    UNIQUE (chat_id, origin, destination, depart, return_date, adults, currency)
+);
+CREATE INDEX IF NOT EXISTS ix_recent_searches_user ON recent_searches (chat_id, id);
 """
 
 
@@ -127,6 +144,14 @@ def criteria_from_json(s: str) -> SearchCriteria:
         )
     except Exception:
         return SearchCriteria()
+
+
+@dataclass(frozen=True)
+class RecentSearch:
+    id: int
+    query: Query
+    baggage_mode: str
+    criteria: SearchCriteria
 
 
 @dataclass
@@ -191,6 +216,59 @@ class SubscriptionStore:
         conn = sqlite3.connect(self.path, timeout=10)
         conn.row_factory = sqlite3.Row
         return conn
+
+    def remember_search(self, chat_id: int, query: Query, baggage_mode: str, criteria: SearchCriteria) -> None:
+        """Повтор поездки получает новый id и последние фильтры. Старые кнопки остаются недействительными."""
+        # В UNIQUE два NULL считаются разными, поэтому для билета в одну сторону пишем пустую строку.
+        back = query.return_date.isoformat() if query.return_date else ""
+        with self._connect() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO recent_searches "
+                "(chat_id, origin, destination, depart, return_date, adults, currency, baggage_mode, criteria) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (chat_id, query.origin, query.destination, query.depart.isoformat(), back,
+                 query.adults, query.currency, baggage_mode, criteria_to_json(criteria)),
+            )
+            db.execute(
+                "DELETE FROM recent_searches WHERE id IN ("
+                "SELECT id FROM recent_searches WHERE chat_id = ? ORDER BY id DESC LIMIT -1 OFFSET ?)",
+                (chat_id, RECENT_SEARCH_LIMIT),
+            )
+
+    def recent_searches(self, chat_id: int) -> list[RecentSearch]:
+        """Последние поездки пользователя, начиная с самой новой. Повреждённую строку пропускаем."""
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT * FROM recent_searches WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
+                (chat_id, RECENT_SEARCH_LIMIT),
+            ).fetchall()
+        searches: list[RecentSearch] = []
+        for row in rows:
+            try:
+                depart = date.fromisoformat(row["depart"])
+                back = date.fromisoformat(row["return_date"]) if row["return_date"] else None
+                codes = (row["origin"], row["destination"], row["currency"])
+                if (
+                    (back is not None and back < depart)
+                    or not isinstance(row["adults"], int) or not 1 <= row["adults"] <= 9
+                    or row["baggage_mode"] not in {"any", "with", "without"}
+                    or row["origin"] == row["destination"]
+                    or not all(isinstance(code, str) and code for code in codes)
+                    # criteria_from_json заменяет испорченный JSON пустыми фильтрами.
+                    or not isinstance(json.loads(row["criteria"]), dict)
+                ):
+                    continue
+                query = Query(row["origin"], row["destination"], depart, row["adults"], row["currency"], back)
+                criteria = criteria_from_json(row["criteria"])
+                searches.append(RecentSearch(row["id"], query, row["baggage_mode"], criteria))
+            except (TypeError, ValueError):
+                continue
+        return searches
+
+    def clear_searches(self, chat_id: int, through_id: int) -> None:
+        """Запросы, сделанные после открытия подтверждения очистки, сохраняются."""
+        with self._connect() as db:
+            db.execute("DELETE FROM recent_searches WHERE chat_id = ? AND id <= ?", (chat_id, through_id))
 
     @staticmethod
     def _row_to_sub(row: sqlite3.Row) -> Subscription:

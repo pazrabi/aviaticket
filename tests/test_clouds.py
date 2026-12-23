@@ -627,7 +627,7 @@ async def test_edit_one_filter_from_empty_results_without_immediate_search(tg):
     assert len(tg.searches) == 2
     assert "вечером" not in tg.body["text"] and "только прямые" in tg.body["text"]
     assert "с багажом" in tg.body["text"] and tg.button("Пассажиры · 2")
-    assert tg.bot.users.recent_searches(11)[0].criteria == empty.criteria
+    assert tg.bot.subs.recent_searches(11)[0].criteria == empty.criteria
     await tg.press("Найти билеты")
     assert tg.button("07:40") and tg.searches == [replace(TRIP, adults=2)] * 3
     updated = tg.bot.store.get(11)
@@ -671,9 +671,9 @@ async def test_search_history_is_private_and_clear_requires_confirmation(tg):
 
     await tg.say("/history")
     await tg.press("Очистить историю")
-    assert tg.bot.users.recent_searches(11)
+    assert tg.bot.subs.recent_searches(11)
     await tg.press("Да, очистить")
-    assert not tg.bot.users.recent_searches(11)
+    assert not tg.bot.subs.recent_searches(11)
     await tg.say("/history")
     assert "Минводы" not in str(tg.body)
     await tg.press(data=entry)

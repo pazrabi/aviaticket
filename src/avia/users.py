@@ -1,18 +1,11 @@
-"""Пользователи бота, настройки, история запросов и дневной лимит поисков (SQLite)."""
+"""Пользователи бота: регистрация по Telegram id и дневной лимит поисков (SQLite)."""
 from __future__ import annotations
 
-import json
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 import sqlite3
 import time
-from dataclasses import dataclass
-from datetime import date, datetime
-from pathlib import Path
-
-from .criteria import SearchCriteria
-from .models import Query
-from .subscriptions import criteria_from_json, criteria_to_json
-
-RECENT_SEARCH_LIMIT = 10
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -30,20 +23,6 @@ CREATE TABLE IF NOT EXISTS display_settings (
     tg_id INTEGER PRIMARY KEY,
     settings TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS recent_searches (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    tg_id INTEGER NOT NULL,
-    origin TEXT NOT NULL,
-    destination TEXT NOT NULL,
-    depart TEXT NOT NULL,
-    return_date TEXT NOT NULL,
-    adults INTEGER NOT NULL,
-    currency TEXT NOT NULL,
-    baggage_mode TEXT NOT NULL,
-    criteria TEXT NOT NULL,
-    UNIQUE (tg_id, origin, destination, depart, return_date, adults, currency)
-);
-CREATE INDEX IF NOT EXISTS ix_recent_searches_user ON recent_searches (tg_id, id);
 """
 
 
@@ -61,14 +40,6 @@ class User:
     last_seen_at: float
     blocked: bool
     total_searches: int
-
-
-@dataclass(frozen=True)
-class RecentSearch:
-    id: int
-    query: Query
-    baggage_mode: str
-    criteria: SearchCriteria
 
 
 class UserStore:
@@ -124,59 +95,6 @@ class UserStore:
         with self._connect() as db:
             db.execute("INSERT INTO display_settings(tg_id, settings) VALUES (?, ?) "
                        "ON CONFLICT(tg_id) DO UPDATE SET settings = excluded.settings", (tg_id, value))
-
-    def remember_search(self, tg_id: int, query: Query, baggage_mode: str, criteria: SearchCriteria) -> None:
-        """Повтор поездки получает новый id и последние фильтры. Старые кнопки остаются недействительными."""
-        # В UNIQUE два NULL считаются разными, поэтому для билета в одну сторону пишем пустую строку.
-        back = query.return_date.isoformat() if query.return_date else ""
-        with self._connect() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO recent_searches "
-                "(tg_id, origin, destination, depart, return_date, adults, currency, baggage_mode, criteria) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (tg_id, query.origin, query.destination, query.depart.isoformat(), back,
-                 query.adults, query.currency, baggage_mode, criteria_to_json(criteria)),
-            )
-            db.execute(
-                "DELETE FROM recent_searches WHERE id IN ("
-                "SELECT id FROM recent_searches WHERE tg_id = ? ORDER BY id DESC LIMIT -1 OFFSET ?)",
-                (tg_id, RECENT_SEARCH_LIMIT),
-            )
-
-    def recent_searches(self, tg_id: int) -> list[RecentSearch]:
-        """Последние поездки пользователя, начиная с самой новой. Повреждённую строку пропускаем."""
-        with self._connect() as db:
-            rows = db.execute(
-                "SELECT * FROM recent_searches WHERE tg_id = ? ORDER BY id DESC LIMIT ?",
-                (tg_id, RECENT_SEARCH_LIMIT),
-            ).fetchall()
-        searches: list[RecentSearch] = []
-        for row in rows:
-            try:
-                depart = date.fromisoformat(row["depart"])
-                back = date.fromisoformat(row["return_date"]) if row["return_date"] else None
-                codes = (row["origin"], row["destination"], row["currency"])
-                if (
-                    (back is not None and back < depart)
-                    or not isinstance(row["adults"], int) or not 1 <= row["adults"] <= 9
-                    or row["baggage_mode"] not in {"any", "with", "without"}
-                    or row["origin"] == row["destination"]
-                    or not all(isinstance(code, str) and code for code in codes)
-                    # criteria_from_json заменяет испорченный JSON пустыми фильтрами.
-                    or not isinstance(json.loads(row["criteria"]), dict)
-                ):
-                    continue
-                query = Query(row["origin"], row["destination"], depart, row["adults"], row["currency"], back)
-                criteria = criteria_from_json(row["criteria"])
-                searches.append(RecentSearch(row["id"], query, row["baggage_mode"], criteria))
-            except (TypeError, ValueError):
-                continue
-        return searches
-
-    def clear_searches(self, tg_id: int, through_id: int) -> None:
-        """Запросы, сделанные после открытия подтверждения очистки, сохраняются."""
-        with self._connect() as db:
-            db.execute("DELETE FROM recent_searches WHERE tg_id = ? AND id <= ?", (tg_id, through_id))
 
     def set_blocked(self, tg_id: int, blocked: bool) -> bool:
         with self._connect() as db:

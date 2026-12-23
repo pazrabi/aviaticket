@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import logging
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from typing import Callable
 
 from .criteria import SearchCriteria
 from .models import Offer, Query, SiteResult
+
+log = logging.getLogger("avia.store")
 
 
 @dataclass
@@ -36,11 +40,12 @@ class SearchSnapshot:
 
 
 class ResultStore:
-    """Хранилище результатов в памяти: бот один процесс; SQLite понадобится при реализации отслеживания."""
+    """Держит выдачу для кнопок и передаёт параметры нового поиска в личную историю."""
 
     def __init__(self, ttl: float = 1800.0, clock: Callable[[], float] = time.time) -> None:
         self._ttl = ttl
         self._clock = clock
+        self.on_search: Callable[[int, Query, str, SearchCriteria], None] | None = None
         self._data: dict[int | str, SearchSnapshot] = {}
         self._queries: dict[int | str, dict[str, tuple[Query, str, SearchCriteria]]] = {}
 
@@ -93,6 +98,13 @@ class ResultStore:
                     )
         self._data[chat_id] = snapshot
         self._remember_query(chat_id, snapshot)
+        # Раннее табло и окончательная выдача имеют один id. Перерисовка, истечение TTL
+        # и загрузка старого снимка не должны возвращать удалённую пользователем запись.
+        if self.on_search and result_id and (previous is None or previous.result_id != result_id):
+            try:
+                self.on_search(int(chat_id), query, baggage_mode, snapshot.criteria)
+            except (sqlite3.Error, ValueError):
+                log.exception("Не удалось сохранить запрос в истории поиска")
         return snapshot
 
     def _remember_query(self, chat_id: int | str, snapshot: SearchSnapshot) -> None:

@@ -54,11 +54,11 @@ def _people(path: Path) -> None:
     users.charge_search(PEOPLE[0], daily_limit=5, now=BASE_TS + 10)
     users.set_blocked(PEOPLE[2], True)
     users.set_display_settings(PEOPLE[0], '{"zone":"Asia/Irkutsk"}')
-    users.remember_search(PEOPLE[0], Query("MOW", "LED", date(2027, 1, 21)), "any", SearchCriteria())
 
 
 def _subscriptions(path: Path) -> None:
     subs = SubscriptionStore(path)
+    subs.remember_search(PEOPLE[0], Query("MOW", "LED", date(2027, 1, 21)), "any", SearchCriteria())
     depart = date.today() + timedelta(days=40)
     for i, chat in enumerate(PEOPLE):
         q = Query(origin="MOW", destination="AER", depart=depart + timedelta(days=i))
