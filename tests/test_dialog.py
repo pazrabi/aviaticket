@@ -299,13 +299,13 @@ def test_dialog_expired_button():
     assert len(rep) == 1
     assert rep[0].answer == "Результаты устарели"
     assert "Результаты устарели" in rep[0].text
-    assert rep[0].keyboard == [[("Найти билеты", "menu:go")]]
+    assert rep[0].keyboard == [[("История поиска", "menu:history")], [("Найти билеты", "menu:go")]]
 
     # Нет сессии вовсе
     rep_no_sess = dialog.on_callback(99999, "bag:some_id:any")
     assert len(rep_no_sess) == 1
     assert rep_no_sess[0].answer == "Результаты устарели"
-    assert rep_no_sess[0].keyboard == [[("Найти билеты", "menu:go")]]
+    assert rep_no_sess[0].keyboard == [[("История поиска", "menu:history")], [("Найти билеты", "menu:go")]]
 
     # Кнопки главного меню работают всегда
     rep_menu = dialog.on_callback(99999, "menu:go")
@@ -435,7 +435,7 @@ def test_dialog_ticket_number_flow():
     empty_chat = 108
     rep_exp = dialog.on_text(empty_chat, "1")
     assert "Результаты устарели" in rep_exp[0].text
-    assert rep_exp[0].keyboard == [[("Найти билеты", "menu:go")]]
+    assert rep_exp[0].keyboard == [[("История поиска", "menu:history")], [("Найти билеты", "menu:go")]]
 
 
 def test_dialog_number_on_step_is_not_offer_number():

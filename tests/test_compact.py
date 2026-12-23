@@ -366,6 +366,7 @@ async def test_bot_flow_filters_returns_baggage_with_saved_criteria(monkeypatch)
 
     # Запускаем поиск с критерием
     dialog = bot.dialog
+    dialog.today = lambda: date(2026, 12, 1)
     session = dialog.sessions[40] = Session(
         step=Step.BAGGAGE,
         origin="MOW",

@@ -45,6 +45,7 @@ async def test_logged_only_for_user_facing_outage(tmp_path, monkeypatch, caplog,
     await run(bot)
     texts = [p.get("text", "") for m, p in bot.calls if m in {"editMessageText", "sendMessage"}]
     assert any(OUTAGE_MESSAGE in text for text in texts)
+    assert not any("Изменить фильтры" in str(p.get("reply_markup")) for _, p in bot.calls)
     events = [r.message for r in caplog.records if r.message.startswith("search_unavailable ")]
     assert len(events) == 1
     event = json.loads(events[0].split(" ", 1)[1])

@@ -322,16 +322,17 @@ class Bot:
         self.chat_state = None  # DB_SINGLE=1: сессии и выдачи в avia.sqlite (chat_state.py), иначе в памяти
         if dialog is not None:
             self.dialog = dialog
+            self.dialog.users = self.users
             self.store = store if store is not None else dialog.store
             self.subs = dialog.subs
         else:
             self.subs = SubscriptionStore(db_path(settings.storage_dir, "subscriptions"))
             if store is None and db_single_enabled():
                 self.chat_state, self.store, sessions = open_chat_state(settings.storage_dir, self._save_chat_state)
-                self.dialog = Dialog(sessions=sessions, store=self.store, subs=self.subs)
+                self.dialog = Dialog(sessions=sessions, store=self.store, subs=self.subs, users=self.users)
             else:
                 self.store = store if store is not None else ResultStore()
-                self.dialog = Dialog(store=self.store, subs=self.subs)
+                self.dialog = Dialog(store=self.store, subs=self.subs, users=self.users)
         self.deep_cache = DeepCache(ttl_seconds=getattr(settings, "deep_cache_ttl_seconds", 900))
         try:
             self.fresh_cache = FreshCache()
@@ -657,6 +658,13 @@ class Bot:
             return
         log.info("попытка поиска возвращена, chat_id=%s", chat_id)
 
+    async def _remember_search(self, chat_id: int, req: SearchRequest | DeepSearchRequest) -> None:
+        """Один раз на принятый запрос человека, независимо от числа ответов и раннего табло."""
+        try:
+            await asyncio.to_thread(self.users.remember_search, chat_id, req.query, req.baggage_mode, req.criteria)
+        except Exception:
+            log.exception("Не удалось сохранить запрос в истории поиска")
+
     async def _run_search(self, chat_id: int, req: SearchRequest):
         if chat_id in self.busy:
             # Поиск этого человека уже идёт: шаг не трогаем, SEARCHING снимет его finally
@@ -710,6 +718,7 @@ class Bot:
             if isinstance(wait_msg, dict):
                 wait_msg_id = wait_msg.get("message_id")
 
+            await self._remember_search(chat_id, req)
             updater = WaitMessageUpdater(
                 bot=self,
                 chat_id=chat_id,
@@ -855,7 +864,8 @@ class Bot:
             self.store.remember_query(chat_id, result_id, q, req.baggage_mode, req.criteria)
             await self.send(
                 chat_id, f"⚠️ {escape(friendly_error(e))}",
-                reply_markup=to_reply_markup(compact_keyboard(result_id, has_more=False, empty=True)),
+                reply_markup=to_reply_markup(compact_keyboard(result_id, has_more=False, empty=True,
+                                                              can_edit_filters=False)),
             )
         finally:
             self._early_boards.pop(chat_id, None)
@@ -935,6 +945,7 @@ class Bot:
         rows = compact_keyboard(
             result_id, has_more=view.has_more, offers=view.flat, empty=not view.pool,
             dropped_baggage=view.dropped_baggage, dropped_criteria=view.dropped_criteria,
+            can_edit_filters=any(r.ok for r in view.filtered),
             direct_only=req is not None and req.criteria.max_transfers == 0,
         )
         return to_reply_markup(rows) or {}
@@ -1106,7 +1117,7 @@ class Bot:
                 title=f"Все варианты\n<i>из кеша, возраст {age_min} мин</i>",
             )
             result_id = secrets.token_hex(6)
-            kb = full_keyboard(result_id)
+            kb = full_keyboard(result_id, edit_filters=not full_flat and any(r.ok for r in filtered))
             reply_markup = to_reply_markup(kb)
             for i, chunk in enumerate(chunks):
                 rm = reply_markup if i == len(chunks) - 1 else None
@@ -1173,6 +1184,7 @@ class Bot:
             if isinstance(wait_msg, dict):
                 wait_msg_id = wait_msg.get("message_id")
 
+            await self._remember_search(chat_id, req)
             updater = WaitMessageUpdater(
                 bot=self,
                 chat_id=chat_id,
@@ -1286,7 +1298,7 @@ class Bot:
             )
 
             result_id = secrets.token_hex(6)
-            kb = full_keyboard(result_id)
+            kb = full_keyboard(result_id, edit_filters=not full_flat and any(r.ok for r in filtered))
             reply_markup = to_reply_markup(kb)
             for i, chunk in enumerate(chunks):
                 rm = reply_markup if i == len(chunks) - 1 else None

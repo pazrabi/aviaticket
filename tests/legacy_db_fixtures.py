@@ -7,9 +7,9 @@
 """
 from __future__ import annotations
 
+import sqlite3
 from datetime import date, timedelta
 from pathlib import Path
-import sqlite3
 
 from avia.criteria import SearchCriteria
 from avia.history import PriceHistory
@@ -54,6 +54,7 @@ def _people(path: Path) -> None:
     users.charge_search(PEOPLE[0], daily_limit=5, now=BASE_TS + 10)
     users.set_blocked(PEOPLE[2], True)
     users.set_display_settings(PEOPLE[0], '{"zone":"Asia/Irkutsk"}')
+    users.remember_search(PEOPLE[0], Query("MOW", "LED", date(2027, 1, 21)), "any", SearchCriteria())
 
 
 def _subscriptions(path: Path) -> None:

@@ -28,7 +28,7 @@ LABELS = {
     "airline": "Компания",
     "baggage": "Багаж",
     "previous": "Было",
-    "history": "История",
+    "history": "История цен",
     "cover": "Обложка",
     "caption": "Цена в подписи",
     "icons": "Значки",
