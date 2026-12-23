@@ -1,4 +1,4 @@
-"""Одна задача Chromium через stdin/stdout SSH. Никаких входящих HTTP-портов."""
+"""Одна задача Chromium через SSH или выделенный Unix-сокет."""
 from __future__ import annotations
 
 import asyncio
@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+from contextlib import suppress
 from dataclasses import replace
 from datetime import date
 from urllib.parse import parse_qs, urlsplit
@@ -19,6 +20,7 @@ READY = b"aviaticket-chrome/1\n"
 MAX_REQUEST = 2048
 MAX_REPLY = 12 * 1024 * 1024
 JOB_TIMEOUT = 55
+READY_TIMEOUT = 8
 
 
 class Unavailable(Exception):
@@ -139,7 +141,7 @@ async def _remote(target: str, request: bytes, url: str) -> Snapshot:
         raise Unavailable from exc
     try:
         try:
-            if await asyncio.wait_for(proc.stdout.readline(), 8) != READY:
+            if await asyncio.wait_for(proc.stdout.readline(), READY_TIMEOUT) != READY:
                 raise Unavailable
         except (asyncio.TimeoutError, OSError, ValueError) as exc:
             raise Unavailable from exc
@@ -160,6 +162,34 @@ async def _remote(target: str, request: bytes, url: str) -> Snapshot:
             await proc.communicate()
 
 
+async def _via_socket(path: str, request: bytes, url: str) -> Snapshot:
+    """По одному соединению на задание. Повтор на другом узле безопасен только до записи."""
+    writer = None
+    try:
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_unix_connection(path, limit=MAX_REPLY), timeout=2,
+            )
+            greeting = await asyncio.wait_for(reader.readexactly(len(READY)), READY_TIMEOUT)
+            if greeting != READY:
+                raise Unavailable
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, OSError) as exc:
+            raise Unavailable from exc
+
+        writer.write(request)
+        await asyncio.wait_for(writer.drain(), 3)
+        # Сборщик читает одну строку и возвращает одну строку с завершающим LF.
+        line = await asyncio.wait_for(reader.readline(), JOB_TIMEOUT + 5)
+        if not line.endswith(b"\n"):
+            raise WorkerError("Сборщик не закончил ответ")
+        return _decode_reply(line, url)
+    finally:
+        if writer is not None:
+            writer.close()
+            with suppress(OSError, asyncio.TimeoutError):
+                await asyncio.wait_for(writer.wait_closed(), 1)
+
+
 async def collect(worker: ChromeWorker, site: SiteConfig, q: Query, extra: dict[str, str] | None) -> Snapshot:
     if site.name not in worker.sites or not supported(site, q):
         raise WorkerError("Сборщик не поддерживает этот запрос")
@@ -167,7 +197,10 @@ async def collect(worker: ChromeWorker, site: SiteConfig, q: Query, extra: dict[
     try:
         if worker.target == "local":
             return await _collect(site, url)
-        return await _remote(worker.target, _request(site, q, extra), url)
+        request = _request(site, q, extra)
+        if worker.socket_path:
+            return await _via_socket(worker.socket_path, request, url)
+        return await _remote(worker.target, request, url)
     except (Unavailable, WorkerError):
         raise
     except asyncio.TimeoutError as exc:

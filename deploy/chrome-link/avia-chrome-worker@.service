@@ -1,0 +1,24 @@
+[Unit]
+Description=One Aviaticket Chromium job
+
+[Service]
+Type=exec
+User=aviachrome
+Group=aviachrome
+WorkingDirectory=/home/aviachrome/state
+ExecStart=/home/aviachrome/worker
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+UMask=0077
+RuntimeMaxSec=85s
+TimeoutStopSec=7s
+KillMode=control-group
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=

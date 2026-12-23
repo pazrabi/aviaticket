@@ -127,17 +127,26 @@ class SiteConfig:
 @dataclass(frozen=True)
 class ChromeWorker:
     name: str
-    target: str  # local либо алиас из ~/.ssh/config
+    target: str  # local, SSH-алиас или unix:<имя закрытого канала>
     sites: tuple[str, ...]
 
     @property
     def device(self) -> str:
         return f"chrome:{self.name}"
 
+    @property
+    def socket_path(self) -> str | None:
+        if self.target.startswith("unix:"):
+            return f"/run/avia-chrome-{self.target.removeprefix('unix:')}/worker.sock"
+        return None
+
     def __post_init__(self) -> None:
-        for value in (self.name, self.target):
-            if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}", value):
-                raise ValueError("CHROME_WORKERS требует короткие имена узлов и SSH-алиасы")
+        # Значение из настроек не может указать произвольный сокет или аргумент ssh.
+        alias = r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}"
+        if not isinstance(self.name, str) or not re.fullmatch(alias, self.name):
+            raise ValueError("CHROME_WORKERS требует короткие имена узлов")
+        if not isinstance(self.target, str) or not re.fullmatch(r"(?:unix:)?" + alias, self.target):
+            raise ValueError("В CHROME_WORKERS укажите local, SSH-алиас или unix:имя")
         if not self.sites or not all(isinstance(s, str) and s for s in self.sites):
             raise ValueError("CHROME_WORKERS требует явный список сайтов на каждом узле")
 

@@ -1,0 +1,17 @@
+Match User avia-chrome-link
+    AuthorizedKeysFile /etc/avia-chrome-link/authorized_keys
+    AuthenticationMethods publickey
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    PubkeyAuthentication yes
+    AllowAgentForwarding no
+    AllowTcpForwarding no
+    AllowStreamLocalForwarding remote
+    StreamLocalBindMask 0117
+    StreamLocalBindUnlink yes
+    GatewayPorts no
+    MaxSessions 0
+    PermitTunnel no
+    PermitTTY no
+    PermitUserRC no
+    X11Forwarding no

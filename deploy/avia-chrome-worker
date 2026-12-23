@@ -1,5 +1,5 @@
 #!/bin/sh
-# Только forced command отдельного пользователя aviachrome. Команду клиента не выполняем.
+# Вход через принудительную команду SSH или сокет systemd. Команду клиента не выполняем.
 set -eu
 umask 077
 export PATH=/usr/bin:/bin
