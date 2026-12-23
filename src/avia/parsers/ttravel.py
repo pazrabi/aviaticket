@@ -87,7 +87,9 @@ def _format_layover_time(diff_sec: float | int) -> str:
 
 def _build_search_url(query: Query | None, snapshot: Snapshot | None) -> str | None:
     """Формирует прямую ссылку на выдачу поиска Т-Путешествий."""
-    if snapshot and snapshot.url and "tbank-online.com/travel/flights" in snapshot.url:
+    if snapshot and snapshot.url and snapshot.url.startswith(
+        ("https://www.tbank-online.com/travel/flights/", "https://t-travel.ru/travel/flights/")
+    ):
         return snapshot.url
     if query and query.origin and query.destination and query.depart:
         mm_dd = query.depart.strftime("%m-%d")
@@ -107,6 +109,20 @@ def _build_search_url(query: Query | None, snapshot: Snapshot | None) -> str | N
     if snapshot and snapshot.url:
         return snapshot.url
     return None
+
+
+def _matches_leg(flight: Any, origin: str, destination: str, day: str) -> bool:
+    """Сверяем направление и локальную дату вылета, включая год, которого нет в URL."""
+    segs = flight.get("flightSegments") if isinstance(flight, dict) else None
+    if not isinstance(segs, list) or not segs or not isinstance(segs[0], dict) or not isinstance(segs[-1], dict):
+        return False
+    dep, arr = segs[0].get("departure"), segs[-1].get("arrival")
+    return (
+        isinstance(dep, dict) and isinstance(arr, dict)
+        and origin in (dep.get("city"), dep.get("airport"))
+        and destination in (arr.get("city"), arr.get("airport"))
+        and str(dep.get("time") or "")[:10] == day
+    )
 
 
 def _parse_flight_leg(
@@ -324,6 +340,12 @@ def parse_ttravel(snapshot: Snapshot, query: Query) -> list[Offer]:
                 flight_indices = offer_raw.get("flights")
                 if not isinstance(flight_indices, list) or not flight_indices:
                     continue
+                if snapshot.desktop and (
+                    price_obj.get("currency") != query.currency
+                    or len(flight_indices) != (2 if is_roundtrip else 1)
+                    or any(type(index) is not int for index in flight_indices)
+                ):
+                    continue
 
                 if is_roundtrip:
                     if len(flight_indices) < 2:
@@ -342,6 +364,14 @@ def parse_ttravel(snapshot: Snapshot, query: Query) -> list[Offer]:
                         continue
                     flight_there = flights_raw[idx_there]
                     flight_back = None
+
+                if snapshot.desktop:
+                    if not _matches_leg(flight_there, query.origin, query.destination, query.depart.isoformat()):
+                        continue
+                    if query.return_date and not _matches_leg(
+                        flight_back, query.destination, query.origin, query.return_date.isoformat()
+                    ):
+                        continue
 
                 val_carrier = offer_raw.get("validatingCarrier")
                 there_info = _parse_flight_leg(flight_there, carrier_names, cities, airport_names, val_carrier)

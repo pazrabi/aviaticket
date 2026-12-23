@@ -38,7 +38,15 @@ def supported(site: SiteConfig, q: Query) -> bool:
         return False
     if q.return_date and (not site.url_template_rt or q.return_date < q.depart):
         return False
-    return site.parser != "city_travel" or q.adults == 1
+    return site.parser not in {"city_travel", "ttravel"} or q.adults == 1
+
+
+def _desktop_url(site: SiteConfig, q: Query, extra: dict[str, str] | None) -> str:
+    """Компьютерная выдача Т-Путешествий переехала на собственный домен."""
+    url = build_url(site, q, extra=extra)
+    if site.parser == "ttravel" and url.startswith("https://www.tbank-online.com/travel/flights/"):
+        return urlsplit(url)._replace(netloc="t-travel.ru").geturl()
+    return url
 
 
 def _encode(obj: dict) -> bytes:
@@ -78,7 +86,7 @@ def _decode_request(line: bytes, sites: list[SiteConfig], allowed: set[str]) -> 
     q = Query(**job)
     if not supported(site, q):
         raise ValueError
-    return site, build_url(site, q, extra=extra)
+    return site, _desktop_url(site, q, extra)
 
 
 async def _collect(site: SiteConfig, url: str) -> Snapshot:
@@ -155,7 +163,7 @@ async def _remote(target: str, request: bytes, url: str) -> Snapshot:
 async def collect(worker: ChromeWorker, site: SiteConfig, q: Query, extra: dict[str, str] | None) -> Snapshot:
     if site.name not in worker.sites or not supported(site, q):
         raise WorkerError("Сборщик не поддерживает этот запрос")
-    url = build_url(site, q, extra=extra)
+    url = _desktop_url(site, q, extra)
     try:
         if worker.target == "local":
             return await _collect(site, url)

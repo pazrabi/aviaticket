@@ -105,6 +105,18 @@ def has_is_over(body: str) -> bool:
     return bool(IS_OVER_RE.search(body))
 
 
+def _has_flight_list(body: str) -> bool:
+    """Т-Путешествия отдают тарифы и рейсы одним ответом startStreaming."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return False
+    payload = data.get("payload") if isinstance(data, dict) else None
+    return isinstance(payload, dict) and all(
+        isinstance(payload.get(key), list) and payload[key] for key in ("offers", "flights")
+    )
+
+
 def is_search_over(payloads: list[tuple[str, str]]) -> bool:
     r"""Проверяет, пришел ли завершающий ответ для Aviasales или Яндекс Путешествий среди payloads.
 
@@ -348,6 +360,7 @@ async def fetch_snapshot(
     ctx = None
     captcha_seen = False
     captcha_dom = False
+    flight_list_ready = False
 
     async with async_playwright() as pw:
         try:
@@ -425,7 +438,7 @@ async def fetch_snapshot(
                     captcha_seen = True
 
             async def on_response(resp):
-                nonlocal captcha_seen
+                nonlocal captcha_seen, flight_list_ready
                 try:
                     resp_url = getattr(resp, "url", "")
                     if is_captcha_url(resp_url):
@@ -439,7 +452,10 @@ async def fetch_snapshot(
                         return
                     body = await resp.body()
                     if (desktop and len(body) <= MAX_RESULTS_BYTES) or should_save_response(resp_url, len(body)):
-                        payloads.append((resp_url, body.decode("utf-8", "replace")))
+                        decoded = body.decode("utf-8", "replace")
+                        payloads.append((resp_url, decoded))
+                        if desktop and site.parser == "ttravel" and "startStreaming" in resp_url:
+                            flight_list_ready = flight_list_ready or _has_flight_list(decoded)
                 except Exception:
                     pass  # ответ мог закрыться вместе со страницей
 
@@ -466,7 +482,7 @@ async def fetch_snapshot(
             poll_interval_ms = 250
             elapsed_ms = 0
             while elapsed_ms < site.settle_ms:
-                if (desktop and captcha_seen) or is_search_over(payloads):
+                if flight_list_ready or (desktop and captcha_seen) or is_search_over(payloads):
                     break
                 step = min(poll_interval_ms, site.settle_ms - elapsed_ms)
                 if step <= 0:
@@ -475,6 +491,8 @@ async def fetch_snapshot(
                 elapsed_ms += step
 
             for _ in range(site.scrolls):
+                if flight_list_ready:
+                    break
                 if desktop and (captcha_seen or await check_captcha_dom(page)):
                     captcha_seen = True
                     break
