@@ -12,12 +12,14 @@ TP_PREVIEW_TIMEOUT — под шапкой сообщения ожидания �
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from html import escape
-import logging
-import time
 from typing import Any, Protocol
+
+import httpx
 
 from .criteria import SearchCriteria
 from .filters import apply_criteria
@@ -27,7 +29,7 @@ from .parsers import travelpayouts
 
 log = logging.getLogger("avia.tp_preview")
 
-PREVIEW_NOTE = "по кэшу Aviasales, цена может отличаться"
+PREVIEW_NOTE = "по кэшу Aviasales, цена может отличаться · данные за последние 48 ч"
 # сколько самых дешёвых билетов просить у кэша: фильтры человека могут отбросить первые
 PREVIEW_LIMIT = 30
 # сколько ждать снятую задачу кэша в конце поиска: дольше — только лог, конец поиска не держим
@@ -59,13 +61,8 @@ def missing_token(settings: Any) -> bool:
 
 
 def _one_leg_view(offers: Sequence[Offer], q: Query) -> list[Offer]:
-    """Туда-обратно: duration в ответе — сумма обоих плеч, а фильтр «в пути до N ч» меряет каждое плечо.
-
-    Сумму за длительность «туда» не выдаём: длительность неизвестна, и фильтр её пропускает, как в карточке.
-    """
-    if q.return_date is None:
-        return list(offers)
-    return [replace(o, duration=None) for o in offers]
+    """Старые ответы без разбивки содержат суммарную длительность поездки."""
+    return [replace(o, duration=None) if q.return_date and o.back is None else o for o in offers]
 
 
 def cheapest(offers: Sequence[Offer], q: Query, criteria: SearchCriteria) -> Offer | None:
@@ -73,7 +70,7 @@ def cheapest(offers: Sequence[Offer], q: Query, criteria: SearchCriteria) -> Off
     if not offers:
         return None
     kept, _ = apply_criteria([SiteResult(offers[0].site, True, _one_leg_view(offers, q))], criteria)
-    priced = [o for r in kept for o in r.offers if o.price > 0]
+    priced = [o for r in kept for o in r.offers if o.price > 0 and o.currency == q.currency]
     return min(priced, key=lambda o: o.price, default=None)
 
 
@@ -105,8 +102,8 @@ async def run_preview(
     except asyncio.TimeoutError:
         log.info("кэш Aviasales не ответил за %.1f с, chat_id=%s: строки предпросмотра нет", timeout, chat_id)
         return None
-    except Exception as e:
-        log.warning("кэш Aviasales: %s, chat_id=%s: строки предпросмотра нет", e, chat_id)
+    except (httpx.HTTPError, RuntimeError, ValueError, OSError) as e:
+        log.warning("кэш Aviasales: %s, пропускаем предварительную цену", type(e).__name__)
         return None
     best = cheapest(offers, q, criteria)
     if best is None:
@@ -135,7 +132,7 @@ async def stop_preview(task: asyncio.Task | None) -> Preview | None:
         return None
     exc = task.exception()
     if exc is not None:  # run_preview ловит всё сама; сюда — только ошибка в ней самой
-        log.error("задача кэша Aviasales упала: %r", exc)
+        log.error("ошибка предпросмотра Aviasales (%s)", type(exc).__name__)
         return None
     return task.result()
 
