@@ -77,7 +77,6 @@ def settings(tmp_path):
 
 
 def test_explicit_workers(monkeypatch):
-    monkeypatch.delenv("CHROME_WORKERS", raising=False)
     assert load_settings().chrome_workers == ()
     raw = json.dumps({w.name: {"target": w.target, "sites": w.sites} for w in WORKERS})
     monkeypatch.setenv("CHROME_WORKERS", raw)
