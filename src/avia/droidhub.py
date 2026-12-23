@@ -21,6 +21,21 @@ from .statedb import db_path
 logger = logging.getLogger(__name__)
 
 
+def hub_client(settings: Settings, timeout: float) -> httpx.AsyncClient:
+    """Канал хаба общий для обнаружения, поиска, опроса и отмены задания.
+
+    Сокет указывает на локальный конец защищённого канала. При обрыве запроса
+    повторно через сеть не отправляем. Остальные HTTP-клиенты бота не меняются.
+    """
+    path = getattr(settings, "droidhub_uds", "")
+    if not path:
+        return httpx.AsyncClient(timeout=timeout)
+    return httpx.AsyncClient(
+        timeout=timeout, trust_env=False,
+        transport=httpx.AsyncHTTPTransport(uds=path, trust_env=False),
+    )
+
+
 class PreferenceList(list):
     """Список устройств с фиксированным порядком предпочтения (не round-robin)."""
     prefer_order: bool = True
@@ -770,7 +785,7 @@ async def _fetch_device_snapshot(
             if client is not None:
                 resp = await client.post(endpoint, json=payload, headers=headers)
             else:
-                async with httpx.AsyncClient(timeout=timeout) as cl:
+                async with hub_client(settings, timeout=timeout) as cl:
                     resp = await cl.post(endpoint, json=payload, headers=headers)
         except (httpx.TimeoutException, asyncio.TimeoutError):
             raise DroidhubError("таймаут при обращении к droidhub")
@@ -789,7 +804,7 @@ async def _fetch_device_snapshot(
                 if client is not None:
                     resp = await client.post(endpoint, json=payload_no_replay, headers=headers)
                 else:
-                    async with httpx.AsyncClient(timeout=timeout) as cl:
+                    async with hub_client(settings, timeout=timeout) as cl:
                         resp = await cl.post(endpoint, json=payload_no_replay, headers=headers)
             except (httpx.TimeoutException, asyncio.TimeoutError):
                 raise DroidhubError("таймаут при обращении к droidhub")
@@ -897,6 +912,7 @@ async def _fetch_device_snapshot(
 
 
 async def _delete_job(
+    settings: Settings,
     delete_url: str,
     headers: dict[str, str],
     client: httpx.AsyncClient | None = None,
@@ -906,7 +922,7 @@ async def _delete_job(
         if client is not None:
             await client.delete(delete_url, headers=headers, timeout=DELETE_TIMEOUT)
         else:
-            async with httpx.AsyncClient(timeout=DELETE_TIMEOUT) as cl:
+            async with hub_client(settings, timeout=DELETE_TIMEOUT) as cl:
                 await cl.delete(delete_url, headers=headers)
     except Exception as e:
         logger.warning("Ошибка при вызове DELETE %s: %s", delete_url, e)
@@ -957,7 +973,7 @@ async def _fetch_device_job(
                 if client is not None:
                     resp = await client.post(endpoint, json=payload, headers=headers)
                 else:
-                    async with httpx.AsyncClient(timeout=timeout) as cl:
+                    async with hub_client(settings, timeout=timeout) as cl:
                         resp = await cl.post(endpoint, json=payload, headers=headers)
             except (httpx.TimeoutException, asyncio.TimeoutError):
                 raise DroidhubError("таймаут при обращении к droidhub")
@@ -976,7 +992,7 @@ async def _fetch_device_job(
                     if client is not None:
                         resp = await client.post(endpoint, json=payload_no_replay, headers=headers)
                     else:
-                        async with httpx.AsyncClient(timeout=timeout) as cl:
+                        async with hub_client(settings, timeout=timeout) as cl:
                             resp = await cl.post(endpoint, json=payload_no_replay, headers=headers)
                 except (httpx.TimeoutException, asyncio.TimeoutError):
                     raise DroidhubError("таймаут при обращении к droidhub")
@@ -1025,7 +1041,7 @@ async def _fetch_device_job(
                     if client is not None:
                         poll_resp = await client.get(poll_url, headers=headers)
                     else:
-                        async with httpx.AsyncClient(timeout=10.0) as cl:
+                        async with hub_client(settings, timeout=10.0) as cl:
                             poll_resp = await cl.get(poll_url, headers=headers)
                 except (httpx.TimeoutException, asyncio.TimeoutError):
                     raise DroidhubError("таймаут при обращении к droidhub")
@@ -1118,7 +1134,7 @@ async def _fetch_device_job(
                 if client is not None:
                     finish_resp = await client.post(finish_url, headers=headers)
                 else:
-                    async with httpx.AsyncClient(timeout=10.0) as cl:
+                    async with hub_client(settings, timeout=10.0) as cl:
                         finish_resp = await cl.post(finish_url, headers=headers)
             except (httpx.TimeoutException, asyncio.TimeoutError):
                 raise DroidhubError("таймаут при обращении к droidhub (finish)")
@@ -1186,7 +1202,7 @@ async def _fetch_device_job(
         except BaseException:
             if job_id is not None and job_url:
                 try:
-                    await asyncio.shield(_delete_job(job_url, headers, client))
+                    await asyncio.shield(_delete_job(settings, job_url, headers, client))
                 except Exception as del_err:
                     logger.warning("Ошибка отмены задания %s: %s", job_id, del_err)
             raise

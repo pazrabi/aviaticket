@@ -298,8 +298,13 @@ class Settings:
     cloud_cards: bool = True       # False: аварийный текстовый режим без загрузки иллюстраций
     cloud_icon_ids: str = ""       # опциональные custom_emoji_id для кнопок
     chrome_workers: tuple[ChromeWorker, ...] = ()
+    droidhub_uds: str = ""  # абсолютный путь к локальному сокету выделенного канала
 
     def __post_init__(self) -> None:
+        if self.droidhub_uds and not Path(self.droidhub_uds).is_absolute():
+            raise ValueError("DROIDHUB_UDS должен быть абсолютным путём к Unix-сокету")
+        if (self.droidhub_url or "").strip().rstrip("/").lower() == "http://droidhub.invalid" and not self.droidhub_uds:
+            raise ValueError("Для локального DroidHub нужен DROIDHUB_UDS")
         if self.backup_dir is None:
             self.backup_dir = self.storage_dir / "backups"
         else:
@@ -575,6 +580,7 @@ def load_settings(path: Path | None = None) -> Settings:
         tp_token=os.getenv("TP_TOKEN", ""),
         tp_marker=os.getenv("TP_MARKER", ""),
         droidhub_url=os.getenv("DROIDHUB_URL", ""),
+        droidhub_uds=os.getenv("DROIDHUB_UDS", "").strip(),
         droidhub_token=os.getenv("DROIDHUB_TOKEN", ""),
         droidhub_devices=droidhub_devices,
         phones_new_policy=phones_new_policy,

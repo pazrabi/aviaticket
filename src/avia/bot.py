@@ -36,6 +36,7 @@ from .clouds.messages import styled
 from .config import Settings, load_settings
 from .criteria import SearchCriteria
 from .deep_cache import DeepCache
+from .droidhub import hub_client
 from .fresh_cache import FreshCache
 from .dialog import (
     HELP,
@@ -2292,7 +2293,7 @@ class Bot:
         headers = {}
         if self.s.droidhub_token:
             headers["Authorization"] = f"Bearer {self.s.droidhub_token.strip()}"
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with hub_client(self.s, timeout=10.0) as client:
             resp = await client.get(url, headers=headers)
             if resp.status_code != 200:
                 raise RuntimeError(f"HTTP {resp.status_code}")
