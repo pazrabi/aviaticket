@@ -11,10 +11,12 @@ import logging
 import re
 from typing import Any
 
+from ..chrome_city import desktop_counts
 from ..collector import Snapshot
 from ..filters import parse_duration_minutes
 from ..models import Leg, Offer, Query
 from ..offers import compute_offer_id
+from ..places import airports_of
 from . import ParsedOffers, register_parser
 from .travelpayouts import format_duration
 
@@ -261,7 +263,113 @@ def results_complete(snapshot: Snapshot | None) -> bool:
     if not snapshot or not snapshot.text or getattr(snapshot, "blocked", False):
         return False
     text = snapshot.text
+    if snapshot.desktop:
+        shown, total = desktop_counts(text)
+        return shown > 0 and shown == total
     return "₽" in text or FOOTER_MARKER in text
+
+
+_FLIGHT_NUMBER = re.compile(r"[A-Z0-9]{2,3}[- ]\d{1,5}[A-Z]?")
+_DESKTOP_TIME = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d")
+_LAYOVER = re.compile(r"[^,]+, \d+\s*(?:ч(?:ас(?:а|ов)?)?|м(?:ин(?:ут[аы]?)?)?)(?: \d+\s*м(?:ин)?)?")
+
+
+def _carrier(label: str) -> bool:
+    return bool(
+        re.fullmatch(r"[A-ZА-ЯЁ0-9][A-Za-zА-Яа-яЁё0-9 &'.()/-]{1,79}", label)
+        and any(c.isalpha() for c in label)
+        and not _FLIGHT_NUMBER.fullmatch(label)
+        and not _is_header_or_badge(label)
+    )
+
+
+def _desktop_leg(
+    lines: list[str], stop: int, day: date, origins: set[str], destinations: set[str],
+) -> tuple[Leg, int] | None:
+    """Читаем плечо от цены назад. У каждой пересадки есть отдельная строка и ещё один рейс."""
+    for transfers, label in enumerate(("прямой", "1 пересадка", "2 пересадки")):
+        i = stop - transfers - 10
+        start = i - transfers - 2
+        if start < -1:
+            continue
+        dep, start_day, _, origin, duration, kind, dest, arr, end_day, _ = lines[i:i + 10]
+        if kind.casefold() != label or origin not in origins or dest not in destinations:
+            continue
+        if not (_DESKTOP_TIME.fullmatch(dep) and _DESKTOP_TIME.fullmatch(arr)):
+            continue
+        airline = lines[start] if start >= 0 else ""
+        numbers = lines[start + 1:i]
+        if _carrier(airline) and all(_FLIGHT_NUMBER.fullmatch(n) for n in numbers):
+            flights = [re.sub("[- ]", "", number) for number in numbers]
+        elif transfers and len(set(numbers)) > 1 and all(_carrier(s) for s in numbers):
+            # У разных перевозчиков вместо номеров бывают только их названия.
+            airline = ", ".join(numbers)
+            flights = None
+            start += 1
+        else:
+            continue
+        if not re.fullmatch(r"(?:\d{1,2} ч(?: \d{1,2} мин)?|\d{1,3} мин)", duration):
+            continue
+        end = _parse_date(end_day, day)
+        if _parse_date(start_day, day) != day or not end or not 0 <= (end - day).days <= 2:
+            continue
+        layovers = lines[i + 10:stop]
+        if not all(_LAYOVER.fullmatch(text) for text in layovers):
+            continue
+        return Leg(
+            airline=airline, depart_time=dep, arrive_time=arr, duration=_parse_duration(duration),
+            transfers=transfers, depart_at=f"{day}T{dep}", arrive_at=f"{end}T{arr}",
+            flight_numbers=flights,
+            layovers=layovers or None,
+        ), start
+    return None
+
+
+def _parse_desktop(snapshot: Snapshot, query: Query) -> ParsedOffers:
+    """Разбираем только карточки с проверенными направлением, датами и итогом в рублях."""
+    if query.adults != 1 or query.currency != "RUB":
+        return ParsedOffers()
+    lines = [" ".join(s.split()) for s in snapshot.text.partition(FOOTER_MARKER)[0].splitlines() if s.strip()]
+    if "RUB" not in lines[:12] or {"USD", "EUR"}.intersection(lines[:12]):
+        return ParsedOffers()
+    origins = {query.origin, *(a.code for a in airports_of(query.origin))}
+    destinations = {query.destination, *(a.code for a in airports_of(query.destination))}
+    by_flight: dict[str, Offer] = {}
+    total = 0
+    prev = 0
+    for i, label in enumerate(lines):
+        if label != "Купить":
+            continue
+        total += 1
+        card = lines[prev:i]
+        prev = i + 1
+        if len(card) < 14 or card[-1] != "1 пассажир":
+            continue
+        if bool(query.return_date) != (card[-2].casefold() == "туда и обратно"):
+            continue
+        stop = len(card) - (3 if query.return_date else 2)
+        price = card[stop]
+        if len(price) > 18 or not re.fullmatch(r"(?:[1-9]\d{0,2}(?: \d{3})+|[1-9]\d*) ₽", price):
+            continue
+        back = None
+        if query.return_date:
+            result = _desktop_leg(card, stop, query.return_date, destinations, origins)
+            if result is None:
+                continue
+            back, stop = result
+        result = _desktop_leg(card, stop, query.depart, origins, destinations)
+        if result is None:
+            continue
+        outbound, _ = result
+        offer = Offer(
+            site="city_travel", price=int(price[:-2].replace(" ", "")), url=snapshot.url,
+            back=back, **vars(outbound),
+        )
+        offer.offer_id = compute_offer_id(offer)
+        if offer.offer_id not in by_flight or offer.price < by_flight[offer.offer_id].price:
+            by_flight[offer.offer_id] = offer
+    return ParsedOffers(sorted(by_flight.values(), key=lambda o: o.price),
+                        total=total, skipped=total - len(by_flight))
 
 
 @register_parser("city_travel")
@@ -269,6 +377,9 @@ def parse_city_travel(snapshot: Snapshot, query: Query) -> list[Offer]:
     """Разбирает текстовое представление страницы City Travel в список моделей Offer."""
     if not snapshot or getattr(snapshot, "blocked", False):
         return ParsedOffers(total=0, skipped=0)
+
+    if snapshot.desktop:
+        return _parse_desktop(snapshot, query)
 
     text = getattr(snapshot, "text", "") or ""
     if not text:

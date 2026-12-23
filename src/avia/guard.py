@@ -58,6 +58,14 @@ class SearchGuard:
         self._inflight: dict[tuple[str, Hashable], _InFlight] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._last_starts: dict[str, float] = {}
+        self._paused_until: dict[str, float] = {}
+
+    def pause_site(self, site: str, seconds: float = 3600) -> None:
+        """Общая пауза источника для всей очереди, включая подписки и фон."""
+        self._paused_until[site] = max(self._paused_until.get(site, 0), self.clock() + seconds)
+
+    def site_paused(self, site: str) -> bool:
+        return self._paused_until.get(site, 0) > self.clock()
 
     def _get_lock(self, site: str) -> asyncio.Lock:
         lock = self._locks.get(site)
@@ -179,6 +187,7 @@ class SearchGuard:
         self._cache.clear()
         self._inflight.clear()
         self._last_starts.clear()
+        self._paused_until.clear()
         self._locks.clear()
 
 

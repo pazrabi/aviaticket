@@ -55,6 +55,7 @@ class SpeedStats:
     cost: float | None = None
     p: float = 0.5
     p_lower: float = 0.0
+    complete_count: int = 0  # полные выдачи хотя бы с одной ценой
 
 
 @dataclass
@@ -340,6 +341,7 @@ class SpeedTable:
             s_name, dev, c_name = key
             n = len(recent_p_runs)
             ok_count = 0
+            complete_count = 0
             ok_fetches: list[float] = []
             fail_fetches: list[float] = []
             last_run_ts = 0.0
@@ -359,6 +361,8 @@ class SpeedTable:
 
                 if is_ok:
                     ok_count += 1
+                    if not r["partial"] and int(r["offers"] or 0) > 0:
+                        complete_count += 1
                     if val is not None:
                         ok_fetches.append(val)
                 else:
@@ -413,6 +417,7 @@ class SpeedTable:
                 class_name=c_name,
                 n=n,
                 ok_count=ok_count,
+                complete_count=complete_count,
                 ok_rate=round(ok_rate, 4),
                 median_fetch=med_fetch,
                 consecutive_failures=consec_fail,
@@ -529,6 +534,39 @@ class SpeedTable:
             if fetches:
                 return round(statistics.median(fetches), 2)
             return self._site_medians.get((clean_site, clean_class)) or self._site_overall_medians.get(clean_site)
+
+    def mixed_order(
+        self, site: str, phones: list[str], servers: list[str], priority: int,
+    ) -> list[str]:
+        """Для серверов и телефонов полнота важнее скорости. Не создаёт добавочных поисков."""
+        self._ensure_fresh()
+        # После перезапуска у нового SearchGuard нет таймеров. Учитываем ещё действующие
+        # ограничения из метрик всего сайта, в том числе если устройство уже сняли с работы.
+        with self._lock:
+            if any(name == site and pair.consecutive_captchas and pair.in_quarantine
+                   for (name, _), pair in self._pairs.items()):
+                return []
+        minimum = max(1, getattr(self.settings, "speed_min_samples", 5))
+        threshold = getattr(self.settings, "speed_live_min_p_lower", 0.6)
+        ranked = []
+        for dev in dict.fromkeys(phones + servers):
+            pair = self.get_pair_status(site, dev)
+            if pair.in_quarantine:
+                continue
+            live = self.get_stats(site, dev, "live")
+            bg = self.get_stats(site, dev, "bg")
+            # У нового узла ещё нет живых поисков. Оцениваем по накопленным фоновым.
+            st = live if (priority == 0 and live.n >= minimum) or bg.n < minimum else bg
+            if priority == 2 and (pair.awaiting_trial or live.n + bg.n < minimum):
+                key = (0, live.n + bg.n, 0)
+            elif st.n < minimum:
+                key = (2, int(dev in servers), 0)
+            else:
+                reliable = st.p_lower >= threshold and st.complete_count > 0
+                key = (1 if reliable else 3, -st.complete_count / st.n, st.cost or float("inf"))
+            ranked.append((key, dev))
+        # При равенстве сохраняем порядок телефонного планировщика и настройки узлов.
+        return [dev for _, dev in sorted(ranked, key=lambda x: x[0])]
 
     def order_candidates(
         self,

@@ -68,6 +68,8 @@ def save_sample(
     now: float | None = None,
 ) -> Path | None:
     """Сохраняет сырой снимок страницы в samples_dir/<site>/ (не чаще раза в сутки на сайт и тип поиска, максимум 3)."""
+    if getattr(snap, "desktop", False):
+        return None
     now_ts = time.time() if now is None else float(now)
     search_type = "roundtrip" if q.return_date else "oneway"
     site_dir = Path(samples_dir) / site

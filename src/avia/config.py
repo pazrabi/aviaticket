@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -119,6 +122,47 @@ class SiteConfig:
                 getattr(self, "name", "?"),
             )
             self.stage = "live"
+
+
+@dataclass(frozen=True)
+class ChromeWorker:
+    name: str
+    target: str  # local либо алиас из ~/.ssh/config
+    sites: tuple[str, ...]
+
+    @property
+    def device(self) -> str:
+        return f"chrome:{self.name}"
+
+    def __post_init__(self) -> None:
+        for value in (self.name, self.target):
+            if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}", value):
+                raise ValueError("CHROME_WORKERS требует короткие имена узлов и SSH-алиасы")
+        if not self.sites or not all(isinstance(s, str) and s for s in self.sites):
+            raise ValueError("CHROME_WORKERS требует явный список сайтов на каждом узле")
+
+
+def parse_chrome_workers(raw: str, sites: list[SiteConfig]) -> tuple[ChromeWorker, ...]:
+    if not raw.strip():
+        return ()
+    available = {s.name for s in sites if s.source == "browser" and s.parser and not s.use_llm}
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError("CHROME_WORKERS должен быть JSON-объектом") from exc
+    if not isinstance(data, dict):
+        raise ValueError("CHROME_WORKERS должен быть JSON-объектом")
+    workers = []
+    for name, cfg in data.items():
+        if not isinstance(cfg, dict) or set(cfg) != {"target", "sites"} or not isinstance(cfg["sites"], list):
+            raise ValueError("Для каждого узла CHROME_WORKERS нужны target и массив sites")
+        worker = ChromeWorker(name, cfg["target"], tuple(cfg["sites"]))
+        if set(worker.sites) - available:
+            raise ValueError(f"Недоступный браузерный источник в CHROME_WORKERS для {name}")
+        if any(w.target == worker.target for w in workers):
+            raise ValueError("Каждый target в CHROME_WORKERS можно указать один раз")
+        workers.append(worker)
+    return tuple(workers)
 
 
 @dataclass
@@ -253,6 +297,7 @@ class Settings:
     offer_date_from_page: bool = False
     cloud_cards: bool = True       # False: аварийный текстовый режим без загрузки иллюстраций
     cloud_icon_ids: str = ""       # опциональные custom_emoji_id для кнопок
+    chrome_workers: tuple[ChromeWorker, ...] = ()
 
     def __post_init__(self) -> None:
         if self.backup_dir is None:
@@ -265,6 +310,13 @@ class Settings:
             self.forecast_dir = Path(self.forecast_dir)
 
 
+def load_sites(path: Path | None = None) -> list[SiteConfig]:
+    """Чтение шаблонов без загрузки .env и ключей бота на сборщике."""
+    path = path or ROOT / "config" / "sites.yaml"
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return [SiteConfig(**s) for s in raw.get("sites", [])]
+
+
 def load_settings(path: Path | None = None) -> Settings:
     try:
         from dotenv import load_dotenv
@@ -272,9 +324,7 @@ def load_settings(path: Path | None = None) -> Settings:
         load_dotenv(ROOT / ".env")
     except ImportError:
         pass
-    path = path or ROOT / "config" / "sites.yaml"
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    sites = [SiteConfig(**s) for s in raw.get("sites", [])]
+    sites = load_sites(path)
     allowed = {
         int(x) for x in os.getenv("TG_ALLOWED_IDS", "").replace(" ", "").split(",") if x
     }
@@ -541,6 +591,7 @@ def load_settings(path: Path | None = None) -> Settings:
         agy_proxy=os.getenv("AGY_PROXY", ""),
         agy_wrapper=os.getenv("AGY_WRAPPER", "/opt/gemini-pool/bin/avia-llm"),
         headless=os.getenv("HEADLESS", "1") != "0",
+        chrome_workers=parse_chrome_workers(os.getenv("CHROME_WORKERS", ""), sites),
         top_n=int(os.getenv("TOP_N", "5")),
         balance_max_premium_pct=balance_max_premium_pct,
         balance_min_saving_minutes=balance_min_saving_minutes,

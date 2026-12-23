@@ -13,6 +13,8 @@ import logging
 from pathlib import Path
 import re
 from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urlsplit
 
 from playwright.async_api import async_playwright
 
@@ -75,6 +77,7 @@ class Snapshot:
     payload_times: list[float | None] = field(default_factory=list)
     woke: bool | None = None
     t_first_match: float | None = None
+    desktop: bool = False  # снимок выделенного серверного сборщика
 
 
 def is_blocked(text: str) -> bool:
@@ -334,7 +337,10 @@ async def fetch_snapshot(
     headless: bool = True,
     profile_dir: Path | None = None,
     debug_dir: Path | None = None,
+    desktop: bool = False,
 ) -> Snapshot:
+    if desktop and (profile_dir or debug_dir or not headless or site.replay_post):
+        raise ValueError("Серверному сборщику нужен одноразовый безоконный браузер без записи и повторов")
     payloads: list[tuple[str, str]] = []
     text = ""
     final_url = url
@@ -408,6 +414,16 @@ async def fetch_snapshot(
 
                 page.on("request", on_request)
 
+            def observe_restrictions(resp):
+                nonlocal captcha_seen
+                if is_captcha_url(resp.url) or (
+                    resp.status in (401, 403, 429)
+                    and (resp.request.is_navigation_request()
+                         or urlsplit(resp.url).hostname == urlsplit(url).hostname
+                         or any(marker in resp.url for marker in site.phone_capture_json))
+                ):
+                    captcha_seen = True
+
             async def on_response(resp):
                 nonlocal captcha_seen
                 try:
@@ -415,19 +431,29 @@ async def fetch_snapshot(
                     if is_captcha_url(resp_url):
                         captcha_seen = True
                         return
+                    if desktop and (captcha_seen or not any(m in resp_url for m in site.phone_capture_json)):
+                        return
                     headers = getattr(resp, "headers", {})
                     ctype = headers.get("content-type", "") if isinstance(headers, dict) else ""
                     if "json" not in ctype:
                         return
                     body = await resp.body()
-                    if should_save_response(resp_url, len(body)):
+                    if (desktop and len(body) <= MAX_RESULTS_BYTES) or should_save_response(resp_url, len(body)):
                         payloads.append((resp_url, body.decode("utf-8", "replace")))
                 except Exception:
                     pass  # ответ мог закрыться вместе со страницей
 
+            if desktop:
+                page.on("response", observe_restrictions)
+            if desktop and site.parser == "city_travel":
+                from .chrome_city import read_city
+
+                return await read_city(page, url, lambda: captcha_seen)
             page.on("response", on_response)
 
             await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+            if desktop and (captcha_seen or await check_captcha_dom(page) or is_blocked(await page.inner_text("body"))):
+                return Snapshot(url, "", blocked=True, desktop=True)
             if site.wait_selector:
                 try:
                     await page.wait_for_selector(site.wait_selector, timeout=45_000)
@@ -440,7 +466,7 @@ async def fetch_snapshot(
             poll_interval_ms = 250
             elapsed_ms = 0
             while elapsed_ms < site.settle_ms:
-                if is_search_over(payloads):
+                if (desktop and captcha_seen) or is_search_over(payloads):
                     break
                 step = min(poll_interval_ms, site.settle_ms - elapsed_ms)
                 if step <= 0:
@@ -449,6 +475,9 @@ async def fetch_snapshot(
                 elapsed_ms += step
 
             for _ in range(site.scrolls):
+                if desktop and (captcha_seen or await check_captcha_dom(page)):
+                    captcha_seen = True
+                    break
                 await page.mouse.wheel(0, 1800)
                 await page.wait_for_timeout(1200)
 
@@ -471,6 +500,10 @@ async def fetch_snapshot(
                 await page.screenshot(path=str(d_dir / f"{stem}.png"), full_page=False)
                 (d_dir / f"{stem}.txt").write_text(text, encoding="utf-8")
 
+        except Exception:
+            if desktop and captcha_seen:
+                return Snapshot(url, "", blocked=True, desktop=True)
+            raise
         finally:
             await _safe_close(ctx)
             if browser is not ctx:
@@ -478,4 +511,6 @@ async def fetch_snapshot(
 
     has_t = has_search_tickets(payloads)
     blocked = decide_blocked(text, captcha_seen, captcha_dom, has_t)
-    return Snapshot(url=final_url, text=text, json_payloads=payloads, blocked=blocked)
+    if desktop and (captcha_seen or captcha_dom or is_blocked(text)):
+        return Snapshot(url, "", blocked=True, desktop=True)
+    return Snapshot(url=final_url, text=text, json_payloads=payloads, blocked=blocked, desktop=desktop)

@@ -10,7 +10,7 @@ import logging
 import os
 from pathlib import Path
 import time
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable
 
 import httpx
 
@@ -1282,6 +1282,7 @@ async def fetch_page_snapshot_any(
     max_seconds: float | None = None,
     already_acquired: bool = False,
     replay_post: dict | None = None,
+    load_server: Callable[[str], Awaitable[Snapshot | None]] | None = None,
 ) -> tuple[Snapshot, bool]:
     """Открывает страницу на любом свободном телефоне из candidates.
 
@@ -1366,6 +1367,13 @@ async def fetch_page_snapshot_any(
 
         t_fetch_start = time.monotonic()
         try:
+            if load_server is not None:
+                # После получения общего слота проверяем паузу сайта даже для телефона.
+                snapshot = await load_server(dev)
+                if snapshot is not None:
+                    if stats is not None:
+                        stats["fetch_seconds"] = time.monotonic() - t_fetch_start
+                    return snapshot, not snapshot.blocked
             use_jobs = bool(
                 evaluate is not None
                 and getattr(settings, "fast_stop", True)

@@ -96,6 +96,8 @@ class FreshCache:
         """Сохраняет SiteResult в кеш, если результат успешен и без ошибок/пустых предложений."""
         if not getattr(result, "ok", False):
             return False
+        if result.partial and (result.device or "").startswith("chrome:"):
+            return False
         offers = getattr(result, "offers", None)
         if not offers:
             return False

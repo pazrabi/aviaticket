@@ -443,6 +443,20 @@ def build_phone_order(ctx: dict[str, Any]) -> str:
             reg_all = reg.all() if reg else {}
             phones_hold = _get_phones_hold(settings)
 
+            workers = getattr(settings, "chrome_workers", ())
+            if workers:
+                lines.extend(["", "<b>Серверы Chromium</b>", "Полных выдач с ценами / запусков"])
+                for worker in workers:
+                    for site_name in worker.sites:
+                        live = speed_table.get_stats(site_name, worker.device, "live")
+                        bg = speed_table.get_stats(site_name, worker.device, "bg")
+                        on_hold = speed_table.get_pair_status(site_name, worker.device).in_quarantine
+                        lines.append(
+                            f"• {escape(worker.name)} · {escape(site_name)} · "
+                            f"люди {live.complete_count}/{live.n} · фон {bg.complete_count}/{bg.n}"
+                            + (" · пауза" if on_hold else "")
+                        )
+
             phone_sites = [s for s in settings.sites if getattr(s, "phone", None)]
             if phone_sites:
                 order_lines = ["", "<b>Порядок телефонов:</b>"]
