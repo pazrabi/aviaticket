@@ -125,7 +125,7 @@ def card(
         [btn("Настройки", f"grp:settings:{sub.id}"), btn("Все поездки", "grp:list")],
     ]
     if show_upsell:
-        rows.append([btn("✨ Plus · до 3 поездок и пороги", "pay:plus:grp")])
+        rows.append([btn("✨ Plus · до 3 отслеживаний и пороги", "pay:plus:grp")])
     return "\n".join(lines), {"inline_keyboard": rows}
 
 
