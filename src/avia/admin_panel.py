@@ -758,7 +758,24 @@ def format_forecast_block(fc: dict[str, Any] | None) -> list[str]:
         v_text = "не лучше правил"
     else:
         v_text = v_raw
-    lines.append(f"• Вердикт: {escape(v_text)}")
+    if "archive" in fc:
+        lines.append(f"• Модель без API — {escape(v_text)}")
+    else:
+        lines.append(f"• Вердикт: {escape(v_text)}")
+
+    if "archive" in fc:
+        archive = fc["archive"]
+        api = fc.get("api") or {}
+        if archive is None:
+            lines.append("• Архив Aviasales недоступен")
+        else:
+            lines.append(f"• Aviasales за 48 ч — пригодны сейчас {archive['valid']}, в архиве {archive['total']}")
+        lines.append(
+            f"• С данными API при обучении {api.get('train_rows', 0)}, при проверке {api.get('test_rows', 0)}"
+        )
+        lines.append(f"• Вклад API — {escape(str(api.get('status', 'накопление')))}")
+        if fc.get("retrain_days") == 1:
+            lines.append("• Переобучение ежедневно")
 
     metrics = fc.get("metrics")
     if metrics and isinstance(metrics, dict):

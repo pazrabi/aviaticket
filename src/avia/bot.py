@@ -610,7 +610,17 @@ class Bot:
                         lines.append("График появится, когда накопятся замеры.")
             else:
                 lines.append("Пока нет замеров за этот период.")
-            if len(observations) >= 10:
+            prediction = None
+            if (len(observations) >= 10 and req.subscription_id is None and self.history
+                    and self.s.forecast_enabled):
+                from .history_forecast import forecast_line
+
+                prediction = await asyncio.to_thread(
+                    forecast_line, self.history, self.s, q, observations[-1], time.time()
+                )
+            if prediction:
+                lines.extend(["", prediction])
+            elif len(observations) >= 10:
                 values = [price for _, price in observations]
                 percentile = 100 * sum(price >= values[-1] for price in values) / len(values)
                 report = advice.build_advice(
@@ -620,7 +630,7 @@ class Bot:
                 if report and report.verdict != "neutral":
                     lines.extend(["", *advice.format_advice(report)[:2]])
             caption = "\n".join(lines)
-            if chart is not None:
+            if chart is not None and len(caption) <= 1024:
                 try:
                     await self.send_photo(chat_id, chart, caption=caption)
                     return
@@ -2147,6 +2157,15 @@ class Bot:
                     }
             except Exception:
                 fc = None
+            if fc is not None and getattr(self.s, "forecast_tp", False):
+                import sqlite3
+
+                from .tp_research import ObservationArchive
+                try:
+                    fc["archive"] = ObservationArchive.counts(self.s.forecast_dir, datetime.now(timezone.utc))
+                except (sqlite3.Error, OSError):
+                    fc["archive"] = None
+                fc["retrain_days"] = self.s.forecast_retrain_days
         return {"forecast": fc}
 
     def _collect_subs_data(self) -> dict[str, Any]:
@@ -2292,6 +2311,11 @@ class Bot:
 
     async def _bg_search(self, q: Query):
         async with self._bg_sem:
+            if self.s.forecast_enabled and self.s.forecast_tp:
+                from .tp_collect import collect_background
+                task = asyncio.create_task(collect_background(self.s, q))
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
             results = await _search_call(
                 search,
                 q,
@@ -2451,6 +2475,7 @@ class Bot:
                                 forecast.train_and_eval,
                                 self.history,
                                 self.s.forecast_dir,
+                                use_tp=self.s.forecast_tp,
                             )
                             self._last_forecast_train = time.time()
                         except Exception:

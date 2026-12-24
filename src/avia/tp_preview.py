@@ -1,6 +1,7 @@
 """Предварительные цены из кэша Aviasales в сообщении ожидания живого поиска (П32, флаг TP_PREVIEW).
 
 В режиме TP_PREVIEW_FRESH_ONLY используется только get_latest_prices с известным found_at.
+При FORECAST_TP=1 подходящие наблюдения отдельно сохраняются для обучения за 48 часов.
 Цена не переносится в живую выдачу. Если возраст нельзя установить, подсказку пропускаем.
 
 Вместе со стартом живого поиска — отдельная задача: запрос prices_for_dates (Travelpayouts Data API,
@@ -25,7 +26,7 @@ from typing import Any, Protocol
 
 import httpx
 
-from . import tp_recent
+from . import tp_collect, tp_recent
 from .criteria import SearchCriteria
 from .filters import apply_criteria
 from .formatting import money
@@ -108,7 +109,11 @@ async def run_preview(
                     or getattr(target, "baggage_mode", "any") != "any"):
                 outcome = "unsupported"
                 return None
-            items = await asyncio.wait_for(tp_recent.fetch(q, settings.tp_token), timeout=timeout)
+            items = await tp_collect.fetch_latest(settings, q, timeout)
+            if items is None:
+                outcome = "backoff"
+                return None
+            tp_collect.record_preview(settings, items)
             hint = tp_recent.freshest_price(items, datetime.now(timezone.utc))
             if hint is None:
                 outcome = "not_fresh" if items else "no_match"

@@ -1,4 +1,4 @@
-"""Отдельная выборка для проверки признаков модели. Не изменяет цены бота или саму модель."""
+"""Архив наблюдений Data API для прогноза, изолированный от истории живых цен."""
 from __future__ import annotations
 
 import argparse
@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -35,9 +35,11 @@ def _key(q: Query) -> tuple[str, str, str, str]:
 
 
 class ObservationArchive:
+    FILENAME = "aviasales_observations.sqlite"
+
     def __init__(self, directory: Path) -> None:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.path = directory.resolve() / "aviasales_observations.sqlite"
+        self.path = directory.resolve() / self.FILENAME
         with closing(sqlite3.connect(self.path)) as db:
             db.execute(_SCHEMA)
 
@@ -55,22 +57,45 @@ class ObservationArchive:
                 """, (*_key(item.query), item.price, item.found_at.timestamp(), item.received_at.timestamp(),
                       item.deadline(tp_recent.FEATURE_AGE).timestamp()))
 
+    @classmethod
+    @contextmanager
+    def reader(cls, directory: Path):
+        """Одно соединение для всей выборки. Чтение не создаёт БД и не держит транзакцию."""
+        uri = (directory.resolve() / cls.FILENAME).as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+            yield db
+
+    @classmethod
+    def counts(cls, directory: Path, as_of: datetime) -> dict[str, int]:
+        if not (directory / cls.FILENAME).is_file():
+            return {"total": 0, "valid": 0}
+        with cls.reader(directory) as db:
+            total, valid = db.execute("""
+                SELECT COUNT(*), COUNT(CASE WHEN valid_until > ? THEN 1 END)
+                FROM tp_observations WHERE received_at <= ?
+            """, (as_of.timestamp(), as_of.timestamp())).fetchone()
+        return {"total": total, "valid": valid}
+
     def features_at(self, q: Query, as_of: datetime) -> dict[str, int | float] | None:
-        """На момент прогноза должны быть известны и цена, и сам факт наблюдения."""
-        if as_of.utcoffset() is None:
-            raise ValueError("Момент прогноза должен содержать часовой пояс")
-        t = as_of.timestamp()
-        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
-            rows = db.execute("""
-                SELECT price_rub, found_at FROM tp_observations
-                WHERE origin=? AND destination=? AND depart=? AND back=?
-                  AND found_at>? AND found_at<=? AND received_at<=? AND valid_until>?
-                ORDER BY found_at DESC, price_rub ASC
-            """, (*_key(q), t - tp_recent.FEATURE_AGE.total_seconds(), t, t, t)).fetchall()
-        if not rows:
-            return None
-        return {"tp_last_rub": rows[0][0], "tp_min_rub": min(r[0] for r in rows),
-                "tp_age_seconds": t - rows[0][1], "tp_samples": len(rows)}
+        with self.reader(self.path.parent) as db:
+            return read_features(db, q, as_of)
+
+
+def read_features(db: sqlite3.Connection, q: Query, as_of: datetime) -> dict[str, int | float] | None:
+    """На момент прогноза должны быть известны и цена, и сам факт наблюдения."""
+    if as_of.utcoffset() is None:
+        raise ValueError("Момент прогноза должен содержать часовой пояс")
+    t = as_of.timestamp()
+    rows = db.execute("""
+        SELECT price_rub, found_at FROM tp_observations
+        WHERE origin=? AND destination=? AND depart=? AND back=?
+          AND found_at>? AND found_at<=? AND received_at<=? AND valid_until>?
+        ORDER BY found_at DESC, price_rub ASC
+    """, (*_key(q), t - tp_recent.FEATURE_AGE.total_seconds(), t, t, t)).fetchall()
+    if not rows:
+        return None
+    return {"tp_last_rub": rows[0][0], "tp_min_rub": min(r[0] for r in rows),
+            "tp_age_seconds": t - rows[0][1], "tp_samples": len(rows)}
 
 
 def main() -> None:
