@@ -234,6 +234,7 @@ SITE_NAMES = {
     "ozon_travel": "Ozon Travel",
     "city_travel": "City Travel",
     "google_flights": "Google Flights",
+    "aviakassa": "Авиакасса",
 }
 
 MONTHS_SHORT = ("янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек")

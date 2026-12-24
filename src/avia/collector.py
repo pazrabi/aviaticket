@@ -33,6 +33,7 @@ MAX_RESULTS_BYTES = 8_000_000
 RESULTS_URL_MARKERS = (
     "/search/v3.2/results",
     "/api/avia/search/results",
+    "/api/v4/avia/search/get-recommendations",
 )
 BLOCK_MARKERS = (
     "captcha",
@@ -146,6 +147,21 @@ def _has_flight_list(body: str) -> bool:
     return isinstance(payload, dict) and all(
         isinstance(payload.get(key), list) and payload[key] for key in ("offers", "flights")
     )
+
+
+def _has_aviakassa_recommendations(body: str) -> bool:
+    """Aviakassa отдаёт выдачу целиком в одном ответе get-recommendations."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return False
+    if not isinstance(data, dict) or data.get("success") is not True:
+        return False
+    payload = data.get("data")
+    if not isinstance(payload, dict):
+        return False
+    recs = payload.get("recommendations")
+    return isinstance(recs, list) and (len(recs) > 0 or payload.get("trips_count") == 0)
 
 
 def is_search_over(payloads: list[tuple[str, str]]) -> bool:
@@ -490,6 +506,8 @@ async def fetch_snapshot(
                         payloads.append((resp_url, decoded))
                         if desktop and site.parser == "ttravel" and "startStreaming" in resp_url:
                             flight_list_ready = flight_list_ready or _has_flight_list(decoded)
+                        elif desktop and site.parser == "aviakassa" and "get-recommendations" in resp_url:
+                            flight_list_ready = flight_list_ready or _has_aviakassa_recommendations(decoded)
                 except Exception:
                     pass  # ответ мог закрыться вместе со страницей
 
