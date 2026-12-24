@@ -233,6 +233,7 @@ class Settings:
     backup_keep: int = 14
     backup_hour: int = 4
     forecast_enabled: bool = True
+    forecast_tp: bool = False  # отдельные признаки Aviasales за 48 часов
     forecast_retrain_days: int = 7
     forecast_dir: Path | None = None
     history_max_offers_per_site: int = 15
@@ -638,6 +639,7 @@ def load_settings(path: Path | None = None) -> Settings:
         backup_keep=int(os.getenv("BACKUP_KEEP", "14")),
         backup_hour=int(os.getenv("BACKUP_HOUR", "4")),
         forecast_enabled=os.getenv("FORECAST_ENABLED", "1") != "0",
+        forecast_tp=os.getenv("FORECAST_TP", "0").strip() == "1",
         forecast_retrain_days=int(os.getenv("FORECAST_RETRAIN_DAYS", "7")),
         forecast_dir=Path(os.environ["FORECAST_DIR"]) if os.getenv("FORECAST_DIR") else None,
         history_max_offers_per_site=int(os.getenv("HISTORY_MAX_OFFERS_PER_SITE", "15")),

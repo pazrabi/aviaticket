@@ -39,7 +39,7 @@ def main():
         from .history import PriceHistory
         s = load_settings()
         hist = PriceHistory(db_path(s.storage_dir, "history"))
-        rep = forecast.train_and_eval(hist, s.forecast_dir)
+        rep = forecast.train_and_eval(hist, s.forecast_dir, use_tp=s.forecast_enabled and s.forecast_tp)
         print(json.dumps(rep, indent=2, ensure_ascii=False))
         return
 
