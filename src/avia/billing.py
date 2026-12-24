@@ -495,6 +495,26 @@ def _fmt_grant_days(days: int) -> str:
     return f"{int(days)} дн."
 
 
+def _plus_activated_text(ent: Entitlement, *, granted: bool = False, charge_id: str | None = None) -> str:
+    """Единое уведомление пользователю об активации Aviaticket Plus (покупка или выдача админом)."""
+    title = escape(PLAN_TITLES.get(ent.plan, ent.plan))
+    until = _fmt_date(ent.valid_until)
+    if granted:
+        header = f"✨ <b>Вам оформлен {title}!</b>\nДействует до <b>{until}</b>."
+    else:
+        header = f"✅ <b>{title} активирован до {until}!</b>"
+    body = (
+        f"{header}\n\n"
+        "• <b>Поиск:</b> быстрый без ограничений, до 15 глубоких поисков в день\n"
+        "• <b>Отслеживания:</b> до 5 сразу, закрепление одного рейса, проверки каждые 30–60 мин\n"
+        "• <b>Аналитика:</b> история за 30 дней, лучший сайт и прогноз «брать или ждать»\n"
+        "• <b>В беседе:</b> до 3 общих отслеживаний и выбор порога 3 / 5 / 10%"
+    )
+    if charge_id:
+        body += f"\n\nID оплаты (для /paysupport): <code>{escape(_short_charge(charge_id))}</code>"
+    return body
+
+
 def tier_for_admin(*, settings: Any = None, payer_id: int | None = None) -> EffectiveTier:
     """Полный безлимитный уровень для администраторов из TG_ALLOWED_IDS."""
     return EffectiveTier(
@@ -2346,13 +2366,7 @@ class BillingService:
         if ent is None:
             return
         try:
-            await self.bot.send(
-                chat_id,
-                f"✨ <b>Вам активирован {escape(PLAN_TITLES.get(ent.plan, ent.plan))}!</b>\n"
-                f"Действует до <b>{_fmt_date(ent.valid_until)}</b>.\n\n"
-                "Открыты: глубокий поиск, до 5 отслеживаний с закреплением рейса, "
-                "проверки каждые 30–60 мин, история за 30 дней и прогноз «брать / ждать».",
-            )
+            await self.bot.send(chat_id, _plus_activated_text(ent, granted=True))
         except Exception:
             log.exception("не удалось уведомить пользователя об активации отложенного гранта uid=%s", uid)
 
@@ -2857,13 +2871,7 @@ class BillingService:
             notified = ""
             if tid != admin_uid:
                 try:
-                    await self.bot.send(
-                        tid,
-                        f"✨ <b>Вам выдан {escape(PLAN_TITLES.get(ent.plan, ent.plan))}!</b>\n"
-                        f"Действует до <b>{_fmt_date(ent.valid_until)}</b>.\n\n"
-                        "Открыты: глубокий поиск, до 5 отслеживаний с закреплением рейса, "
-                        "проверки каждые 30–60 мин, история за 30 дней и прогноз «брать / ждать».",
-                    )
+                    await self.bot.send(tid, _plus_activated_text(ent, granted=True))
                     notified = "\nУведомление пользователю отправлено."
                 except Exception:
                     notified = "\n<i>Уведомление не доставлено (пользователь ещё не открыл чат с ботом).</i>"
