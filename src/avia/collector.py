@@ -23,6 +23,10 @@ from .config import SiteConfig
 
 logger = logging.getLogger(__name__)
 
+
+class UpstreamUnreachableError(ValueError):
+    """Сетевой API выдачи сайта недоступен с узла сборщика."""
+
 JSON_URL_HINT = re.compile(r"search|ticket|price|offer|fare|avia|flight|result", re.I)
 MAX_JSON_BYTES = 400_000
 MAX_RESULTS_BYTES = 8_000_000

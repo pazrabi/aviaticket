@@ -661,11 +661,22 @@ async def _from_browser(
                 remaining_cands += list(workers)
             if not remaining_cands:
                 raise DroidhubError("нет доступных устройств для этого запроса")
-            # Одна очередь. Если первый кандидат занят, сразу берём следующий свободный.
-            cand_list = PreferenceList(remaining_cands)
-            orig_patience = 0
-            orig_preferred_count = len(cand_list)
-            pref_base_set = None
+            if isinstance(remaining_cands, PreferenceList):
+                cand_list = remaining_cands
+                orig_patience = float(getattr(cand_list, "patience", 0.0) or 0.0)
+                orig_preferred_count = int(getattr(cand_list, "preferred_count", len(cand_list)) or len(cand_list))
+                pref_base_set = (
+                    set(cand_list[:orig_preferred_count])
+                    if orig_patience > 0 and orig_preferred_count < len(cand_list)
+                    else None
+                )
+                remaining_cands = list(cand_list)
+            else:
+                # Одна очередь. Если первый кандидат занят, сразу берём следующий свободный.
+                cand_list = PreferenceList(remaining_cands)
+                orig_patience = 0
+                orig_preferred_count = len(cand_list)
+                pref_base_set = None
 
             async def load_server(dev: str) -> Snapshot | None:
                 if pool_guard.site_paused(site.name):

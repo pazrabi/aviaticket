@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 from playwright.async_api import Error as BrowserError
 from playwright.async_api import TimeoutError as BrowserTimeout
 
-from .collector import Snapshot, fetch_snapshot, is_blocked
+from .collector import Snapshot, UpstreamUnreachableError, fetch_snapshot, is_blocked
 from .config import ChromeWorker, SiteConfig, load_sites
 from .models import Query
 from .sites import build_url
@@ -29,6 +29,8 @@ _JOB_ERRORS = {
     "browser_timeout": "Истекло время ожидания страницы Chromium",
     "browser_error": "Ошибка Chromium при загрузке страницы",
     "snapshot_rejected": "Сборщик отклонил полученную страницу",
+    "upstream_unreachable": "API сайта недоступен с сервера сбора",
+    "page_unexpected": "Страница сборщика не загрузилась в ожидаемом формате",
     "reply_too_large": "Ответ сборщика превысил допустимый размер",
 }
 
@@ -238,6 +240,14 @@ async def collect(worker: ChromeWorker, site: SiteConfig, q: Query, extra: dict[
         raise
     except asyncio.TimeoutError as exc:
         raise WorkerError("Истекло время ожидания сборщика") from exc
+    except BrowserTimeout as exc:
+        raise WorkerError(_JOB_ERRORS["browser_timeout"]) from exc
+    except BrowserError as exc:
+        raise WorkerError(_JOB_ERRORS["browser_error"]) from exc
+    except UpstreamUnreachableError as exc:
+        raise WorkerError(_JOB_ERRORS["upstream_unreachable"]) from exc
+    except ValueError as exc:
+        raise WorkerError(_JOB_ERRORS["page_unexpected"]) from exc
     except Exception as exc:
         raise WorkerError("Сбой серверного браузера") from exc
 
@@ -258,6 +268,10 @@ def _job_reply(site: SiteConfig, url: str) -> bytes:
         return _encode({"error": "browser_error"})
     except WorkerError:
         return _encode({"error": "snapshot_rejected"})
+    except UpstreamUnreachableError:
+        return _encode({"error": "upstream_unreachable"})
+    except ValueError:
+        return _encode({"error": "page_unexpected"})
 
 
 def main() -> None:

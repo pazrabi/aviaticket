@@ -50,6 +50,7 @@ async def _click(page: Page, label: str | re.Pattern[str]) -> bool:
 async def read_city(page: Page, url: str, blocked: Callable[[], bool]) -> Snapshot:
     """Выбрать рубли до поиска и раскрыть только доступные на странице карточки."""
     denied = Snapshot(url, "", blocked=True, desktop=True)
+    started = time.monotonic()
 
     async def visible_text() -> str | None:
         if blocked() or is_captcha_url(page.url) or await check_captcha_dom(page):
@@ -80,22 +81,35 @@ async def read_city(page: Page, url: str, blocked: Callable[[], bool]) -> Snapsh
             raise ValueError("Не удалось выбрать рубли на City.Travel")
 
     await page.goto(url, wait_until="domcontentloaded", timeout=20_000)
-    deadline = time.monotonic() + 16
+    # Оставляем запас до JOB_TIMEOUT (55 с), чтобы вернуть уже загруженные карточки, а не таймаут.
+    deadline = min(started + 46, time.monotonic() + 16)
     clicked_at = 0
     clicks = 0
+    last_text = ""
     while True:
-        text = await visible_text()
+        try:
+            text = await visible_text()
+        except PlaywrightTimeout:
+            if last_text:
+                text = last_text
+                break
+            raise
         if text is None:
             return denied
         # В карточках нет года. Сверяем адрес, включая год и маршрут.
         if not same_search(page.url, url):
             raise ValueError("City.Travel изменил адрес выдачи")
+        last_text = text
         shown, total = desktop_counts(text)
         if (shown and shown == total) or time.monotonic() >= deadline:
             break
         if shown > clicked_at:
             if clicks >= 12 or not await _click(page, _MORE):
-                text = await visible_text()
+                try:
+                    text = await visible_text()
+                except PlaywrightTimeout:
+                    text = last_text
+                    break
                 if text is None:
                     return denied
                 if not same_search(page.url, url):

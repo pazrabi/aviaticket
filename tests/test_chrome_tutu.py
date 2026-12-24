@@ -12,9 +12,9 @@ import pytest
 from playwright.async_api import Browser
 
 from avia import chrome_worker, pipeline
-from avia.chrome_tutu import rubles
+from avia.chrome_tutu import read_tutu, rubles
 from avia.chrome_worker import _collect, supported
-from avia.collector import Snapshot
+from avia.collector import Snapshot, UpstreamUnreachableError
 from avia.config import ChromeWorker, Settings, load_sites
 from avia.guard import SearchGuard
 from avia.models import Query
@@ -286,3 +286,43 @@ async def test_sort_and_stop_in_real_chromium(monkeypatch, mode):
     else:
         assert snap.blocked and not snap.json_payloads
         assert len(events) == (1 if mode in ("captcha", "notice") else 2)
+
+
+@pytest.mark.asyncio
+async def test_tutu_reports_upstream_unreachable_when_offers_api_fails():
+    class FakeLocator:
+        def filter(self, **kwargs):
+            return self
+
+        async def count(self):
+            return 0
+
+    class FakeReq:
+        url = API + "?page=0"
+
+    class FakePage:
+        def __init__(self):
+            self.url = URL
+            self.listeners = {}
+
+        def on(self, event, cb):
+            self.listeners[event] = cb
+
+        async def goto(self, url, **kwargs):
+            self.url = url
+            self.listeners["requestfailed"](FakeReq())
+
+        async def evaluate(self, script):
+            return False
+
+        async def inner_text(self, sel, **kwargs):
+            return "Авиа | Ищем билеты"
+
+        async def wait_for_timeout(self, ms):
+            pass
+
+        def locator(self, sel):
+            return FakeLocator()
+
+    with pytest.raises(UpstreamUnreachableError):
+        await read_tutu(FakePage(), URL, [], lambda: False, settle_ms=0)

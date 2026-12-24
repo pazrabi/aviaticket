@@ -460,3 +460,96 @@ def test_health_and_admin_show_servers_not_phones(settings):
     assert "на телефоне" not in alerts[0]
     assert save_sample(CITY.name, desktop(), Q, settings.storage_dir / "samples") is None
     assert not (settings.storage_dir / "samples").exists()
+
+
+def test_exponential_quarantine_backoff_breaks_12m_bg_death_loop(settings):
+    """Повторные провалы проб увеличивают карантин (10м → 30м → 1ч → 3ч → 6ч),
+    чтобы фон раз в 12 минут не застревал вечно на сломанном сервере."""
+    m = MetricsStore(settings.storage_dir / "metrics.sqlite")
+    t0 = 1_700_000_000.0
+    for i in range(6):
+        m.record_run(
+            "bg", "tutu", True, False, False, None, 20, 12.0,
+            device="redmi", fetch_seconds=12.0, priority=2, ts=t0 + i * 10,
+        )
+    # 3 провала на Болгарии → карантин 600 с (10 мин)
+    for i in range(3):
+        m.record_run(
+            "bg", "tutu", False, False, False, "err", 0, 20.0,
+            device="chrome:bulgaria", fetch_seconds=20.0, priority=2, ts=t0 + 100 + i * 10,
+        )
+    table = get_speed_table(settings)
+    st3 = table.get_pair_status("tutu", "chrome:bulgaria", now=t0 + 125)
+    assert st3.in_quarantine and st3.quarantine_seconds == 600.0
+
+    # Через 12 мин (720 с > 600 с) карантин истёк → awaiting_trial:
+    # люди (0) и подписки (1) не трогают пробу, её забирает только фон (2).
+    t_trial1 = t0 + 120 + 720
+    table.invalidate()
+    assert table.mixed_order("tutu", ["redmi"], ["chrome:bulgaria"], priority=0, now=t_trial1) == ["redmi"]
+    assert table.mixed_order("tutu", ["redmi"], ["chrome:bulgaria"], priority=1, now=t_trial1) == ["redmi"]
+    assert table.mixed_order("tutu", ["redmi"], ["chrome:bulgaria"], priority=2, now=t_trial1)[0] == "chrome:bulgaria"
+
+    # Проба №1 провалилась (4-й провал подряд) → карантин 1800 с (30 мин).
+    # Ещё через 12 мин Болгария ВСЁ ЕЩЁ в карантине, фон уходит на здоровый redmi!
+    m.record_run(
+        "bg", "tutu", False, False, False, "err", 0, 20.0,
+        device="chrome:bulgaria", fetch_seconds=20.0, priority=2, ts=t_trial1,
+    )
+    table.invalidate()
+    st4 = table.get_pair_status("tutu", "chrome:bulgaria", now=t_trial1 + 720)
+    assert st4.in_quarantine and st4.quarantine_seconds == 1800.0
+    assert table.mixed_order("tutu", ["redmi"], ["chrome:bulgaria"], priority=2, now=t_trial1 + 720) == ["redmi"]
+
+    # Дальнейшие провалы проб: 5 → 1ч, 6 → 3ч, 7 → 6ч (потолок).
+    expected = [(5, 3600.0), (6, 10800.0), (7, 21600.0), (8, 21600.0)]
+    ts = t_trial1
+    for count, secs in expected:
+        ts += 100
+        m.record_run(
+            "bg", "tutu", False, False, False, "err", 0, 20.0,
+            device="chrome:bulgaria", fetch_seconds=20.0, priority=2, ts=ts,
+        )
+        table.invalidate()
+        st = table.get_pair_status("tutu", "chrome:bulgaria", now=ts + 10)
+        assert st.consecutive_failures == count
+        assert st.in_quarantine and st.quarantine_seconds == secs
+
+
+@pytest.mark.asyncio
+async def test_busy_healthy_phone_waits_instead_of_jumping_to_proven_unreliable_server(settings, monkeypatch):
+    """Если здоровый телефон ненадолго занят, запрос ждёт его (patience > 0),
+    а не прыгает мгновенно на доказанно ненадёжный сервер."""
+    m = MetricsStore(settings.storage_dir / "metrics.sqlite")
+    seed(m, "redmi", 10, complete=6, runs=6)
+    # 5 провалов + 1 успех: сервер не в карантине, но доказанно ненадёжен (p_lower < 0.6)
+    for i in range(5):
+        m.record_run(
+            "bg", CITY.name, False, False, False, "err", 0, 20.0,
+            device="chrome:bulgaria", fetch_seconds=20.0, priority=2,
+        )
+    m.record_run(
+        "bg", CITY.name, True, False, False, None, 10, 20.0,
+        device="chrome:bulgaria", fetch_seconds=20.0, priority=2,
+    )
+    settings.chrome_workers = (ChromeWorker("bulgaria", "avia-bg", (CITY.name,)),)
+    order = get_speed_table(settings).mixed_order(CITY.name, ["redmi"], ["chrome:bulgaria"], priority=0)
+    assert list(order) == ["redmi", "chrome:bulgaria"]
+    assert order.preferred_count == 1 and order.patience > 0
+
+    assert droidhub.try_acquire_free(["redmi"]) == "redmi"
+
+    async def release_soon():
+        await asyncio.sleep(0.05)
+        await droidhub.release("redmi")
+
+    async def phone(_cfg, dev, url, **kwargs):
+        return Snapshot(url, MOBILE), True
+
+    monkeypatch.setattr(droidhub, "_fetch_device_snapshot", phone)
+    monkeypatch.setattr(chrome_worker, "collect", lambda *a, **k: pytest.fail("should wait for healthy phone"))
+    releaser = asyncio.create_task(release_soon())
+    result = await asyncio.wait_for(pipeline._run_site(settings.sites[0], Q, settings, guard=SearchGuard()), 3)
+    await releaser
+    assert result.ok and result.device == "redmi"
+    assert not droidhub._busy_devices

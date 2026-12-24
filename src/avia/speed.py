@@ -218,8 +218,10 @@ class SpeedTable:
 
         # 1. Расчёт последовательных неудач и карантина для каждой пары (сайт, телефон)
         # Капча на паре — кулдаун 1 ч, повторная 3 ч, затем 6 ч, 12 ч (макс 12 ч).
-        # 502/таймаут/пустая выдача — 3 провала подряд, 10 минут.
+        # 502/таймаут/пустая выдача/сбой сборщика — 3 провала подряд → base (10 мин),
+        # провал пробы увеличивает паузу: 10м → 30м → 1ч → 3ч → 6ч (макс 36x base).
         CAPTCHA_COOLDOWNS = [3600.0, 10800.0, 21600.0, 43200.0]
+        FAILURE_BACKOFF_MULTS = [1.0, 3.0, 6.0, 18.0, 36.0]
 
         pair_runs_map: dict[tuple[str, str], list[sqlite3.Row]] = {}
         for r in recent_rows:
@@ -265,7 +267,8 @@ class SpeedTable:
                 else:
                     awaiting_trial = True
             elif fail_count >= quarantine_failures and last_fail_ts is not None:
-                effective_quarantine_sec = float(quarantine_seconds)
+                step = min(fail_count - quarantine_failures, len(FAILURE_BACKOFF_MULTS) - 1)
+                effective_quarantine_sec = float(quarantine_seconds) * FAILURE_BACKOFF_MULTS[step]
                 if (curr_time - last_fail_ts) < effective_quarantine_sec:
                     in_quarantine = True
                 else:
@@ -536,25 +539,35 @@ class SpeedTable:
             return self._site_medians.get((clean_site, clean_class)) or self._site_overall_medians.get(clean_site)
 
     def mixed_order(
-        self, site: str, phones: list[str], servers: list[str], priority: int,
-    ) -> list[str]:
+        self,
+        site: str,
+        phones: list[str],
+        servers: list[str],
+        priority: int,
+        now: float | None = None,
+    ) -> PreferenceList:
         """Для серверов и телефонов полнота важнее скорости. Не создаёт добавочных поисков."""
-        self._ensure_fresh()
+        self._ensure_fresh(now=now)
         # После перезапуска у нового SearchGuard нет таймеров. Учитываем ещё действующие
         # ограничения из метрик всего сайта, в том числе если устройство уже сняли с работы.
         with self._lock:
             if any(name == site and pair.consecutive_captchas and pair.in_quarantine
                    for (name, _), pair in self._pairs.items()):
-                return []
+                return PreferenceList([], patience=0.0, preferred_count=1)
         minimum = max(1, getattr(self.settings, "speed_min_samples", 5))
         threshold = getattr(self.settings, "speed_live_min_p_lower", 0.6)
         ranked = []
+        trial_deferred: list[str] = []
         for dev in dict.fromkeys(phones + servers):
-            pair = self.get_pair_status(site, dev)
+            pair = self.get_pair_status(site, dev, now=now)
             if pair.in_quarantine:
                 continue
-            live = self.get_stats(site, dev, "live")
-            bg = self.get_stats(site, dev, "bg")
+            # Пробные запуски после карантина выполняет только фон (priority == 2).
+            if priority < 2 and pair.awaiting_trial:
+                trial_deferred.append(dev)
+                continue
+            live = self.get_stats(site, dev, "live", now=now)
+            bg = self.get_stats(site, dev, "bg", now=now)
             # У нового узла ещё нет живых поисков. Оцениваем по накопленным фоновым.
             st = live if (priority == 0 and live.n >= minimum) or bg.n < minimum else bg
             if priority == 2 and (pair.awaiting_trial or live.n + bg.n < minimum):
@@ -565,8 +578,17 @@ class SpeedTable:
                 reliable = st.p_lower >= threshold and st.complete_count > 0
                 key = (1 if reliable else 3, -st.complete_count / st.n, st.cost or float("inf"))
             ranked.append((key, dev))
+        if not ranked and trial_deferred:
+            return PreferenceList(trial_deferred, patience=0.0, preferred_count=len(trial_deferred))
         # При равенстве сохраняем порядок телефонного планировщика и настройки узлов.
-        return [dev for _, dev in sorted(ranked, key=lambda x: x[0])]
+        ordered_ranked = sorted(ranked, key=lambda x: x[0])
+        ordered = [dev for _, dev in ordered_ranked]
+        preferred_count = sum(1 for key, _ in ordered_ranked if key[0] < 3)
+        if 0 < preferred_count < len(ordered):
+            bg_patience = float(getattr(self.settings, "speed_bg_patience_seconds", 30.0) or 30.0)
+            patience = 15.0 if priority == 0 else min(30.0, bg_patience)
+            return PreferenceList(ordered, patience=patience, preferred_count=preferred_count)
+        return PreferenceList(ordered, patience=0.0, preferred_count=len(ordered) or 1)
 
     def order_candidates(
         self,

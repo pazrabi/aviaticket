@@ -11,7 +11,7 @@ import pytest
 
 from avia import chrome_worker as worker
 from avia.chrome_city import read_city
-from avia.collector import Snapshot
+from avia.collector import Snapshot, UpstreamUnreachableError
 from avia.config import ChromeWorker, load_sites
 from avia.models import Query
 from avia.sites import build_url
@@ -27,6 +27,8 @@ REMOTE = ChromeWorker("bulgaria", "avia-bg", (CITY.name,))
     (worker.BrowserTimeout, "browser_timeout"),
     (worker.BrowserError, "browser_error"),
     (worker.WorkerError, "snapshot_rejected"),
+    (UpstreamUnreachableError, "upstream_unreachable"),
+    (ValueError, "page_unexpected"),
 ])
 def test_worker_failure_is_a_fixed_code_without_exception_data(monkeypatch, kind, code):
     async def fail(*args):
@@ -233,3 +235,44 @@ async def test_block_on_start_no_second_navigation():
     snap = await read_city(page, URL, lambda: True)
     assert snap.blocked and not page.clicks
     assert page.visits == ["https://city.travel/"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,code", [
+    (worker.BrowserTimeout, "browser_timeout"),
+    (worker.BrowserError, "browser_error"),
+    (UpstreamUnreachableError, "upstream_unreachable"),
+    (ValueError, "page_unexpected"),
+])
+async def test_local_worker_maps_known_errors_without_leaking_details(monkeypatch, kind, code):
+    async def fail(*args):
+        raise kind("secret page text")
+
+    monkeypatch.setattr(worker, "_collect", fail)
+    local = replace(REMOTE, target="local")
+    with pytest.raises(worker.WorkerError) as err:
+        await worker.collect(local, CITY, Q, None)
+    assert str(err.value) == worker._JOB_ERRORS[code]
+    assert "secret" not in str(err.value)
+
+
+@pytest.mark.asyncio
+async def test_city_preserves_loaded_cards_on_expand_timeout():
+    from playwright.async_api import TimeoutError as PlaywrightTimeout
+
+    class SlowExpandPage(StubPage):
+        def __init__(self):
+            super().__init__()
+            self.search_reads = 0
+
+        async def inner_text(self, name, **kwargs):
+            if self.url == URL:
+                self.search_reads += 1
+                if self.search_reads == 1:
+                    return "RUB\nВсе 2 варианта\nКупить\n"
+                raise PlaywrightTimeout("slow body")
+            return "Меню\nRUB"
+
+    page = SlowExpandPage()
+    snap = await read_city(page, URL, lambda: False)
+    assert not snap.blocked and snap.desktop and snap.text.count("Купить") == 1

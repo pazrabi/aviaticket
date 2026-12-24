@@ -14,6 +14,7 @@ from playwright.async_api import Locator, Page
 from .collector import (
     MAX_RESULTS_BYTES,
     Snapshot,
+    UpstreamUnreachableError,
     check_captcha_dom,
     is_blocked,
     is_captcha_url,
@@ -99,6 +100,21 @@ async def read_tutu(
     denied = Snapshot(url, "", blocked=True, desktop=True)
     target = urlsplit(url)
     started = time.monotonic()
+    api_failed = False
+    api_seen = False
+
+    def observe_api_failure(req: Any) -> None:
+        nonlocal api_failed
+        if urlsplit(getattr(req, "url", "")).netloc == "offers-api.tutu.ru":
+            api_failed = True
+
+    def observe_api_response(resp: Any) -> None:
+        nonlocal api_seen
+        if urlsplit(getattr(resp, "url", "")).netloc == "offers-api.tutu.ru":
+            api_seen = True
+
+    page.on("requestfailed", observe_api_failure)
+    page.on("response", observe_api_response)
 
     async def allowed() -> bool:
         if blocked() or is_captcha_url(page.url) or await check_captcha_dom(page):
@@ -129,7 +145,12 @@ async def read_tutu(
     if not await allowed():
         return denied
 
-    sort = await _sort_button(page)
+    try:
+        sort = await _sort_button(page)
+    except ValueError:
+        if api_failed and not api_seen:
+            raise UpstreamUnreachableError("API Туту недоступен с сервера сбора")
+        raise
     if not await allowed():
         return denied
     await sort.click(timeout=2_000)
