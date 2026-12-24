@@ -1299,6 +1299,7 @@ async def fetch_page_snapshot_any(
     already_acquired: bool = False,
     replay_post: dict | None = None,
     load_server: Callable[[str], Awaitable[Snapshot | None]] | None = None,
+    retry_deadline: float | None = None,
 ) -> tuple[Snapshot, bool]:
     """Открывает страницу на любом свободном телефоне из candidates.
 
@@ -1533,6 +1534,13 @@ async def fetch_page_snapshot_any(
             if not _is_retryable_error(exc):
                 raise
             if not any(c for c in clean_candidates if c not in tried):
+                raise
+            if retry_deadline is not None and time.monotonic() >= retry_deadline:
+                logger.warning(
+                    "Устройство %s вернуло ошибку (%s), но бюджет времени живого поиска почти исчерпан — повтор пропущен",
+                    dev,
+                    str(exc),
+                )
                 raise
             log_exc = str(exc)
             token = (getattr(settings, "droidhub_token", "") or "").strip()

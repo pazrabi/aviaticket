@@ -63,14 +63,20 @@ def test_yaml_config_loading():
     assert "onetwotrip" not in by_name
 
     ya = by_name["yandex_travel"]
-    assert ya.phone == "realme,redmi"
+    assert ya.phone == "auto"
     assert ya.phone_patience_seconds == 5
     assert ya.phone_wait_seconds == 30
     assert ya.phone_full_wait_seconds == 45
     assert ya.phone_full_wait_for == '"cont":null'
 
-    # Проверка кандидатов для Яндекса
-    cands = candidates(settings, ya)
+    # Проверка кандидатов для Яндекса при явном списке телефонов
+    ya_explicit = SiteConfig(
+        name=ya.name,
+        url_template=ya.url_template,
+        phone="realme,redmi",
+        phone_patience_seconds=ya.phone_patience_seconds,
+    )
+    cands = candidates(settings, ya_explicit)
     assert isinstance(cands, PreferenceList)
     assert list(cands) == ["realme", "redmi"]
     assert cands.patience == 5.0
@@ -291,6 +297,7 @@ async def test_yandex_wait_seconds_and_wait_for_by_priority(monkeypatch):
     settings = load_settings()
     settings.droidhub_url = "https://hub.test"
     settings.droidhub_token = "secret"
+    settings.droidhub_devices = ["realme", "redmi"]
     ya_site = next(s for s in settings.sites if s.name == "yandex_travel")
 
     captured_args: list[dict] = []

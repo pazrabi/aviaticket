@@ -218,8 +218,9 @@ class Settings:
     daily_search_limit: int = 40   # поисков в сутки на человека (0 = без лимита)
     search_budget_per_hour: int = 0  # поисков на весь бот за скользящий час, админы не в счёт (0 = выключено)
     new_users_per_day: int = 0     # новых людей в сутки при TG_OPEN=1, админы не в счёт (0 = выключено)
-    search_parallel_live: int = 6  # сайтов одного живого поиска одновременно
+    search_parallel_live: int = 12  # сайтов одного живого поиска одновременно
     search_parallel_bg: int = 2  # сайтов одного фонового/подписочного поиска одновременно
+    deep_reuse_complete: bool = True  # в углублённом поиске брать свежие полные (не partial) ответы из FreshCache
     max_parallel_searches: int = 2  # одновременных поисков во всём боте (телефоны одни на всех)
     bg_collect: bool = False       # фоновый сбор цен по популярным маршрутам
     bg_collect_interval_minutes: int = 20  # интервал между фоновыми поисками (мин)
@@ -631,8 +632,9 @@ def load_settings(path: Path | None = None) -> Settings:
         daily_search_limit=int(os.getenv("DAILY_SEARCH_LIMIT", "40")),
         search_budget_per_hour=search_budget_per_hour,
         new_users_per_day=new_users_per_day,
-        search_parallel_live=max(1, int(os.getenv("SEARCH_PARALLEL_LIVE", "6"))),
+        search_parallel_live=max(1, int(os.getenv("SEARCH_PARALLEL_LIVE", "12"))),
         search_parallel_bg=max(1, int(os.getenv("SEARCH_PARALLEL_BG", "2"))),
+        deep_reuse_complete=os.getenv("DEEP_REUSE_COMPLETE", "1").strip().lower() not in ("0", "false", "no", "off"),
         max_parallel_searches=max(1, int(os.getenv("MAX_PARALLEL_SEARCHES", "2"))),
         bg_collect=os.getenv("BG_COLLECT", "0") == "1",
         bg_collect_interval_minutes=int(os.getenv("BG_COLLECT_INTERVAL_MIN", "20")),

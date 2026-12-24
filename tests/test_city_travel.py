@@ -290,7 +290,7 @@ def test_city_travel_config_loading():
     assert site.stage == "live"
     assert site.source == "browser"
     assert site.parser == "city_travel"
-    assert site.phone == "galaxya12,huawei2"
+    assert site.phone == "auto"
     assert site.phone_wait_seconds == 25
     assert site.settle_ms == 15000
     assert site.phone_capture_json == []
