@@ -168,3 +168,33 @@ async def test_fetch_page_snapshot_any_respects_retry_deadline(monkeypatch):
             retry_deadline=time.monotonic() - 1.0,  # бюджет уже истёк
         )
     assert tried_devs == ["phone1"]
+
+
+def test_ttravel_results_pending_detects_spinner():
+    from avia.parsers.ttravel import parse_ttravel
+
+    snap_loading = Snapshot(url="https://t-travel.ru/", text="Москва – Стамбул Ищем лучшие предложения")
+    assert parse_ttravel.results_pending(snap_loading) is True
+    assert parse_ttravel.results_pending(Snapshot(url="https://t-travel.ru/", text="Билеты не найдены")) is False
+
+
+@pytest.mark.asyncio
+async def test_hedge_disabled_when_tight_fleet(monkeypatch):
+    """При нехватке телефонов (tight_fleet=True) хедж не запускается, чтобы не отнимать телефон у других сайтов."""
+    site = SiteConfig(name="ttravel", url_template="https://t.test", phone="auto")
+    settings = Settings(sites=[site], hedge=True, live_assignment=False)
+
+    hedge_called = []
+    monkeypatch.setattr("avia.hedge.hedge_risky", lambda *a, **kw: hedge_called.append(1) or True)
+    monkeypatch.setattr(pipeline, "phone_enabled", lambda s, sc: True)
+    monkeypatch.setattr(pipeline, "candidates", lambda s, sc, priority=0: ["p1", "p2"])
+
+    async def fake_from_browser(*args, **kwargs):
+        return [Offer(site="ttravel", price=5000)], "https://t.test", False
+
+    monkeypatch.setattr(pipeline, "_from_browser", fake_from_browser)
+    res = await pipeline._run_site(
+        site, Query("MOW", "LED", date(2027, 1, 25)), settings, priority=0, guard=SearchGuard(), tight_fleet=True
+    )
+    assert res.ok and hedge_called == []
+

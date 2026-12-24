@@ -928,7 +928,7 @@ async def _from_browser(
                     t_last_improve=cur_stats.get("t_last_improve"),
                     role=role,
                 )
-                if pool_guard is None and remaining_cands and _can_retry_on_phone(
+                if pool_guard is None and remaining_cands and (priority > 0 or attempt_tracker[0] < 2) and _can_retry_on_phone(
                     priority,
                     cur_stats,
                     wait_seconds,
@@ -1034,7 +1034,7 @@ async def _from_browser(
                     t_last_improve=cur_stats.get("t_last_improve"),
                     role=role,
                 )
-                if pool_guard is None and remaining_cands and _can_retry_on_phone(
+                if pool_guard is None and remaining_cands and (priority > 0 or attempt_tracker[0] < 2) and _can_retry_on_phone(
                     priority,
                     cur_stats,
                     wait_seconds,
@@ -1202,6 +1202,7 @@ async def _run_site(
         enable_hedge = (
             priority == 0
             and not deep
+            and not tight_fleet
             and getattr(settings, "hedge", True)
             and phone_enabled(settings, site)
             and exclude is None
@@ -1345,6 +1346,8 @@ async def _run_site(
                             if primary_task.exception() is not None:
                                 raise primary_task.exception()
                             raise other_exc
+            except ParserEmptyError:
+                raise
             except Exception as e:
                 log.warning("Сбой в логике хеджей для %s: %s, откат на обычный запуск", site.name, e)
         try:
