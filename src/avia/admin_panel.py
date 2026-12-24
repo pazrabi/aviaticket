@@ -105,7 +105,9 @@ def make_home_keyboard(*, billing_enabled: bool = False) -> dict[str, Any]:
     return {"inline_keyboard": rows}
 
 
-def make_section_keyboard(section: str, period: str = "24h") -> dict[str, Any]:
+def make_section_keyboard(
+    section: str, period: str = "24h", *, b2b_enabled: bool = False
+) -> dict[str, Any]:
     """Inline-кнопки внутри раздела."""
     if section in ("ph", "phones"):
         return {
@@ -174,16 +176,16 @@ def make_section_keyboard(section: str, period: str = "24h") -> dict[str, Any]:
             ]
         }
     if section == "stars":
-        return {
-            "inline_keyboard": [
-                [{"text": "🎁 Выдать Plus", "callback_data": "adm:grant"}],
-                [{"text": "📋 Лист ожидания B2B", "callback_data": "adm:waitlist"}],
-                [
-                    {"text": "◀ Назад", "callback_data": "adm:home"},
-                    {"text": "🔄 Обновить", "callback_data": "adm:stars"},
-                ],
-            ]
-        }
+        rows: list[list[dict[str, str]]] = [
+            [{"text": "🎁 Выдать Plus", "callback_data": "adm:grant"}],
+        ]
+        if b2b_enabled:
+            rows.append([{"text": "📋 Лист ожидания B2B", "callback_data": "adm:waitlist"}])
+        rows.append([
+            {"text": "◀ Назад", "callback_data": "adm:home"},
+            {"text": "🔄 Обновить", "callback_data": "adm:stars"},
+        ])
+        return {"inline_keyboard": rows}
     if section == "waitlist":
         return {
             "inline_keyboard": [

@@ -2127,6 +2127,7 @@ class BillingStore:
             "checks_day": checks_day, "cap_day": cap_day, "load_pct": round(load_pct),
             "uniq_routes": uniq_routes, "dedup_pct": round(dedup_pct), "ff_pct": round(ff_pct),
             "gate_closed": gate_closed, "wl_cnt": wl_cnt,
+            "b2b_enabled": self.b2b_enabled(),
         }
 
 
@@ -2316,6 +2317,20 @@ def format_stars_admin(s: dict[str, Any]) -> str:
     gate = "ЗАКРЫТ (стоп-кран)" if s.get("gate_closed") else "открыт"
     srv_bar = _progress_bar(s.get("srv_pct", 0))
     ph_bar = _progress_bar(s.get("ph_pct", 0))
+    show_b2b = bool(
+        s.get("b2b_enabled")
+        or s.get("b2bs_active")
+        or s.get("b2bp_active")
+        or s.get("b2bs_stars")
+        or s.get("b2bp_stars")
+    )
+    b2b_plan_lines = (
+        f"\n• B2B Старт: {s['b2bs_active']} акт. ({s['b2bs_stars']} ⭐)\n"
+        f"• B2B Про: {s['b2bp_active']} / {s['b2bp_cap']} акт. ({s['b2bp_stars']} ⭐)"
+        if show_b2b
+        else ""
+    )
+    b2b_gate_line = f"\n• Стоп-кран B2B Про: <b>{gate}</b>" if show_b2b else ""
     return (
         "💰 <b>Звёзды и тарифы</b>\n\n"
         "Выручка:\n"
@@ -2327,9 +2342,8 @@ def format_stars_admin(s: dict[str, Any]) -> str:
         f"• Plus активных: <b>{s.get('plus_active', 0)}</b>\n"
         f"  — 7 дн.: {s.get('plus_7_cnt', 0)} ({s.get('plus_7_stars', 0)} ⭐)\n"
         f"  — 30 дн.: {s.get('plus_30_cnt', 0)} ({s.get('plus_30_stars', 0)} ⭐)\n"
-        f"  — 90 дн.: {s.get('plus_90_cnt', 0)} ({s.get('plus_90_stars', 0)} ⭐)\n"
-        f"• B2B Старт: {s['b2bs_active']} акт. ({s['b2bs_stars']} ⭐)\n"
-        f"• B2B Про: {s['b2bp_active']} / {s['b2bp_cap']} акт. ({s['b2bp_stars']} ⭐)\n\n"
+        f"  — 90 дн.: {s.get('plus_90_cnt', 0)} ({s.get('plus_90_stars', 0)} ⭐)"
+        f"{b2b_plan_lines}\n\n"
         "Баланс (оценка по $0.013/⭐):\n"
         f"• Доступно к выводу (&gt;21 дн.): <b>{s['avail_stars']} ⭐</b> (${s['avail_usd']:.2f})\n"
         f"• В холде (≤21 дн.): <b>{s['hold_stars']} ⭐</b> (${s['hold_usd']:.2f})\n"
@@ -2340,8 +2354,8 @@ def format_stars_admin(s: dict[str, Any]) -> str:
         "Нагрузка планировщика:\n"
         f"• Проверок/сут: <b>{s['checks_day']} / {s['cap_day']}</b> ({s['load_pct']}%)\n"
         f"• Уникальных маршрутов: {s['uniq_routes']} (совпадений: {s['dedup_pct']}%)\n"
-        f"• Доля flight_filter: {s['ff_pct']}%\n"
-        f"• Стоп-кран B2B Про: <b>{gate}</b>"
+        f"• Доля flight_filter: {s['ff_pct']}%"
+        f"{b2b_gate_line}"
     )
 
 

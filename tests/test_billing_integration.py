@@ -172,6 +172,9 @@ async def test_commands_and_admin_stars_panel(tmp_path):
     await fb_off.handle({"chat": {"id": 10, "type": "private"}, "from": {"id": 10}, "text": "/terms"})
     assert "B2B" not in [p["text"] for m, p in fb_off.calls if m == "sendMessage"][-1]
     assert "/b2b" not in [p["text"] for m, p in fb_off.calls if m == "sendMessage"][-1]
+    stars_text_off, stars_kb_off = await fb_off._render_admin_panel("stars")
+    assert "B2B" not in stars_text_off
+    assert "adm:waitlist" not in str(stars_kb_off)
 
     fb = FakeBot(_make_settings(tmp_path, billing_enabled=True, billing_b2b_enabled=True))
     await fb.handle({"chat": {"id": 10, "type": "private"}, "from": {"id": 10}, "text": "/paysupport"})

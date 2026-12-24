@@ -1966,7 +1966,11 @@ class Bot:
             )
 
         period = param or "24h"
-        keyboard = admin_panel.make_section_keyboard(section, period=period)
+        keyboard = admin_panel.make_section_keyboard(
+            section,
+            period=period,
+            b2b_enabled=bool(self.billing is not None and self.billing.b2b_enabled()),
+        )
         try:
             if section == "over":
                 ctx = await asyncio.to_thread(self._collect_overview_data)
