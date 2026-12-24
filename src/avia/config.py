@@ -179,6 +179,9 @@ class Settings:
     sites: list[SiteConfig]
     tp_token: str = ""            # Travelpayouts API token
     tp_marker: str = ""           # партнёрский marker для ссылок
+    serpapi_key: str = ""         # SerpApi key для Google Flights (source: api)
+    serpapi_intl_only: bool = True  # запрашивать Google Flights только на зарубежных маршрутах
+    serpapi_live_only: bool = True  # не расходовать лимит SerpApi на фон и подписки
     droidhub_url: str = ""        # адрес сервиса droidhub (HTTP API)
     droidhub_token: str = ""      # токен авторизации droidhub
     droidhub_devices: list[str] = field(default_factory=list)  # пул телефонов droidhub
@@ -590,6 +593,9 @@ def load_settings(path: Path | None = None) -> Settings:
         sites=sites,
         tp_token=os.getenv("TP_TOKEN", ""),
         tp_marker=os.getenv("TP_MARKER", ""),
+        serpapi_key=os.getenv("SERPAPI_KEY", "").strip(),
+        serpapi_intl_only=os.getenv("SERPAPI_INTL_ONLY", "1").strip().lower() not in ("0", "false", "no", "off"),
+        serpapi_live_only=os.getenv("SERPAPI_LIVE_ONLY", "1").strip().lower() not in ("0", "false", "no", "off"),
         droidhub_url=os.getenv("DROIDHUB_URL", ""),
         droidhub_uds=os.getenv("DROIDHUB_UDS", "").strip(),
         droidhub_token=os.getenv("DROIDHUB_TOKEN", ""),
