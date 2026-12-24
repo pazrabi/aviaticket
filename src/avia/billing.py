@@ -2132,8 +2132,14 @@ class BillingStore:
 
 # --- Тексты экранов, оферты и поддержки (из docs/monetization/copy-and-legal.md) ---
 
-def paysupport_text(user_id: int, support_contact: str = "") -> str:
+def paysupport_text(user_id: int, support_contact: str = "", *, include_b2b: bool = False) -> str:
     contact = escape(support_contact.strip()) if support_contact.strip() else "владельцу бота"
+    b2b_line = (
+        "\n• Подписку <b>B2B</b> можно отменить в любой момент в /b2b — следующее списание не произойдёт, "
+        "доступ сохранится до конца оплаченного периода."
+        if include_b2b
+        else ""
+    )
     return (
         "<b>Поддержка оплат · Aviaticket</b>\n\n"
         "Оплата в боте проходит через <b>Telegram Stars (⭐)</b>.\n\n"
@@ -2143,14 +2149,19 @@ def paysupport_text(user_id: int, support_contact: str = "") -> str:
         "ID оплаты и суть вопроса.\n\n"
         "<b>Коротко о возвратах:</b>\n"
         "• <b>Aviaticket Plus</b> — разовый доступ на 7 / 30 / 90 дней без автосписаний.\n"
-        "• Если произошёл технический сбой или доступ не активировался — напишите в поддержку с ID оплаты, разберём вручную.\n"
-        "• Подписку <b>B2B</b> можно отменить в любой момент в /b2b — следующее списание не произойдёт, "
-        "доступ сохранится до конца оплаченного периода.\n\n"
+        "• Если произошёл технический сбой или доступ не активировался — напишите в поддержку с ID оплаты, разберём вручную."
+        f"{b2b_line}\n\n"
         "Условия сервиса: /terms"
     )
 
 
-def terms_text() -> str:
+def terms_text(*, include_b2b: bool = False) -> str:
+    b2b_line = (
+        "\n• <b>B2B Старт / Про</b> — подписка на 30 дней с автоматическим продлением через Telegram Stars "
+        "до отмены пользователем в /b2b."
+        if include_b2b
+        else ""
+    )
     return (
         "<b>Условия использования и оплаты · Aviaticket</b>\n\n"
         "<b>1. Что это за сервис</b>\n"
@@ -2167,9 +2178,8 @@ def terms_text() -> str:
         "• <b>Aviaticket Plus (7 / 30 / 90 дней)</b> — разовый платный доступ на выбранный срок без автопродления. "
         "При повторной покупке срок суммируется. Открывает подбор без счётчика (до 50 быстрых и 15 глубоких поисков в день), "
         "до 5 отслеживаний с закреплением конкретного рейса и приоритетными проверками (30–60 мин), "
-        "полную аналитику за 30 дней с прогнозом «брать/ждать», а также до 3 общих отслеживаний в беседе и выбор порога 3 / 5 / 10%.\n"
-        "• <b>B2B Старт / Про</b> — подписка на 30 дней с автоматическим продлением через Telegram Stars "
-        "до отмены пользователем в /b2b.\n\n"
+        "полную аналитику за 30 дней с прогнозом «брать/ждать», а также до 3 общих отслеживаний в беседе и выбор порога 3 / 5 / 10%."
+        f"{b2b_line}\n\n"
         "<b>4. Возвраты</b>\n"
         "Обращения по возвратам рассматриваются индивидуально через /paysupport.\n\n"
         "<b>5. Изменения условий и лимитов</b>\n"
@@ -2776,10 +2786,10 @@ class BillingService:
             return
         if cmd == "/paysupport":
             contact = getattr(self.bot.s, "billing_support_contact", "") or ""
-            await self.bot.send(chat_id, paysupport_text(uid, contact))
+            await self.bot.send(chat_id, paysupport_text(uid, contact, include_b2b=self.store.b2b_enabled()))
             return
         if cmd == "/terms":
-            await self.bot.send(chat_id, terms_text())
+            await self.bot.send(chat_id, terms_text(include_b2b=self.store.b2b_enabled()))
             return
         if cmd == "/b2b":
             await self._show_b2b(chat_id, uid)
@@ -3178,7 +3188,7 @@ class BillingService:
                 _btn("🎫 90 дней — 350 ⭐", "pay:buy:plus_90d", "primary"),
             ],
         ]
-        if self.store.b2b_enabled() or b2b is not None or is_admin:
+        if self.store.b2b_enabled() or b2b is not None:
             label = "🏢 Кабинет B2B" if b2b is not None else "🏢 B2B для туров и каналов"
             rows.append([_btn(label, "pay:b2b:info", "primary")])
         rows.append([_btn("ℹ️ Условия", "pay:terms"), _btn("✉️ Поддержка", "pay:support")])
@@ -3405,7 +3415,7 @@ class BillingService:
                 rows = [[_btn("ℹ️ Условия", "pay:terms"), _btn("‹ К подпискам", "pay:menu")]] if chat_id > 0 else None
                 await self._reply(
                     chat_id,
-                    paysupport_text(uid, contact),
+                    paysupport_text(uid, contact, include_b2b=self.store.b2b_enabled()),
                     reply_markup={"inline_keyboard": rows} if rows else None,
                     edit_mid=edit_mid,
                 )
@@ -3464,7 +3474,7 @@ class BillingService:
                 rows = [[_btn("✉️ Поддержка", "pay:support"), _btn("‹ К подпискам", "pay:menu")]] if chat_id > 0 else None
                 await self._reply(
                     chat_id,
-                    terms_text(),
+                    terms_text(include_b2b=self.store.b2b_enabled()),
                     reply_markup={"inline_keyboard": rows} if rows else None,
                     edit_mid=edit_mid,
                 )

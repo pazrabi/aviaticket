@@ -166,6 +166,12 @@ async def test_commands_and_admin_stars_panel(tmp_path):
     fb_off = FakeBot(_make_settings(tmp_path / "b2b_off", billing_enabled=True, billing_b2b_enabled=False))
     await fb_off.handle({"chat": {"id": 10, "type": "private"}, "from": {"id": 10}, "text": "/b2b"})
     assert "закрытом доступе" in [p["text"] for m, p in fb_off.calls if m == "sendMessage"][-1]
+    await fb_off.handle({"chat": {"id": 10, "type": "private"}, "from": {"id": 10}, "text": "/paysupport"})
+    assert "B2B" not in [p["text"] for m, p in fb_off.calls if m == "sendMessage"][-1]
+    assert "/b2b" not in [p["text"] for m, p in fb_off.calls if m == "sendMessage"][-1]
+    await fb_off.handle({"chat": {"id": 10, "type": "private"}, "from": {"id": 10}, "text": "/terms"})
+    assert "B2B" not in [p["text"] for m, p in fb_off.calls if m == "sendMessage"][-1]
+    assert "/b2b" not in [p["text"] for m, p in fb_off.calls if m == "sendMessage"][-1]
 
     fb = FakeBot(_make_settings(tmp_path, billing_enabled=True, billing_b2b_enabled=True))
     await fb.handle({"chat": {"id": 10, "type": "private"}, "from": {"id": 10}, "text": "/paysupport"})
@@ -400,11 +406,11 @@ async def test_home_subscriptions_storefront_and_settings_hub(tmp_path):
     assert {"pay:buy:plus_7d", "pay:buy:plus_30d", "pay:buy:plus_90d"}.issubset(cbs)
     assert "pay:b2b:info" not in cbs
 
-    # Админу (999) кнопка B2B видна даже при BILLING_B2B_ENABLED=0.
+    # При BILLING_B2B_ENABLED=0 кнопка B2B скрыта в витрине Plus даже для админа (чтобы не захламлять экран).
     await fb.handle({"chat": {"id": 999, "type": "private"}, "from": {"id": 999}, "text": "/subscriptions"})
     admin_msg = [p for m, p in fb.calls if m == "sendMessage"][-1]
     admin_cbs = [b.get("callback_data") for r in admin_msg["reply_markup"]["inline_keyboard"] for b in r]
-    assert "pay:b2b:info" in admin_cbs
+    assert "pay:b2b:info" not in admin_cbs
 
     # 3. 1 клик на Plus 7 дней (75 ⭐) сразу открывает счёт XTR без выбора поездок.
     await fb.handle_callback({
