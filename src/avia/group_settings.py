@@ -156,7 +156,9 @@ def _budget(trip: GroupTrip, value: str) -> tuple[str, Rows]:
     return text, rows
 
 
-def settings_page(trip: GroupTrip, action: str = "settings", value: str = "") -> tuple[str, dict]:
+def settings_page(
+    trip: GroupTrip, action: str = "settings", value: str = "", *, min_pct: int | None = None
+) -> tuple[str, dict]:
     """Все действия в беседе обрабатываются только после проверки прав организатора."""
     sub = trip.sub
     q = sub.query()
@@ -190,6 +192,11 @@ def settings_page(trip: GroupTrip, action: str = "settings", value: str = "") ->
             mark = "✓ " if mode == sub.notification_mode else ""
             rows.append([btn(mark + label, f"grp:mode:{sub.id}:{mode}")])
         budget = "Изменить бюджет" if sub.threshold else "Задать бюджет"
+        if min_pct is not None:
+            rows.append([
+                btn(("✓ " if min_pct == p else "") + f"от {p}%", f"grp:pct:{sub.id}:{p}")
+                for p in (3, 5, 10)
+            ])
         rows.extend(
             [
                 [

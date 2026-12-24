@@ -127,6 +127,7 @@ class GroupStore:
         criteria: SearchCriteria,
         flight_filter: str,
         skip_id: int | None = None,
+        limit: int = GROUP_LIMIT,
     ) -> None:
         if baggage_mode not in {"any", "with", "without"}:
             raise ValueError("Выберите условие по багажу.")
@@ -142,8 +143,13 @@ class GroupStore:
                 and sub.flight_filter == flight_filter
             ):
                 raise ValueError("Эта поездка уже отслеживается. Откройте «Все поездки».")
-        if skip_id is None and len(rows) >= GROUP_LIMIT:
-            raise ValueError("В беседе уже есть 3 поездки. Завершите одну, чтобы добавить новую.")
+        if skip_id is None and len(rows) >= limit:
+            if limit == GROUP_LIMIT:
+                raise ValueError("В беседе уже есть 3 поездки. Завершите одну, чтобы добавить новую.")
+            word = "поездка" if limit % 10 == 1 and limit % 100 != 11 else (
+                "поездки" if limit % 10 in (2, 3, 4) and limit % 100 not in (12, 13, 14) else "поездок"
+            )
+            raise ValueError(f"В беседе уже есть {limit} {word}. Завершите одну или включите Trip Pass.")
 
     def create(
         self,
@@ -156,6 +162,8 @@ class GroupStore:
         flight_filter: str,
         offer: Offer,
         now: float,
+        *,
+        limit: int = GROUP_LIMIT,
     ) -> GroupTrip:
         if chat_id >= 0 or thread_id < 0 or owner_id <= 0:
             raise ValueError("Выберите беседу для отслеживания.")
@@ -170,7 +178,9 @@ class GroupStore:
         ):
             raise ValueError("Проверьте маршрут, даты и число пассажиров.")
         with self._transaction() as db:
-            self._check_unique(db, chat_id, thread_id, query, baggage_mode, criteria, flight_filter)
+            self._check_unique(
+                db, chat_id, thread_id, query, baggage_mode, criteria, flight_filter, limit=limit
+            )
             sub_id = db.execute(
                 """INSERT INTO subscriptions (chat_id, origin, destination, depart, return_date, adults,
                        baggage_mode, criteria, created_at, notification_mode, flight_filter)

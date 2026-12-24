@@ -57,6 +57,25 @@ class GroupRouter(GroupDelivery):
         self.bot.handle = self.message
         self.bot.handle_callback = self.callback
         self.bot._scheduler_notify = self
+        service = getattr(self.bot, "billing_service", None)
+        if service is not None:
+            service.on_group_paid = self._refresh_paid_card
+
+    async def _refresh_paid_card(self, sub_id: int) -> None:
+        trip = self.store.get(sub_id)
+        if trip is not None:
+            async with self.lock(trip.sub.chat_id):
+                await self.publish(trip)
+
+    async def chat_member(self, event: dict) -> None:
+        """Мгновенное снятие поездок, если бота удалили из беседы."""
+        chat = event.get("chat") or {}
+        if chat.get("type") not in GROUPS or chat.get("id", 0) >= 0:
+            return
+        new_status = (event.get("new_chat_member") or {}).get("status", "")
+        if new_status in ("left", "kicked"):
+            async with self.lock(chat["id"]):
+                self.store.remove_chat(chat["id"])
 
     async def __call__(self, chat_id: int, text: str, reply_markup: dict | None) -> None:
         await self.private_notify(chat_id, text, reply_markup)
@@ -116,9 +135,12 @@ class GroupRouter(GroupDelivery):
         target = _target(msg)
         try:
             if msg.get("migrate_to_chat_id") or msg.get("migrate_from_chat_id"):
-                self.store.migrate(
-                    msg.get("migrate_from_chat_id", chat["id"]), msg.get("migrate_to_chat_id", chat["id"])
-                )
+                old_id = msg.get("migrate_from_chat_id", chat["id"])
+                new_id = msg.get("migrate_to_chat_id", chat["id"])
+                self.store.migrate(old_id, new_id)
+                billing = getattr(self.bot, "billing", None)
+                if billing is not None:
+                    billing.migrate_chat(old_id, new_id)
                 return
             left = msg.get("left_chat_member") or {}
             if left.get("is_bot") and left.get("id") == (await self._me())["id"]:
@@ -203,6 +225,13 @@ class GroupRouter(GroupDelivery):
         data = cq.get("data") or ""
         user = cq.get("from") or {}
         group = chat.get("type") in GROUPS
+        billing_service = getattr(self.bot, "billing_service", None)
+        if billing_service is not None and data.startswith(("pay:", "b2b:")):
+            if group and chat.get("id", 0) >= 0:
+                return
+            if data != "pay:terms" and not self._allowed(user):
+                return await self._answer(cq, "Нет доступа.")
+            return await billing_service.handle_callback(cq)
         if not group and not data.startswith("share:"):
             return await self.private_callback(cq)
         if group and (not data.startswith("grp:") or chat.get("id", 0) >= 0):
@@ -243,7 +272,28 @@ class GroupRouter(GroupDelivery):
                     await self._answer(
                         cq, "Готово! Нажмите ещё раз, чтобы снять отметку." if bought else "Отметка снята."
                     )
-                    return await self.publish(self._owned(target, sid))
+                    updated = self._owned(target, sid)
+                    await self.publish(updated)
+                    if bought and getattr(self.bot, "billing", None) is not None and len(updated.buyers) >= updated.sub.adults:
+                        from .billing import all_bought_prompt_text
+
+                        await self.send(
+                            target,
+                            all_bought_prompt_text(
+                                f"{route(updated.sub.query())} · {dates(updated.sub.query())}",
+                                len(updated.buyers),
+                                updated.sub.adults,
+                            ),
+                            {
+                                "inline_keyboard": [
+                                    [
+                                        btn("✅ Да, остановить", f"grp:confirmstop:{sid}", "danger"),
+                                        btn("Продолжить следить", f"grp:close:{sid}"),
+                                    ]
+                                ]
+                            },
+                        )
+                    return
                 if action in ("ticket", "chart", "show"):
                     if (
                         action == "ticket"
@@ -311,6 +361,14 @@ class GroupRouter(GroupDelivery):
             del self.invites.items[key]
             await self._answer(cq)
             return await self.send(target, "Публикация отменена.", mid=mid)
+        limit_kw = {}
+        billing = getattr(self.bot, "billing", None)
+        if billing is not None:
+            active_in_chat = [t.sub.id for t in self.store.list_active(target[0], target[1])]
+            # Собираем также активные поездки в других темах беседы.
+            if target[1]:
+                active_in_chat = list({*active_in_chat, *(t.sub.id for t in self.store.list_active(target[0], 0))})
+            limit_kw["limit"] = billing.group_limit_for_chat(target[0], active_in_chat)
         trip = self.store.create(
             *target,
             uid,
@@ -320,6 +378,7 @@ class GroupRouter(GroupDelivery):
             invite.flight,
             invite.offer,
             invite.observed,
+            **limit_kw,
         )
         del self.invites.items[key]
         await self._answer(cq)
@@ -359,9 +418,14 @@ class GroupRouter(GroupDelivery):
             for msg_id in {mid, trip.message_id} - {None}:
                 await self.send(target, "Отслеживание поездки завершено.", mid=msg_id)
             return
-        if action in ("mode", "limit", "change"):
+        if action in ("mode", "limit", "change", "pct"):
             mode, budget = sub.notification_mode, sub.threshold
-            if action == "change":
+            if action == "pct":
+                billing = getattr(self.bot, "billing", None)
+                if billing is None or value not in ("3", "5", "10"):
+                    raise ValueError("Выберите порог: 3%, 5% или 10%.")
+                billing.set_alert_min_pct(sub.id, int(value))
+            elif action == "change":
                 self.store.update_filters(sub.id, *changed_filters(trip, value))
             else:
                 if action == "limit":
@@ -379,7 +443,13 @@ class GroupRouter(GroupDelivery):
             await self.publish(trip)
         else:
             await self._answer(cq)
-        page = settings_page(trip, action, value)
+        min_pct = None
+        billing = getattr(self.bot, "billing", None)
+        if billing is not None:
+            tier = billing.effective_for_sub(trip.sub.id, trip.sub.chat_id, owner_id=trip.owner_id)
+            if tier.allow_price_changes_mode:
+                min_pct = billing.alert_min_pct_for_sub(trip.sub.id)
+        page = settings_page(trip, action, value, min_pct=min_pct)
         await self.send(target, *page, mid=None if mid == trip.message_id else mid)
 
     async def _refresh(self, cq: dict, trip: GroupTrip):

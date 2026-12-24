@@ -51,7 +51,8 @@ def test_four_files_into_one_all_rows_in_place(state):
     path = statedb.ensure_single_db(state)
 
     assert path == state / "avia.sqlite"
-    assert set(user_tables(path)) == set(before) | KT4_TABLES
+    billing_tables = {"payment_orders", "entitlements", "daily_quotas", "b2b_waitlist", "billing_audit"}
+    assert set(user_tables(path)) == set(before) | KT4_TABLES | billing_tables
     for table, rows in before.items():
         assert len(rows) > 0, table
         assert table_rows(path, table) == rows, table  # счёт строк и строки целиком, по каждой таблице
@@ -171,7 +172,8 @@ def test_fresh_install_without_old_files(tmp_path, monkeypatch):
     monkeypatch.setenv("DB_SINGLE", "1")
     statedb.forget_ready()
     path = statedb.ensure_single_db(tmp_path / "new_state")
-    assert set(user_tables(path)) == KT4_TABLES
+    billing_tables = {"payment_orders", "entitlements", "daily_quotas", "b2b_waitlist", "billing_audit"}
+    assert set(user_tables(path)) == KT4_TABLES | billing_tables
 
 
 def test_name_collision_stops_migration(state):

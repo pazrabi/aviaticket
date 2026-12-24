@@ -1,0 +1,353 @@
+"""Интеграционные тесты биллинга с Bot, Dialog, Scheduler, GroupRouter и AdminPanel."""
+from __future__ import annotations
+
+import asyncio
+from datetime import date, timedelta
+import time
+
+import pytest
+
+from avia import admin_panel, billing, bot as bot_mod
+from avia.config import Settings
+from avia.criteria import SearchCriteria
+from avia.models import Offer, Query, SiteResult
+from avia.scheduler import Scheduler
+from avia.subscriptions import SubscriptionStore
+
+
+class FakeBot(bot_mod.Bot):
+    def __init__(self, settings: Settings):
+        super().__init__(settings)
+        self.calls: list[tuple[str, dict]] = []
+        self._msg_seq = 100
+
+    async def call(self, method: str, *, retries: int | None = None, files: dict | None = None, **params):
+        self.calls.append((method, dict(params)))
+        if method == "createInvoiceLink":
+            return f"https://t.me/$inv_{params['payload'].replace(':', '_')}"
+        if method == "sendMessage":
+            self._msg_seq += 1
+            return {"message_id": self._msg_seq}
+        if method == "editMessageText":
+            return {"message_id": params.get("message_id", 1)}
+        if method == "getMe":
+            return {"id": 999999, "username": "avia_test_bot", "can_join_groups": True}
+        if method == "getChatAdministrators":
+            return [{"user": {"id": 10}, "status": "creator"}]
+        if method in ("answerCallbackQuery", "answerPreCheckoutQuery", "refundStarPayment", "editUserStarSubscription"):
+            return True
+        return {}
+
+
+def _make_settings(tmp_path, *, billing_enabled: bool, billing_b2b_enabled: bool = False) -> Settings:
+    return Settings(
+        sites=[],
+        storage_dir=tmp_path / "state",
+        tg_token="test-token",
+        tg_open=True,
+        tg_allowed_ids={999},
+        cloud_cards=False,
+        billing_enabled=billing_enabled,
+        billing_b2b_enabled=billing_b2b_enabled,
+        billing_support_contact="@avia_support",
+        billing_free_subs=1,
+        billing_free_group_trips=1,
+        billing_free_daily_searches=15,
+        billing_free_daily_deep=1,
+    )
+
+
+def _offer(price: int = 10000, depart_hhmm: str = "10:00", arrive_hhmm: str = "12:30") -> Offer:
+    return Offer(
+        site="aviasales",
+        price=price,
+        currency="RUB",
+        airline="S7",
+        depart_time=depart_hhmm,
+        arrive_time=arrive_hhmm,
+        duration="2 ч 30 мин",
+        transfers=0,
+        flight_numbers=["S7 101"],
+        url="https://aviasales.ru/x",
+        url_is_direct=True,
+    )
+
+
+def test_billing_disabled_preserves_legacy(tmp_path):
+    fb = FakeBot(_make_settings(tmp_path, billing_enabled=False))
+    assert fb.billing is None and fb.billing_service is None
+    assert fb.dialog.billing is None
+    kb = admin_panel.make_home_keyboard(billing_enabled=False)
+    assert len(kb["inline_keyboard"]) == 5
+
+
+@pytest.mark.asyncio
+async def test_no_retry_methods_and_allowed_updates(tmp_path):
+    for m in ("answerPreCheckoutQuery", "refundStarPayment", "editUserStarSubscription"):
+        assert m in bot_mod.TG_NO_RETRY_METHODS
+
+    fb = FakeBot(_make_settings(tmp_path, billing_enabled=True))
+    seen_updates = []
+
+    async def fake_call(method: str, **params):
+        if method == "getUpdates":
+            seen_updates.append(params.get("allowed_updates"))
+            raise asyncio.CancelledError()
+        return {}
+
+    fb.call = fake_call  # type: ignore[method-assign]
+    with pytest.raises(asyncio.CancelledError):
+        await fb.run()
+    assert seen_updates == [["message", "callback_query", "pre_checkout_query", "my_chat_member"]]
+
+
+@pytest.mark.asyncio
+async def test_dialog_free_limit_grandfathering_and_draft_checkout(tmp_path):
+    fb = FakeBot(_make_settings(tmp_path, billing_enabled=True))
+    dep = date.today() + timedelta(days=20)
+    q1 = Query("MOW", "LED", dep, adults=1)
+    q2 = Query("MOW", "AER", dep + timedelta(days=1), adults=1)
+    q3 = Query("MOW", "KZN", dep + timedelta(days=2), adults=1)
+
+    # Существующие 2 подписки сохраняются (grandfathering), новая 3-я уходит на paywall Trip Pass.
+    fb.subs.create(10, q1, "any", SearchCriteria(), now=time.time())
+    fb.subs.create(10, q2, "any", SearchCriteria(), now=time.time())
+    snap = fb.store.put(10, q3, [SiteResult(site="aviasales", ok=True, offers=[_offer()])], "any", [_offer()])
+    replies = fb.dialog._on_track_callback(10, snap, selected=None)
+    assert len(fb.subs.list_active(10)) == 2  # старые не тронуты
+    assert "Лимит бесплатного тарифа" in replies[0].text
+    pay_btn = replies[0].keyboard[0][0]
+    assert pay_btn[1].startswith("pay:ord:")
+    oid = int(pay_btn[1].split(":")[2])
+
+    # Клик на pay:ord:<oid> создаёт invoiceLink XTR.
+    await fb.handle_callback({
+        "id": "cq1",
+        "from": {"id": 10, "first_name": "Иван"},
+        "message": {"chat": {"id": 10, "type": "private"}, "message_id": 1},
+        "data": f"pay:ord:{oid}",
+    })
+    inv_calls = [p for m, p in fb.calls if m == "createInvoiceLink"]
+    assert len(inv_calls) == 1 and inv_calls[0]["currency"] == "XTR" and inv_calls[0]["provider_token"] == ""
+
+    # pre_checkout_query → ok=True.
+    await fb.billing_service.handle_pre_checkout({
+        "id": "pcq1",
+        "from": {"id": 10},
+        "currency": "XTR",
+        "total_amount": 100,
+        "invoice_payload": f"ord:{oid}",
+    })
+    pcq_calls = [p for m, p in fb.calls if m == "answerPreCheckoutQuery"]
+    assert pcq_calls[-1]["ok"] is True
+
+    # successful_payment создаёт 3-ю подписку из черновика и активирует Trip Pass!
+    await fb.handle({
+        "chat": {"id": 10, "type": "private"},
+        "from": {"id": 10, "first_name": "Иван"},
+        "successful_payment": {
+            "currency": "XTR",
+            "total_amount": 100,
+            "invoice_payload": f"ord:{oid}",
+            "telegram_payment_charge_id": "chg_draft_1",
+        },
+    })
+    active = fb.subs.list_active(10)
+    assert len(active) == 3
+    new_sub = next(s for s in active if s.destination == "KZN")
+    assert fb.billing.effective_for_sub(new_sub.id, 10).name == "trip_solo"
+
+
+@pytest.mark.asyncio
+async def test_commands_and_admin_stars_panel(tmp_path):
+    fb_off = FakeBot(_make_settings(tmp_path / "b2b_off", billing_enabled=True, billing_b2b_enabled=False))
+    await fb_off.handle({"chat": {"id": 10, "type": "private"}, "from": {"id": 10}, "text": "/b2b"})
+    assert "закрытом доступе" in [p["text"] for m, p in fb_off.calls if m == "sendMessage"][-1]
+
+    fb = FakeBot(_make_settings(tmp_path, billing_enabled=True, billing_b2b_enabled=True))
+    await fb.handle({"chat": {"id": 10, "type": "private"}, "from": {"id": 10}, "text": "/paysupport"})
+    await fb.handle({"chat": {"id": 10, "type": "private"}, "from": {"id": 10}, "text": "/terms"})
+    await fb.handle({"chat": {"id": 10, "type": "private"}, "from": {"id": 10}, "text": "/b2b"})
+    texts = [p["text"] for m, p in fb.calls if m == "sendMessage"]
+    assert any("@avia_support" in t for t in texts)
+    assert any("не продаёт авиабилеты" in t for t in texts)
+    assert any("1 000 ⭐" in t for t in texts)
+
+    # /grant только для админа.
+    await fb.handle({"chat": {"id": 10, "type": "private"}, "from": {"id": 10}, "text": "/grant 10 b2b_start 30"})
+    assert fb.billing.active_b2b_for_user(10) is None
+    await fb.handle({"chat": {"id": 999, "type": "private"}, "from": {"id": 999}, "text": "/grant 10 b2b_start 30"})
+    assert fb.billing.active_b2b_for_user(10).plan == "b2b_start"
+
+    # Интерактивная подпись бренда и экспорт CSV в /b2b.
+    await fb.handle_callback({
+        "id": "b_brand",
+        "from": {"id": 10},
+        "message": {"chat": {"id": 10, "type": "private"}, "message_id": 1},
+        "data": "b2b:brand",
+    })
+    await fb.handle({"chat": {"id": 10, "type": "private"}, "from": {"id": 10}, "text": "Клуб Алтай https://x.ru"})
+    assert fb.billing.active_b2b_for_user(10).branding_text == "Клуб Алтай"
+
+    fb.subs.create(10, Query("MOW", "AER", date.today() + timedelta(days=10)), "any", SearchCriteria(), now=time.time())
+    await fb.handle_callback({
+        "id": "b_csv",
+        "from": {"id": 10},
+        "message": {"chat": {"id": 10, "type": "private"}, "message_id": 1},
+        "data": "b2b:csv",
+    })
+    doc_calls = [p for m, p in fb.calls if m == "sendDocument"]
+    assert len(doc_calls) == 1 and doc_calls[0]["caption"].startswith("Экспорт")
+    csv_bytes, csv_cnt = fb.billing.export_b2b_csv(10, fb.subs, fb.cloud.groups.store)
+    assert csv_cnt == 1 and b"MOW,AER" in csv_bytes
+
+    # Админ-панель содержит кнопку «💰 Звёзды» и рендерит экран adm:stars.
+    home_kb = admin_panel.make_home_keyboard(billing_enabled=True)
+    assert any(b["callback_data"] == "adm:stars" for r in home_kb["inline_keyboard"] for b in r)
+    text, _ = await fb._render_admin_panel("stars")
+    assert "Звёзды и тарифы" in text and "B2B Старт: 1 акт." in text
+
+
+@pytest.mark.asyncio
+async def test_group_routing_badge_buy_all_and_my_chat_member(tmp_path):
+    fb = FakeBot(_make_settings(tmp_path, billing_enabled=True))
+    dep = date.today() + timedelta(days=15)
+    q = Query("MOW", "AER", dep, adults=1)
+    trip = fb.cloud.groups.store.create(-100777, 0, 10, q, "any", SearchCriteria(), "", _offer(9000), time.time())
+    await fb.cloud.groups.publish(trip)
+    free_card_calls = [p for m, p in fb.calls if m == "sendMessage" and p.get("chat_id") == -100777]
+    assert "pay:grp:" in str(free_card_calls[-1]["reply_markup"])
+
+    # Оплата из беседы через GroupRouter.
+    await fb.handle_callback({
+        "id": "g_pay",
+        "from": {"id": 10, "first_name": "Аня"},
+        "message": {"chat": {"id": -100777, "type": "supergroup"}, "message_id": 200},
+        "data": f"pay:grp:{trip.sub.id}",
+    })
+    inv = [p for m, p in fb.calls if m == "createInvoiceLink"][-1]
+    assert inv["total_amount"] if "total_amount" in inv else inv["prices"][0]["amount"] == 250
+
+    await fb.handle({
+        "chat": {"id": 10, "type": "private"},
+        "from": {"id": 10, "first_name": "Аня"},
+        "successful_payment": {
+            "currency": "XTR",
+            "total_amount": 250,
+            "invoice_payload": inv["payload"],
+            "telegram_payment_charge_id": "chg_grp_ok",
+        },
+    })
+    assert fb.billing.effective_for_sub(trip.sub.id, -100777).name == "trip_group"
+
+    # Все в сборе (adults=1) → предложение остановить проверки.
+    await fb.handle_callback({
+        "id": "g_buy",
+        "from": {"id": 10, "first_name": "Аня"},
+        "message": {"chat": {"id": -100777, "type": "supergroup"}, "message_id": 200},
+        "data": f"grp:buy:{trip.sub.id}",
+    })
+    sent_texts = [p["text"] for m, p in fb.calls if m == "sendMessage" and p.get("chat_id") == -100777]
+    assert any("Все билеты куплены" in t for t in sent_texts)
+
+    # Удаление бота через my_chat_member мгновенно деактивирует поездку.
+    await fb.cloud.groups.chat_member({
+        "chat": {"id": -100777, "type": "supergroup"},
+        "new_chat_member": {"status": "kicked"},
+    })
+    assert fb.cloud.groups.store.get(trip.sub.id) is None
+
+
+@pytest.mark.asyncio
+async def test_scheduler_tier_priority_and_anti_starvation(tmp_path):
+    subs = SubscriptionStore(tmp_path / "s.sqlite")
+    bstore = billing.BillingStore(tmp_path / "b.sqlite", settings=_make_settings(tmp_path, billing_enabled=True))
+    now = 1_800_000_000.0
+    today = date.today()
+
+    s_free = subs.create(1, Query("MOW", "LED", today + timedelta(days=5)), "any", SearchCriteria(), now=now)
+    s_paid = subs.create(2, Query("MOW", "AER", today + timedelta(days=40)), "any", SearchCriteria(), now=now)
+    s_b2b = subs.create(3, Query("MOW", "KZN", today + timedelta(days=60)), "any", SearchCriteria(), now=now)
+    bstore.grant_manual(999, 2, "trip_solo", target_sub_id=s_paid.id, now=now)
+    bstore.grant_manual(999, 3, "b2b_start", now=now)
+
+    order_seen: list[str] = []
+
+    async def fake_search(q: Query):
+        order_seen.append(q.destination)
+        return [SiteResult(site="aviasales", ok=True, offers=[_offer()])]
+
+    async def fake_notify(chat_id, text, markup):
+        pass
+
+    sched = Scheduler(
+        subs, fake_search, fake_notify,
+        clock=lambda: now + 100, today=lambda: today, max_groups_per_run=3, billing=bstore,
+    )
+    await sched.run_once()
+    assert order_seen == ["KZN", "AER", "LED"]
+
+    # Анти-голодание: Free-подписка, просроченная в 2+ раза (интервал 45 мин = 2700с), поднимается к tier 1
+    # и при более близком вылете идёт раньше свежей Trip Pass!
+    subs.mark_checked(s_free.id, now - 6000)
+    subs.mark_checked(s_paid.id, now - 3700)
+    subs.mark_checked(s_b2b.id, now - 3700)
+    order_seen.clear()
+    await sched.run_once()
+    assert order_seen[0] == "KZN"  # B2B всё ещё первый (tier 0)
+    assert order_seen[1] == "LED"  # просроченный Free поднялся к tier 1 и обогнал далёкий AER
+
+
+@pytest.mark.asyncio
+async def test_group_threshold_periodic_tasks_and_canvas_badge(tmp_path):
+    fb = FakeBot(_make_settings(tmp_path, billing_enabled=True))
+    now = time.time()
+    today = fb.dialog.today()
+
+    # 1. Групповая поездка с вылетом через 7 дней и 2 пассажирами → порог 5% и напоминание «кто не купил».
+    trip = fb.cloud.groups.store.create(
+        -100999, 0, 10, Query("MOW", "AER", today + timedelta(days=7), adults=2),
+        "any", SearchCriteria(), "", _offer(10000), now,
+    )
+    o_grp = fb.billing.create_order(10, "trip_group", target_sub_id=trip.sub.id, target_chat_id=-100999, now=now)
+    fb.billing.apply_successful_payment(
+        f"ord:{o_grp.id}", 10, "XTR", 250, "chg_per_1", now=now,
+        depart_ts=billing.depart_end_ts(trip.sub.depart),
+    )
+    await fb.handle_callback({
+        "id": "g_pct",
+        "from": {"id": 10, "first_name": "Иван"},
+        "message": {"chat": {"id": -100999, "type": "supergroup"}, "message_id": 250},
+        "data": f"grp:pct:{trip.sub.id}:5",
+    })
+    assert fb.billing.alert_min_pct_for_sub(trip.sub.id) == 5
+
+    # Падение 4% при пороге 5% не шлёт алерт.
+    alerted = await fb.cloud.groups.observe(
+        trip.sub, [SiteResult(site="aviasales", ok=True, offers=[_offer(9600)])], now - 5
+    )
+    assert alerted is False
+
+    # 2. Фоновая задача: напоминание о покупке + предложение возврата 24ч + предупреждение об окончании 90 дн.
+    far_sub = fb.subs.create(20, Query("MOW", "LED", today + timedelta(days=120)), "any", SearchCriteria(), now=now - 85 * 86400)
+    o_far = fb.billing.create_order(20, "trip_solo", target_sub_id=far_sub.id, now=now - 85 * 86400)
+    fb.billing.apply_successful_payment(
+        f"ord:{o_far.id}", 20, "XTR", 100, "chg_far_1", now=now - 85 * 86400,
+        depart_ts=billing.depart_end_ts(far_sub.depart),
+    )
+    sent1 = await fb.billing_service.run_periodic_tasks(now=now)
+    assert sent1["buyer_reminders"] == 1
+    assert sent1["expiry_warnings"] == 1
+    assert sent1["refund_offers"] == 1
+
+    # Повторный прогон сразу не дублирует ни одно из уведомлений.
+    sent2 = await fb.billing_service.run_periodic_tasks(now=now + 60)
+    assert sent2 == {"refund_offers": 0, "expiry_warnings": 0, "buyer_reminders": 0}
+
+    # 3. Бейдж на Pillow-карточке «За облаками» рендерится без ошибок.
+    from avia.clouds.canvas import Canvas
+
+    cv = Canvas(260, "sunset", "alert")
+    cv.badge("TRIP PASS · КЛУБ АЛТАЙ")
+    jpeg = cv.jpeg()
+    assert jpeg.startswith(b"\xff\xd8") and len(jpeg) > 1000

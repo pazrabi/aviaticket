@@ -77,6 +77,14 @@ from .tp_recent import PREVIEW_AGE
 from .sub_prefilter import SubPrefilter
 from .sub_prefilter import missing_token as sub_prefilter_missing_token
 from .sub_prefilter import prefilter_enabled as sub_prefilter_enabled
+from .billing import (
+    BILLING_COMMANDS,
+    BILLING_PREFIXES,
+    DAY_SECONDS,
+    BillingService,
+    BillingStore,
+    poll_interval_for_tier,
+)
 from .users import UserStore
 
 log = logging.getLogger("avia.bot")
@@ -84,8 +92,13 @@ API = "https://api.telegram.org/bot{token}/{method}"
 # 429 от Telegram: повторяем после retry_after, но не дольше минуты на попытку и не больше 3 раз
 TG_MAX_RETRIES = 3
 TG_MAX_RETRY_AFTER = 60.0
-# ответ на нажатие кнопки не повторяем: пауза задержала бы само действие, а старый запрос Telegram всё равно отвергнет
-TG_NO_RETRY_METHODS = frozenset({"answerCallbackQuery"})
+# ответ на нажатие кнопки и денежные вызовы Stars не повторяем вслепую
+TG_NO_RETRY_METHODS = frozenset({
+    "answerCallbackQuery",
+    "answerPreCheckoutQuery",
+    "refundStarPayment",
+    "editUserStarSubscription",
+})
 
 
 def _retry_after(data: dict) -> float | None:
@@ -323,6 +336,11 @@ class Bot:
         self._new_day_start: float | None = None  # местные сутки счётчика новых людей (NEW_USERS_PER_DAY)
         self._new_day_count: int = 0  # новых людей за эти сутки
         self.users = UserStore(db_path(settings.storage_dir, "users"))
+        self.billing: BillingStore | None = None
+        self.billing_service: BillingService | None = None
+        if getattr(settings, "billing_enabled", False):
+            self.billing = BillingStore(db_path(settings.storage_dir, "users"), settings=settings)
+            self.billing_service = BillingService(self, self.billing)
         self.cloud = CloudUI(self)
         self._icon_ids = icon_ids(settings.cloud_icon_ids) if settings.cloud_cards else {}
         self._icons_retry_at = 0.0
@@ -369,10 +387,10 @@ class Bot:
             self.subs = SubscriptionStore(db_path(settings.storage_dir, "subscriptions"))
             if store is None and db_single_enabled():
                 self.chat_state, self.store, sessions = open_chat_state(settings.storage_dir, self._save_chat_state)
-                self.dialog = Dialog(sessions=sessions, store=self.store, subs=self.subs)
+                self.dialog = Dialog(sessions=sessions, store=self.store, subs=self.subs, billing=self.billing)
             else:
                 self.store = store if store is not None else ResultStore()
-                self.dialog = Dialog(store=self.store, subs=self.subs)
+                self.dialog = Dialog(store=self.store, subs=self.subs, billing=self.billing)
         self.deep_cache = DeepCache(ttl_seconds=getattr(settings, "deep_cache_ttl_seconds", 900))
         try:
             self.fresh_cache = FreshCache()
@@ -687,6 +705,11 @@ class Bot:
         if session is not None and session.step == Step.SEARCHING:
             session.step = Step.DONE
 
+    def _daily_search_limit(self, chat_id: int) -> int:
+        if self.billing is not None:
+            return self.billing.effective_for_user(chat_id).daily_search_limit
+        return self.s.daily_search_limit
+
     def _try_charge_search(self, chat_id: int) -> tuple[bool, float | None]:
         """Списывает суточную попытку поиска: (можно искать, момент списания).
 
@@ -695,7 +718,7 @@ class Bot:
         """
         if chat_id in self.s.tg_allowed_ids:
             return True, None
-        charged_at = self.users.charge_search(chat_id, self.s.daily_search_limit)
+        charged_at = self.users.charge_search(chat_id, self._daily_search_limit(chat_id))
         return charged_at is not None, charged_at
 
     def _refund_search(self, chat_id: int, charged_at: float) -> None:
@@ -739,7 +762,7 @@ class Bot:
             self._leave_searching(chat_id)
             await self.send(
                 chat_id,
-                f"😴 На сегодня лимит поисков исчерпан ({self.s.daily_search_limit}). Завтра можно снова, "
+                f"😴 На сегодня лимит поисков исчерпан ({self._daily_search_limit(chat_id)}). Завтра можно снова, "
                 "отслеживания продолжают работать.",
             )
             return
@@ -1199,12 +1222,33 @@ class Bot:
             await self._refuse_over_budget(chat_id, budget_wait)
             return
 
-        # 4. Проверяем и списываем дневной лимит поиска
+        # 4. Проверяем и списываем дневной лимит поиска (и глубокого поиска при биллинге)
+        if self.billing is not None:
+            tier = self.billing.effective_for_user(chat_id)
+            if not self.billing.consume_deep_search(chat_id, tier.daily_deep_limit):
+                rows = []
+                if self.subs is not None:
+                    active_subs = self.subs.list_active(chat_id)
+                    if active_subs:
+                        rows.append([{"text": "✨ Trip Pass · 100 ⭐", "callback_data": f"pay:sub:{active_subs[0].id}", "style": "success"}])
+                if self.billing.b2b_enabled():
+                    rows.append([{"text": "🏢 Тарифы B2B", "callback_data": "pay:b2b:info"}])
+                await self.send(
+                    chat_id,
+                    "<b>Глубокий поиск на сегодня уже использован</b>\n\n"
+                    "Бесплатно доступен 1 полный прогон в сутки (остальные поиски работают "
+                    "в обычном быстром режиме).\n\n"
+                    "Чтобы получить <b>+5 глубоких поисков</b> и приоритет проверок — "
+                    "подключите Trip Pass на отслеживаемую поездку.",
+                    reply_markup={"inline_keyboard": rows} if rows else None,
+                )
+                return
+
         within_limit, charged_at = self._try_charge_search(chat_id)
         if not within_limit:
             await self.send(
                 chat_id,
-                f"😴 На сегодня лимит поисков исчерпан ({self.s.daily_search_limit}). Завтра можно снова, "
+                f"😴 На сегодня лимит поисков исчерпан ({self._daily_search_limit(chat_id)}). Завтра можно снова, "
                 "отслеживания продолжают работать.",
             )
             return
@@ -1460,13 +1504,23 @@ class Bot:
 
     async def handle(self, msg: dict):
         chat_id = msg["chat"]["id"]
+        if msg.get("successful_payment") and self.billing_service is not None:
+            await self.billing_service.handle_successful_payment(msg)
+            return
+        text = (msg.get("text") or "").strip()
+        cmd = text.split()[0].split("@")[0] if text else ""
+        if cmd in BILLING_COMMANDS and self.billing_service is not None:
+            await self.billing_service.handle_command(chat_id, msg.get("from", {}), cmd, text)
+            return
+        if self.billing_service is not None and await self.billing_service.handle_pending_text(
+            chat_id, msg.get("from", {}), text
+        ):
+            return
         if await self._new_person_over_limit(msg.get("from", {}), msg.get("chat")):
             await self.send(chat_id, NEW_PEOPLE_FULL_TEXT)
             return
         if not self._admit(msg.get("from", {}), msg.get("chat")):
             return
-        text = (msg.get("text") or "").strip()
-        cmd = text.split()[0].split("@")[0] if text else ""
         if cmd in COMMANDS:
             await self.cloud.command(chat_id, cmd, text)
             return
@@ -1837,7 +1891,9 @@ class Bot:
         param: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
         if section == "home":
-            return admin_panel.build_home(), admin_panel.make_home_keyboard()
+            return admin_panel.build_home(), admin_panel.make_home_keyboard(
+                billing_enabled=self.billing is not None
+            )
 
         period = param or "24h"
         keyboard = admin_panel.make_section_keyboard(section, period=period)
@@ -1882,9 +1938,15 @@ class Bot:
             elif section == "forecast":
                 ctx = await asyncio.to_thread(self._collect_forecast_data)
                 text = admin_panel.build_forecast(ctx)
+            elif section == "stars":
+                ctx = await asyncio.to_thread(self._collect_stars_data)
+                text = admin_panel.build_stars(ctx)
+            elif section == "waitlist":
+                rows = await asyncio.to_thread(self.billing.list_waitlist) if self.billing is not None else []
+                text = admin_panel.build_waitlist(rows)
             else:
                 text = admin_panel.build_home()
-                keyboard = admin_panel.make_home_keyboard()
+                keyboard = admin_panel.make_home_keyboard(billing_enabled=self.billing is not None)
         except Exception:
             log.exception("admin section %s error", section)
             headers = {
@@ -1899,6 +1961,8 @@ class Bot:
                 "backup": "🛟 <b>Бэкапы</b>",
                 "ph": "📱 <b>Телефоны</b>",
                 "forecast": "🔮 <b>Прогноз</b>",
+                "stars": "💰 <b>Звёзды и тарифы</b>",
+                "waitlist": "📋 <b>Лист ожидания B2B</b>",
             }
             title = headers.get(section, "🛠 <b>Панель разработчика</b>")
             text = f"{title}\n\n⚠️ данные недоступны"
@@ -2212,6 +2276,10 @@ class Bot:
             await self._handle_admin_callback(cq, data)
             return
 
+        if data.startswith(BILLING_PREFIXES) and self.billing_service is not None:
+            await self.billing_service.handle_callback(cq)
+            return
+
         msg = cq.get("message") or {}
         if await self._new_person_over_limit(cq.get("from", {}), msg.get("chat")):
             if cq_id:
@@ -2449,12 +2517,48 @@ class Bot:
             }
         await self._notify_admins(msg, reply_markup=reply_markup)
 
+    def _collect_stars_data(self) -> dict[str, Any]:
+        if self.billing is None:
+            return BillingStore(db_path(self.s.storage_dir, "users"), settings=self.s).stats_summary()
+        active = self.subs.list_all_active() if self.subs is not None else []
+        today = self.dialog.today()
+        groups: dict[tuple, int] = {}
+        est_checks = 0.0
+        ff_count = 0
+        for sub in active:
+            if sub.depart < today:
+                continue
+            tier = self.billing.effective_for_sub(sub.id, sub.chat_id)
+            interval = poll_interval_for_tier(sub.depart, today, tier.poll_intervals)
+            gk = sub.group_key()
+            if gk not in groups:
+                groups[gk] = interval
+                est_checks += DAY_SECONDS / max(60, interval)
+            elif interval < groups[gk]:
+                est_checks += (DAY_SECONDS / max(60, interval)) - (DAY_SECONDS / max(60, groups[gk]))
+                groups[gk] = interval
+            if sub.flight_filter:
+                ff_count += 1
+        return self.billing.stats_summary(
+            checks_day=int(round(est_checks)),
+            cap_day=1440,
+            uniq_routes=len(groups),
+            total_routes=len(active),
+            ff_count=ff_count,
+            sub_count=len(active),
+        )
+
     async def _maintenance_loop(self, tick_seconds: float = 300.0) -> None:
         """Отмечает, что бот жив (для учёта пропусков), и раз в сутки сворачивает и чистит историю цен."""
         last_prune = 0.0
         while True:
             try:
                 await asyncio.to_thread(self.history.record_heartbeat)
+                if self.billing is not None:
+                    await asyncio.to_thread(self.billing.expire_entitlements)
+                    await asyncio.to_thread(self.billing.expire_pending)
+                if self.billing_service is not None:
+                    await self.billing_service.run_periodic_tasks()
                 if time.time() - last_prune >= 86400:
                     await asyncio.to_thread(self.history.rebuild_route_daily)
                     await asyncio.to_thread(self.history.prune)
@@ -2655,6 +2759,7 @@ class Bot:
                 trial_sites=trial_sites,
                 prefilter=getattr(self, "sub_prefilter", None),
                 notify_card=self.cloud.notify if self.s.cloud_cards else None,
+                billing=self.billing,
                 **rules_kw,
             )
             self._scheduler_task = asyncio.create_task(scheduler.run_forever())
@@ -2667,13 +2772,16 @@ class Bot:
                     settings=self.s,
                 )
             self._bg_task = asyncio.create_task(self.bg_collector.run_forever())
+        allowed_updates = ["message", "callback_query"]
+        if self.billing_service is not None:
+            allowed_updates.extend(["pre_checkout_query", "my_chat_member"])
         while True:
             try:
                 updates = await self.call(
                     "getUpdates",
                     offset=offset,
                     timeout=50,
-                    allowed_updates=["message", "callback_query"],
+                    allowed_updates=allowed_updates,
                 )
             except Exception:
                 log.exception("getUpdates")
@@ -2685,6 +2793,10 @@ class Bot:
                     asyncio.create_task(self.handle(u["message"]))
                 elif "callback_query" in u:
                     asyncio.create_task(self.handle_callback(u["callback_query"]))
+                elif "pre_checkout_query" in u and self.billing_service is not None:
+                    asyncio.create_task(self.billing_service.handle_pre_checkout(u["pre_checkout_query"]))
+                elif "my_chat_member" in u and self.billing_service is not None:
+                    asyncio.create_task(self.cloud.groups.chat_member(u["my_chat_member"]))
 
 
 def main():

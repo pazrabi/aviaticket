@@ -83,7 +83,22 @@ class GroupDelivery:
 
     async def publish(self, trip: GroupTrip, *, mid: int | None = None) -> None:
         target = trip.sub.chat_id, trip.thread_id
-        message_id = await self.send(target, *group_cards.card(trip), mid=trip.message_id or mid)
+        badge = None
+        show_upsell = False
+        billing = getattr(self.bot, "billing", None)
+        if billing is not None:
+            tier = billing.effective_for_sub(trip.sub.id, trip.sub.chat_id, owner_id=trip.owner_id)
+            if tier.name in ("b2b_start", "b2b_pro"):
+                badge = f"🏷 {tier.branding_text}" if tier.branding_text else "🏷 B2B"
+            elif tier.name == "trip_group":
+                badge = "✨ Про-режим · Trip Pass"
+            else:
+                show_upsell = True
+        message_id = await self.send(
+            target,
+            *group_cards.card(trip, badge=badge, show_upsell=show_upsell),
+            mid=trip.message_id or mid,
+        )
         if message_id != trip.message_id:
             self.store.set_message(trip.sub.id, message_id)
 
@@ -149,6 +164,9 @@ class GroupDelivery:
                 # Не позволяем недоступным маршрутам монополизировать очередь.
                 if results:
                     self.bot.subs.mark_checked(sub.id, time.time())
+                    billing = getattr(self.bot, "billing", None)
+                    if billing is not None:
+                        billing.record_check_result(sub.id, False, time.time())
                 if manual:
                     await self.unavailable(trip)
                 return False
@@ -165,8 +183,13 @@ class GroupDelivery:
             ]
             best = min(offers, key=lambda o: o.price, default=None)
             now = time.time()
-            note = group_cards.alert(trip, best) if best else None
-            baseline = group_cards.next_baseline(trip, best) if best else trip.baseline
+            min_pct = 3
+            billing = getattr(self.bot, "billing", None)
+            if billing is not None:
+                billing.record_check_result(sub.id, best is not None, now)
+                min_pct = billing.alert_min_pct_for_sub(sub.id, now)
+            note = group_cards.alert(trip, best, min_pct=min_pct) if best else None
+            baseline = group_cards.next_baseline(trip, best, min_pct=min_pct) if best else trip.baseline
             # Не потерять уведомление при временном отказе Telegram.
             self.store.observe(sub.id, best, now, trip.baseline if note else baseline)
             current = self.store.get(sub.id)

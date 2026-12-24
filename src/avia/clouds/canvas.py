@@ -212,6 +212,13 @@ class Canvas:
             self.circle(x, y, 23 * k, color)
             self.circle(x, y, 11 * k, INK)
 
+    def badge(self, label: str, color: str = CREAM) -> None:
+        """Небольшая подпись тарифа/бренда слева внизу (правый угол оставляем под время Telegram)."""
+        clean = " ".join(str(label).split())[:36].upper()
+        if not clean:
+            return
+        self.text(38, self.height - 34, clean, 18, color, 500, width=520, family="PlexMono")
+
     def jpeg(self) -> bytes:
         dest = BytesIO()
         self.img.save(dest, format="JPEG", quality=94, subsampling=0)

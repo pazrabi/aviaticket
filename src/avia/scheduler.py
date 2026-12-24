@@ -105,6 +105,7 @@ class Scheduler:
         trial_sites: set[str] = frozenset(),
         prefilter: Any | None = None,
         notify_card: Callable[[Subscription, Notice], Any] | None = None,
+        billing: Any | None = None,
     ) -> None:
         self.store = store
         self.search_fn = search_fn
@@ -119,6 +120,7 @@ class Scheduler:
         self.max_groups_per_run = max_groups_per_run
         # КТ4, работа 2: предфильтр подписок (sub_prefilter.SubPrefilter); None — собираем каждую проверку, как было
         self.prefilter = prefilter
+        self.billing = billing
         try:
             self.trial_sites = set(trial_sites) if trial_sites else frozenset()
         except Exception as e:
@@ -130,7 +132,15 @@ class Scheduler:
         today_val = self.today()
         now_val = self.clock()
         self.store.expire_past(today_val)
-        due = self.store.due(now_val, today_val)
+        interval_fn = None
+        if self.billing is not None:
+            from .billing import poll_interval_for_tier
+
+            def interval_fn(sub: Subscription, d: date) -> int:
+                tier = self.billing.effective_for_sub(sub.id, sub.chat_id, now=now_val)
+                return poll_interval_for_tier(sub.depart, d, tier.poll_intervals)
+
+        due = self.store.due(now_val, today_val, interval_fn=interval_fn)
         if not due:
             return 0
 
@@ -171,12 +181,28 @@ class Scheduler:
                 return float("-inf")
             return min(c for c in checks if c is not None)
 
-        def _group_sort_key(item: tuple[Any, list[Subscription]]) -> tuple[date, float]:
+        def _group_tier_rank(subs: list[Subscription]) -> int:
+            if self.billing is None:
+                return 0
+            best_rank = 2
+            for s in subs:
+                tier = self.billing.effective_for_sub(s.id, s.chat_id, now=now_val)
+                rank = tier.rank
+                # Анти-голодание: Free-подписка, просроченная в 2+ раза, временно поднимается к tier 1.
+                if rank == 2 and s.last_checked_at is not None:
+                    base_int = interval_fn(s, today_val) if interval_fn is not None else 3600
+                    if (now_val - s.last_checked_at) >= 2 * base_int:
+                        rank = 1
+                if rank < best_rank:
+                    best_rank = rank
+            return best_rank
+
+        def _group_sort_key(item: tuple[Any, list[Subscription]]) -> tuple[int, date, float]:
             try:
-                return (_group_min_depart(item[1]), _group_staleness(item[1]))
+                return (_group_tier_rank(item[1]), _group_min_depart(item[1]), _group_staleness(item[1]))
             except Exception as e:
                 log.warning("Ошибка вычисления ключа сортировки группы подписок: %s", e)
-                return (date.max, _group_staleness(item[1]))
+                return (2, date.max, _group_staleness(item[1]))
 
         sorted_groups = sorted(groups.items(), key=_group_sort_key)
         if self.max_groups_per_run is not None and self.max_groups_per_run > 0:
@@ -245,11 +271,15 @@ class Scheduler:
                         ]
                         if not candidates:
                             self.store.mark_checked(sub.id, self.clock())
+                            if self.billing is not None:
+                                self.billing.record_check_result(sub.id, False, self.clock())
                             continue
 
                         best = min(candidates, key=lambda o: o.price)
 
                         now = self.clock()
+                        if self.billing is not None:
+                            self.billing.record_check_result(sub.id, True, now)
                         recent_prices: list[int] | None = None
                         if self.history is not None and not sub.flight_filter:
                             try:

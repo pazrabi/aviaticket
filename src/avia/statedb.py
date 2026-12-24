@@ -264,9 +264,20 @@ def _m2_chat_state(conn: sqlite3.Connection, attached: list[tuple[str, str]]) ->
                  "created_at REAL NOT NULL, updated_at REAL NOT NULL)")
 
 
+def _m3_billing(conn: sqlite3.Connection, attached: list[tuple[str, str]]) -> None:
+    """Версия 3: таблицы биллинга Telegram Stars (billing.py) внутри текущей транзакции."""
+    from . import billing
+
+    for stmt in billing.SCHEMA.split(";"):
+        clean = stmt.strip()
+        if clean:
+            conn.execute(clean)
+
+
 MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection, list[tuple[str, str]]], None]], ...] = (
     (1, _m1_import_legacy),
     (2, _m2_chat_state),
+    (3, _m3_billing),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 
@@ -275,11 +286,11 @@ SCHEMA_VERSION = MIGRATIONS[-1][0]
 
 def _schema_groups() -> dict[str, str]:
     """{таблица: старый файл} по SCHEMA сторов владельца: таблицы, созданные уже в avia.sqlite."""
-    from . import group_store, history, metrics, subscriptions, users
+    from . import billing, group_store, history, metrics, subscriptions, users
 
     out: dict[str, str] = {}
-    for group, module in (("users", users), ("subscriptions", subscriptions), ("history", history),
-                          ("subscriptions", group_store), ("metrics", metrics)):
+    for group, module in (("users", users), ("users", billing), ("subscriptions", subscriptions),
+                          ("history", history), ("subscriptions", group_store), ("metrics", metrics)):
         for name in re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", module.SCHEMA):
             out[name] = group
     return out
