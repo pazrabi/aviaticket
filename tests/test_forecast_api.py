@@ -137,6 +137,8 @@ def test_latest_real_check_decides_the_target():
                                subsequent_min=9500, subsequent_last=10500)
     assert forecast._latest_price(row, {"last_price": 10000}).label == 1
     assert forecast._latest_price(row, {"last_price": 9999}).label == 0
+    assert forecast._price_features(row, None)[-2:] == [-1.0, -1.0]
+    assert forecast._price_features(row, {"min": 8500, "volatility_pct": 0.0})[-2:] == [1.0, 0.0]
 
 
 def test_no_forecast_outside_approved_subset(tmp_path):

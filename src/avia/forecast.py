@@ -311,8 +311,10 @@ def _price_features(obs: Observation, stats: dict | None) -> list[float]:
     volatility = stats.get("volatility_pct")
     return [
         full[0], *full[7:],  # срок до вылета, уровень, динамика, разброс, замеры, тип поездки
-        obs.min_price / low if low and low > 0 else float("nan"),
-        float(volatility) if volatility is not None else float("nan"),
+        # У коротких рядов оба столбца могут быть пусты целиком. В sklearn 1.9.1
+        # это ломает разбиение на интервалы. Значение -1 вне диапазона обоих признаков.
+        obs.min_price / low if low and low > 0 else -1.0,
+        float(volatility) if volatility is not None else -1.0,
     ]
 
 
