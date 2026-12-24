@@ -134,3 +134,12 @@ sites:
     settle_ms: 15000
     scrolls: 2
 
+  # Google Flights через SerpApi: только при наличии SERPAPI_KEY, по умолчанию только живые зарубежные поиски.
+  - name: google_flights
+    source: api
+    parser: google_flights
+    enabled: true
+    url_template: "https://www.google.com/travel/flights"
+    url_template_rt: "https://www.google.com/travel/flights"
+    note: "живые зарубежные цены через SerpApi без браузера и телефонов"
+

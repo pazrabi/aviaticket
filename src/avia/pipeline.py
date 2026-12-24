@@ -29,6 +29,11 @@ from .guard import SearchGuard, friendly_error
 from .metrics import run_metrics_io, submit_metrics_write
 from .models import Offer, Query, SiteResult
 from .parsers import PARSERS
+from .parsers.google_flights import (
+    fallback_url as google_flights_fallback_url,
+    fetch_google_flights,
+    is_international as google_flights_is_international,
+)
 from .parsers.kupibilet import build_ticket_url
 from .parsers.travelpayouts import fetch_travelpayouts, search_url
 from .places import is_airport
@@ -237,6 +242,8 @@ def _save_empty_snapshot(
         content = json.dumps(data, ensure_ascii=False, indent=2)
         if settings.tp_token:
             content = content.replace(settings.tp_token, "[REDACTED]")
+        if getattr(settings, "serpapi_key", ""):
+            content = content.replace(settings.serpapi_key, "[REDACTED]")
         if settings.tg_token:
             content = content.replace(settings.tg_token, "[REDACTED]")
         if settings.droidhub_token:
@@ -352,7 +359,22 @@ async def _from_api(site: SiteConfig, q: Query, settings: Settings) -> tuple[lis
     if site.parser == "travelpayouts":
         offers = await fetch_travelpayouts(q, settings.tp_token, settings.tp_marker)
         return offers, search_url(q, settings.tp_marker)
+    if site.parser == "google_flights":
+        return await fetch_google_flights(q, getattr(settings, "serpapi_key", ""))
     raise RuntimeError(f"неизвестный api-источник: {site.parser!r}")
+
+
+def _api_site_enabled(site: SiteConfig, q: Query, settings: Settings, priority: int) -> bool:
+    """Фильтр для API-источников с квотой (google_flights через SerpApi)."""
+    if site.source != "api" or site.parser != "google_flights":
+        return True
+    if not (getattr(settings, "serpapi_key", "") or "").strip():
+        return False
+    if getattr(settings, "serpapi_live_only", True) and priority > 0:
+        return False
+    if getattr(settings, "serpapi_intl_only", True) and not google_flights_is_international(q):
+        return False
+    return True
 
 
 async def resolve_extra(site: SiteConfig, q: Query) -> dict[str, str] | None:
@@ -1104,6 +1126,8 @@ async def _fallback_url(site: SiteConfig, q: Query, settings: Settings) -> str |
     """Ссылка на выдачу сайта для ручной проверки, когда парсер не сработал."""
     try:
         if site.source == "api":
+            if site.parser == "google_flights":
+                return google_flights_fallback_url(q)
             return search_url(q, settings.tp_marker)
         extra = await resolve_extra(site, q)
         return build_url(site, q, extra=extra)
@@ -1544,6 +1568,7 @@ async def search(
     except Exception as e:
         log.warning("Ошибка фильтрации trial-сайтов: %s", e)
         sites = [s for s in settings.sites if s.enabled]
+    sites = [s for s in sites if _api_site_enabled(s, q, settings, priority)]
     # живой поиск идёт всеми сайтами сразу (телефоны сами делят работу через очередь хаба);
     # подписки и фон остаются осторожными: не больше 2 сайтов разом
     limit = settings.search_parallel_live if priority == 0 else settings.search_parallel_bg
