@@ -39,6 +39,7 @@ def register_parser(name: str):
 
 
 # Импорт модулей регистрирует их парсеры.
+from . import aviakassa  # noqa: E402,F401
 from . import aviasales  # noqa: E402,F401
 from . import city_travel  # noqa: E402,F401
 from . import kupibilet  # noqa: E402,F401

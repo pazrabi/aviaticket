@@ -134,3 +134,18 @@ sites:
     settle_ms: 15000
     scrolls: 2
 
+  # Авиакасса: серверный сбор через Chromium (chrome:moscow), чистый JSON get-recommendations без капчи.
+  - name: aviakassa
+    source: browser
+    parser: aviakassa
+    enabled: true
+    stage: live
+    phone: ""
+    phone_wait_seconds: 40
+    phone_capture_json: ["get-recommendations"]
+    url_template: "https://www.aviakassa.com/avia/search?adt={adults}&chd=0&inf=0&class=e&is_direct_only=0&segments[0][0][from]={origin}&segments[0][0][to]={destination}&segments[0][0][date]={dd_mm_yyyy}&sort[by]=price&sort[direction]=asc&page[number]=1&page[limit]=100"
+    url_template_rt: "https://www.aviakassa.com/avia/search?adt={adults}&chd=0&inf=0&class=e&is_direct_only=0&segments[0][0][from]={origin}&segments[0][0][to]={destination}&segments[0][0][date]={dd_mm_yyyy}&segments[0][1][from]={destination}&segments[0][1][to]={origin}&segments[0][1][date]={dd_mm_yyyy_ret}&sort[by]=price&sort[direction]=asc&page[number]=1&page[limit]=100"
+    settle_ms: 42000
+    scrolls: 0
+
+
