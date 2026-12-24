@@ -382,7 +382,8 @@ class TestForecastTrainingAndEvaluation:
         # Проверяем predict_drop_prob: модель загружается и выдаёт вероятность
         q = Query(origin="MOW", destination="CIT01", depart=date(2026, 11, 10))
         stats = {"last_price": 10000, "median": 10000, "samples": 20, "p25": 9000}
-        prob = forecast.predict_drop_prob(hist, q, stats, forecast_dir=f_dir)
+        now = datetime.combine(today, datetime.min.time()).timestamp()
+        prob = forecast.predict_drop_prob(hist, q, stats, forecast_dir=f_dir, now=now)
         assert prob is not None
         assert 0.0 <= prob <= 1.0
 
@@ -417,7 +418,8 @@ class TestForecastTrainingAndEvaluation:
         # predict_drop_prob возвращает None
         q = Query(origin="MOW", destination="CON01", depart=date(2026, 11, 10))
         stats = {"last_price": 10000, "median": 10000, "samples": 20}
-        prob = forecast.predict_drop_prob(hist, q, stats, forecast_dir=f_dir)
+        now = datetime.combine(today, datetime.min.time()).timestamp()
+        prob = forecast.predict_drop_prob(hist, q, stats, forecast_dir=f_dir, now=now)
         assert prob is None
 
     def test_report_routes_count_and_no_duplicate_db_queries(self, tmp_path, monkeypatch):

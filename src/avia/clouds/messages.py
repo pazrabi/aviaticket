@@ -74,9 +74,10 @@ def styled(markup: dict | None, view: View) -> dict | None:
             action = key.partition(":")[0]
             if key == "menu:go" or action in {"search", "restore"} or b.get("url"):
                 b["style"] = GREEN
-            elif action == "unsub":
+            elif action == "unsub" or key.startswith("recent:confirm:"):
                 b["style"] = "danger"
-            elif key in ("menu:track", "menu:help") or action in {"ticket", "repeat", "sub", "trip", "sug"}:
+            elif (key in ("menu:history", "menu:track", "menu:help") or key.startswith("recent:open:")
+                  or action in {"ticket", "repeat", "sub", "trip", "sug"}):
                 b["style"] = BLUE
             b["text"] = dialog_label(view, key, b["text"])
     return markup
@@ -164,7 +165,7 @@ def board_page(
             [
                 [btn(icon(view, "hist", "История цен"), f"hist:{sid}"), btn("Обновить", f"repeat:{sid}")],
                 [btn("Показать текстом", f"board:{sid}:text"), btn("Все продавцы", f"deep:{sid}")],
-                [main],
+                [main, btn(icon(view, "clock", "История поиска"), "menu:history")],
             ]
         )
     else:
@@ -384,7 +385,7 @@ class Journey:
             rows.append([btn("Настройки подписки", self.watch)])
         else:
             rows.append([btn("За чем следить?", self.prefix + ":choose")])
-        rows.append([self.back(), btn(icon(view, "hist", "История"), self.history)])
+        rows.append([self.back(), btn(icon(view, "hist", "История цен"), self.history)])
 
         def line(item: Offer):
             body = f"{fare(item)} · {times(item, q.depart)}\n{way(item)} · {baggage(item)}"

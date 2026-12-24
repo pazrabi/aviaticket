@@ -10,11 +10,14 @@ from __future__ import annotations
 import inspect
 import json
 import logging
-from pathlib import Path
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
 
-from playwright.async_api import async_playwright
+from playwright.async_api import Response, async_playwright
 
 from .config import SiteConfig
 
@@ -41,8 +44,9 @@ YANDEX_CONT_NULL_RE = re.compile(r'"cont"\s*:\s*null')
 YANDEX_PROGRESS_RE = re.compile(r'"progress"\s*:\s*\{[^}]*"current"\s*:\s*(\d+)[^}]*"all"\s*:\s*(\d+)')
 CAPTCHA_URL_RE = re.compile(r"/captcha/|smartcaptcha", re.I)
 
-CAPTCHA_DOM_JS = """() => {
+CAPTCHA_DOM_JS = r"""(diagnostics = false) => {
     const pattern = /captcha|smartcaptcha/i;
+    let evidence = false;
     for (const el of document.querySelectorAll('*')) {
         const isFrame = el.tagName.toLowerCase() === 'iframe';
         for (const attr of el.attributes) {
@@ -50,12 +54,28 @@ CAPTCHA_DOM_JS = """() => {
             const val = attr.value;
             if (isFrame || name === 'src' || name === 'class' || name === 'id' || name.startsWith('data-')) {
                 if (pattern.test(name) || pattern.test(val)) {
-                    return true;
+                    if (!diagnostics) return true;
+                    // При любом совпадении останавливаем поиск. Наружу выходит только тип признака.
+                    try {
+                        if (!evidence) {
+                            const prompt = /я не робот|вы не робот|подтвердите,? что вы человек|are you a human|verify you are human/i;
+                            if (prompt.test(document.body?.innerText || '')) return 'prompt';
+                            evidence = 'asset';
+                        }
+                        if (/^(script|link|style|meta|noscript|template)$/i.test(el.tagName)) break;
+                        evidence = 'hidden';
+                        const box = el.getBoundingClientRect();
+                        if (box.width > 0 && box.height > 0 &&
+                            el.checkVisibility({opacityProperty: true, visibilityProperty: true})) return 'element';
+                    } catch (_) {
+                        return true;
+                    }
+                    break;
                 }
             }
         }
     }
-    return false;
+    return evidence;
 }"""
 
 CAPTCHA_DOM_SELECTOR = (
@@ -75,6 +95,16 @@ class Snapshot:
     payload_times: list[float | None] = field(default_factory=list)
     woke: bool | None = None
     t_first_match: float | None = None
+    desktop: bool = False  # снимок выделенного серверного сборщика
+
+
+@dataclass
+class DesktopTrace:
+    """Метки этапов для отдельной диагностики без сохранения снимка страницы."""
+    on_response: Callable[[Response], None]
+    phase: str = "launch"
+    signal: str | None = None
+    dom_evidence: str | None = None
 
 
 def is_blocked(text: str) -> bool:
@@ -100,6 +130,18 @@ def should_save_response(url: str, length: int) -> bool:
 def has_is_over(body: str) -> bool:
     """Проверяет наличие признака завершения выдачи ('is_over': true/1) в теле ответа."""
     return bool(IS_OVER_RE.search(body))
+
+
+def _has_flight_list(body: str) -> bool:
+    """Т-Путешествия отдают тарифы и рейсы одним ответом startStreaming."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return False
+    payload = data.get("payload") if isinstance(data, dict) else None
+    return isinstance(payload, dict) and all(
+        isinstance(payload.get(key), list) and payload[key] for key in ("offers", "flights")
+    )
 
 
 def is_search_over(payloads: list[tuple[str, str]]) -> bool:
@@ -172,13 +214,15 @@ def decide_blocked(
     return bool(text_blocked or ((captcha_seen or captcha_dom) and not has_tickets))
 
 
-async def check_captcha_dom(page: object) -> bool:
+async def check_captcha_dom(page: object, trace: DesktopTrace | None = None) -> bool:
     """Проверяет в DOM наличие iframe или элементов со свойствами captcha/smartcaptcha."""
     if hasattr(page, "evaluate") and callable(getattr(page, "evaluate")):
         try:
-            res = page.evaluate(CAPTCHA_DOM_JS)
+            res = page.evaluate(CAPTCHA_DOM_JS, True) if trace is not None else page.evaluate(CAPTCHA_DOM_JS)
             if inspect.isawaitable(res):
                 res = await res
+            if trace is not None and res in ("asset", "hidden", "element", "prompt") and not trace.dom_evidence:
+                trace.dom_evidence = res
             return bool(res)
         except Exception:
             pass
@@ -334,7 +378,11 @@ async def fetch_snapshot(
     headless: bool = True,
     profile_dir: Path | None = None,
     debug_dir: Path | None = None,
+    desktop: bool = False,
+    trace: DesktopTrace | None = None,
 ) -> Snapshot:
+    if desktop and (profile_dir or debug_dir or not headless or site.replay_post):
+        raise ValueError("Серверному сборщику нужен одноразовый безоконный браузер без записи и повторов")
     payloads: list[tuple[str, str]] = []
     text = ""
     final_url = url
@@ -342,6 +390,7 @@ async def fetch_snapshot(
     ctx = None
     captcha_seen = False
     captcha_dom = False
+    flight_list_ready = False
 
     async with async_playwright() as pw:
         try:
@@ -408,26 +457,70 @@ async def fetch_snapshot(
 
                 page.on("request", on_request)
 
-            async def on_response(resp):
+            def observe_restrictions(resp):
                 nonlocal captcha_seen
+                if is_captcha_url(resp.url) or (
+                    resp.status in (401, 403, 429)
+                    and (resp.request.is_navigation_request()
+                         or urlsplit(resp.url).hostname == urlsplit(url).hostname
+                         or any(marker in resp.url for marker in site.phone_capture_json))
+                ):
+                    captcha_seen = True
+
+            async def on_response(resp):
+                nonlocal captcha_seen, flight_list_ready
                 try:
                     resp_url = getattr(resp, "url", "")
                     if is_captcha_url(resp_url):
                         captcha_seen = True
+                        return
+                    if desktop and (captcha_seen or not any(m in resp_url for m in site.phone_capture_json)):
                         return
                     headers = getattr(resp, "headers", {})
                     ctype = headers.get("content-type", "") if isinstance(headers, dict) else ""
                     if "json" not in ctype:
                         return
                     body = await resp.body()
-                    if should_save_response(resp_url, len(body)):
-                        payloads.append((resp_url, body.decode("utf-8", "replace")))
+                    if (desktop and len(body) <= MAX_RESULTS_BYTES) or should_save_response(resp_url, len(body)):
+                        decoded = body.decode("utf-8", "replace")
+                        payloads.append((resp_url, decoded))
+                        if desktop and site.parser == "ttravel" and "startStreaming" in resp_url:
+                            flight_list_ready = flight_list_ready or _has_flight_list(decoded)
                 except Exception:
                     pass  # ответ мог закрыться вместе со страницей
 
-            page.on("response", on_response)
+            if desktop:
+                page.on("response", observe_restrictions)
+                if trace is not None:
+                    page.on("response", trace.on_response)
+            if desktop and site.parser == "city_travel":
+                from .chrome_city import read_city
 
+                return await read_city(page, url, lambda: captcha_seen)
+            page.on("response", on_response)
+            if desktop and site.parser == "tutu":
+                from .chrome_tutu import read_tutu
+
+                return await read_tutu(page, url, payloads, lambda: captcha_seen, site.settle_ms)
+
+            if trace is not None:
+                trace.phase = "navigation"
             await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+            if trace is not None:
+                trace.phase = "first_body"
+            if desktop:
+                if captcha_seen:
+                    return Snapshot(url, "", blocked=True, desktop=True)
+                if await check_captcha_dom(page, trace):
+                    if trace is not None:
+                        trace.signal = "dom"
+                    return Snapshot(url, "", blocked=True, desktop=True)
+                if is_blocked(await page.inner_text("body")):
+                    if trace is not None:
+                        trace.signal = "text"
+                    return Snapshot(url, "", blocked=True, desktop=True)
+            if trace is not None:
+                trace.phase = "results"
             if site.wait_selector:
                 try:
                     await page.wait_for_selector(site.wait_selector, timeout=45_000)
@@ -440,7 +533,7 @@ async def fetch_snapshot(
             poll_interval_ms = 250
             elapsed_ms = 0
             while elapsed_ms < site.settle_ms:
-                if is_search_over(payloads):
+                if flight_list_ready or (desktop and captcha_seen) or is_search_over(payloads):
                     break
                 step = min(poll_interval_ms, site.settle_ms - elapsed_ms)
                 if step <= 0:
@@ -448,13 +541,29 @@ async def fetch_snapshot(
                 await page.wait_for_timeout(step)
                 elapsed_ms += step
 
+            if trace is not None:
+                trace.phase = "scroll"
             for _ in range(site.scrolls):
+                if flight_list_ready:
+                    break
+                if desktop and (captcha_seen or await check_captcha_dom(page, trace)):
+                    if trace is not None and not captcha_seen:
+                        trace.signal = "dom"
+                    captcha_seen = True
+                    break
                 await page.mouse.wheel(0, 1800)
                 await page.wait_for_timeout(1200)
 
+            if trace is not None:
+                trace.phase = "last_body"
             text = await page.inner_text("body")
             final_url = page.url
-            captcha_dom = await check_captcha_dom(page)
+            captcha_dom = await check_captcha_dom(page, trace)
+            if trace is not None and trace.signal is None:
+                if captcha_dom:
+                    trace.signal = "dom"
+                elif is_blocked(text):
+                    trace.signal = "text"
 
             if site.replay_post:
                 has_t = has_search_tickets(payloads)
@@ -471,6 +580,10 @@ async def fetch_snapshot(
                 await page.screenshot(path=str(d_dir / f"{stem}.png"), full_page=False)
                 (d_dir / f"{stem}.txt").write_text(text, encoding="utf-8")
 
+        except Exception:
+            if desktop and captcha_seen:
+                return Snapshot(url, "", blocked=True, desktop=True)
+            raise
         finally:
             await _safe_close(ctx)
             if browser is not ctx:
@@ -478,4 +591,6 @@ async def fetch_snapshot(
 
     has_t = has_search_tickets(payloads)
     blocked = decide_blocked(text, captcha_seen, captcha_dom, has_t)
-    return Snapshot(url=final_url, text=text, json_payloads=payloads, blocked=blocked)
+    if desktop and (captcha_seen or captcha_dom or is_blocked(text)):
+        return Snapshot(url, "", blocked=True, desktop=True)
+    return Snapshot(url=final_url, text=text, json_payloads=payloads, blocked=blocked, desktop=desktop)

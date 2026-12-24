@@ -1,0 +1,18 @@
+#!/bin/sh
+# Вход через принудительную команду SSH или сокет systemd. Команду клиента не выполняем.
+set -eu
+umask 077
+export PATH=/usr/bin:/bin
+export HOME=/home/aviachrome
+cd "$HOME/state"
+export PYTHONPATH="$HOME/app/src"
+export PYTHONNOUSERSITE=1
+# Список на узле и список в CHROME_WORKERS у бота ограничивают друг друга.
+export AVIA_WORKER_SITES=city_travel,ttravel,tutu
+# При необходимости отдельный Node хранится в ~/bin/node.
+if [ -x "$HOME/bin/node" ]; then
+    export PLAYWRIGHT_NODEJS_PATH="$HOME/bin/node"
+fi
+# На узле одновременно работает один браузер, включая случай разрыва SSH.
+exec /usr/bin/flock -n "$HOME/state/.worker.lock" /usr/bin/timeout -k 5s 75s \
+    "$HOME/.venv/bin/python" -B -m avia.chrome_worker

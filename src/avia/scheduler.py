@@ -109,6 +109,8 @@ class Scheduler:
         self.store = store
         self.search_fn = search_fn
         self.notify_fn = notify_fn
+        # У диспетчера бесед есть отдельный обработчик каждого замера, включая тихие.
+        self.group_check = getattr(notify_fn, "observe", None)
         self.notify_card = notify_card
         self.history = history
         self.rules = rules if rules is not None else NotifyRules()
@@ -187,7 +189,7 @@ class Scheduler:
                 first_sub = group_subs[0]
                 query = first_sub.query()
                 # Минимум по маршруту в кэше ничего не говорит о цене выбранного вылета.
-                if (self.prefilter is not None and not any(s.flight_filter for s in group_subs)
+                if (self.prefilter is not None and not any(s.flight_filter or s.chat_id < 0 for s in group_subs)
                         and await self._prefilter_skips(group_subs, today_val)):
                     continue
                 try:
@@ -215,6 +217,10 @@ class Scheduler:
 
                 for sub in group_subs:
                     try:
+                        if sub.chat_id < 0:
+                            if self.group_check and await self.group_check(sub, results, now_val):
+                                notifications_sent += 1
+                            continue
                         current = self.store.get(sub.id)
                         if current is None or not current.active:
                             continue

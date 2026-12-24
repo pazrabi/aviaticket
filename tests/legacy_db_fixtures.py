@@ -7,9 +7,9 @@
 """
 from __future__ import annotations
 
+import sqlite3
 from datetime import date, timedelta
 from pathlib import Path
-import sqlite3
 
 from avia.criteria import SearchCriteria
 from avia.history import PriceHistory
@@ -58,6 +58,7 @@ def _people(path: Path) -> None:
 
 def _subscriptions(path: Path) -> None:
     subs = SubscriptionStore(path)
+    subs.remember_search(PEOPLE[0], Query("MOW", "LED", date(2027, 1, 21)), "any", SearchCriteria())
     depart = date.today() + timedelta(days=40)
     for i, chat in enumerate(PEOPLE):
         q = Query(origin="MOW", destination="AER", depart=depart + timedelta(days=i))

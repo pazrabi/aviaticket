@@ -44,8 +44,9 @@ def _isolated_price_history(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _no_real_droidhub(monkeypatch):
-    """Тесты не ходят на телефоны: пустые значения из окружения load_dotenv из .env не перетирает."""
-    for name in ("DROIDHUB_URL", "DROIDHUB_TOKEN", "DROIDHUB_DEVICES", "PHONES_HOLD", "PHONES_NEW_POLICY"):
+    """Запрещаем загрузку рабочих телефонов и серверов из .env в тестах."""
+    for name in ("DROIDHUB_URL", "DROIDHUB_TOKEN", "DROIDHUB_DEVICES", "PHONES_HOLD", "PHONES_NEW_POLICY",
+                 "CHROME_WORKERS", "DROIDHUB_UDS", "TP_TOKEN", "TP_MARKER", "TP_PREVIEW", "SUB_PREFILTER"):
         monkeypatch.setenv(name, "")
 
 

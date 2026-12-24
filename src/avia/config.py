@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -119,6 +122,56 @@ class SiteConfig:
                 getattr(self, "name", "?"),
             )
             self.stage = "live"
+
+
+@dataclass(frozen=True)
+class ChromeWorker:
+    name: str
+    target: str  # local, SSH-алиас или unix:<имя закрытого канала>
+    sites: tuple[str, ...]
+
+    @property
+    def device(self) -> str:
+        return f"chrome:{self.name}"
+
+    @property
+    def socket_path(self) -> str | None:
+        if self.target.startswith("unix:"):
+            return f"/run/avia-chrome-{self.target.removeprefix('unix:')}/worker.sock"
+        return None
+
+    def __post_init__(self) -> None:
+        # Значение из настроек не может указать произвольный сокет или аргумент ssh.
+        alias = r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}"
+        if not isinstance(self.name, str) or not re.fullmatch(alias, self.name):
+            raise ValueError("CHROME_WORKERS требует короткие имена узлов")
+        if not isinstance(self.target, str) or not re.fullmatch(r"(?:unix:)?" + alias, self.target):
+            raise ValueError("В CHROME_WORKERS укажите local, SSH-алиас или unix:имя")
+        if not self.sites or not all(isinstance(s, str) and s for s in self.sites):
+            raise ValueError("CHROME_WORKERS требует явный список сайтов на каждом узле")
+
+
+def parse_chrome_workers(raw: str, sites: list[SiteConfig]) -> tuple[ChromeWorker, ...]:
+    if not raw.strip():
+        return ()
+    available = {s.name for s in sites if s.source == "browser" and s.parser and not s.use_llm}
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError("CHROME_WORKERS должен быть JSON-объектом") from exc
+    if not isinstance(data, dict):
+        raise ValueError("CHROME_WORKERS должен быть JSON-объектом")
+    workers = []
+    for name, cfg in data.items():
+        if not isinstance(cfg, dict) or set(cfg) != {"target", "sites"} or not isinstance(cfg["sites"], list):
+            raise ValueError("Для каждого узла CHROME_WORKERS нужны target и массив sites")
+        worker = ChromeWorker(name, cfg["target"], tuple(cfg["sites"]))
+        if set(worker.sites) - available:
+            raise ValueError(f"Недоступный браузерный источник в CHROME_WORKERS для {name}")
+        if any(w.target == worker.target for w in workers):
+            raise ValueError("Каждый target в CHROME_WORKERS можно указать один раз")
+        workers.append(worker)
+    return tuple(workers)
 
 
 @dataclass
@@ -243,6 +296,7 @@ class Settings:
     # П32: предварительные цены из кэша Aviasales в сообщении ожидания (TP_PREVIEW=1 и TP_TOKEN; по умолчанию выключено)
     tp_preview: bool = False
     tp_preview_timeout: float = 3.0  # ответ кэша позже — строки нет
+    tp_preview_fresh_only: bool = False  # только находки моложе 5 минут с известным found_at
     # КТ4, работа 2: предфильтр подписок по кэшу Aviasales (SUB_PREFILTER=1 и TP_TOKEN; по умолчанию выключено)
     sub_prefilter: bool = False
     sub_prefilter_pct: float = 5.0  # кэш отличается от последней собранной цены на столько % — собираем
@@ -253,8 +307,14 @@ class Settings:
     offer_date_from_page: bool = False
     cloud_cards: bool = True       # False: аварийный текстовый режим без загрузки иллюстраций
     cloud_icon_ids: str = ""       # опциональные custom_emoji_id для кнопок
+    chrome_workers: tuple[ChromeWorker, ...] = ()
+    droidhub_uds: str = ""  # абсолютный путь к локальному сокету выделенного канала
 
     def __post_init__(self) -> None:
+        if self.droidhub_uds and not Path(self.droidhub_uds).is_absolute():
+            raise ValueError("DROIDHUB_UDS должен быть абсолютным путём к Unix-сокету")
+        if (self.droidhub_url or "").strip().rstrip("/").lower() == "http://droidhub.invalid" and not self.droidhub_uds:
+            raise ValueError("Для локального DroidHub нужен DROIDHUB_UDS")
         if self.backup_dir is None:
             self.backup_dir = self.storage_dir / "backups"
         else:
@@ -265,6 +325,13 @@ class Settings:
             self.forecast_dir = Path(self.forecast_dir)
 
 
+def load_sites(path: Path | None = None) -> list[SiteConfig]:
+    """Чтение шаблонов без загрузки .env и ключей бота на сборщике."""
+    path = path or ROOT / "config" / "sites.yaml"
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return [SiteConfig(**s) for s in raw.get("sites", [])]
+
+
 def load_settings(path: Path | None = None) -> Settings:
     try:
         from dotenv import load_dotenv
@@ -272,9 +339,7 @@ def load_settings(path: Path | None = None) -> Settings:
         load_dotenv(ROOT / ".env")
     except ImportError:
         pass
-    path = path or ROOT / "config" / "sites.yaml"
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    sites = [SiteConfig(**s) for s in raw.get("sites", [])]
+    sites = load_sites(path)
     allowed = {
         int(x) for x in os.getenv("TG_ALLOWED_IDS", "").replace(" ", "").split(",") if x
     }
@@ -525,6 +590,7 @@ def load_settings(path: Path | None = None) -> Settings:
         tp_token=os.getenv("TP_TOKEN", ""),
         tp_marker=os.getenv("TP_MARKER", ""),
         droidhub_url=os.getenv("DROIDHUB_URL", ""),
+        droidhub_uds=os.getenv("DROIDHUB_UDS", "").strip(),
         droidhub_token=os.getenv("DROIDHUB_TOKEN", ""),
         droidhub_devices=droidhub_devices,
         phones_new_policy=phones_new_policy,
@@ -541,6 +607,7 @@ def load_settings(path: Path | None = None) -> Settings:
         agy_proxy=os.getenv("AGY_PROXY", ""),
         agy_wrapper=os.getenv("AGY_WRAPPER", "/opt/gemini-pool/bin/avia-llm"),
         headless=os.getenv("HEADLESS", "1") != "0",
+        chrome_workers=parse_chrome_workers(os.getenv("CHROME_WORKERS", ""), sites),
         top_n=int(os.getenv("TOP_N", "5")),
         balance_max_premium_pct=balance_max_premium_pct,
         balance_min_saving_minutes=balance_min_saving_minutes,
@@ -627,6 +694,7 @@ def load_settings(path: Path | None = None) -> Settings:
         card_early_sites=card_early_sites,
         tp_preview=tp_preview,
         tp_preview_timeout=tp_preview_timeout,
+        tp_preview_fresh_only=os.getenv("TP_PREVIEW_FRESH_ONLY", "0").strip() == "1",
         sub_prefilter=sub_prefilter,
         sub_prefilter_pct=sub_prefilter_pct,
         sub_prefilter_full_hours=sub_prefilter_full_hours,

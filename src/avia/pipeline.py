@@ -8,9 +8,10 @@ import logging
 from pathlib import Path
 import re
 import time
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable, Sequence
 import uuid
 
+from . import chrome_worker
 from .collector import fetch_snapshot, Snapshot
 from .config import Settings, SiteConfig
 from .dispatcher import check_site_fuse_async, _get_metrics, _FUSE_STATE
@@ -428,6 +429,8 @@ async def _process_snapshot(
         offers = good_time
         if skipped:
             log.warning("Сайт %s: пропущено %d из %d элементов выдачи", site.name, skipped, total)
+            if snap.desktop:
+                partial = True
         for o in offers:
             o.site = site.name
         checker = getattr(parser, "results_complete", None)
@@ -450,6 +453,9 @@ async def _process_snapshot(
 
     # Проверка: 0 вариантов при непустой странице (> 200 символов) и не капча
     if not offers and parser:
+        if snap.desktop:
+            # Не сохраняем ответы серверных браузеров в отладочные файлы бота.
+            raise ParserEmptyError(PARTIAL_NO_OFFERS_ERROR, page_url=snap.url)
         text_stripped = snap.text.strip()
         is_captcha = snap.blocked
         if len(text_stripped) > 200 and not is_captcha:
@@ -479,8 +485,10 @@ async def _process_snapshot(
     offers, dropped = filter_wrong_dates(offers, q)
     if dropped > 0:
         log.warning("Сайт %s: отброшено %d офферов с неверными датами", site.name, dropped)
+        if snap.desktop:
+            partial = True
     if not offers and had_offers:
-        snap_path = _save_empty_snapshot(site, snap, settings, tag="wrongdates")
+        snap_path = None if snap.desktop else _save_empty_snapshot(site, snap, settings, tag="wrongdates")
         raise ParserEmptyError(
             "сайт вернул билеты на другие даты, а не на запрошенные",
             page_url=snap.url,
@@ -570,6 +578,7 @@ async def _from_browser(
     target_device: str | None = None,
     already_acquired: bool = False,
     role: str = "primary",
+    pool_guard: SearchGuard | None = None,
 ) -> tuple[list[Offer], str | None, bool]:
     if attempt_tracker is None:
         attempt_tracker = [0]
@@ -589,8 +598,9 @@ async def _from_browser(
     effective_weight = weight if weight > 0 else int(wait_seconds or 0)
     patience = getattr(site, "phone_patience_seconds", 0) or 0
 
-    if phone_enabled(settings, site):
-        cand_list = candidates(settings, site, priority=priority)
+    has_phones = phone_enabled(settings, site)
+    if has_phones or pool_guard is not None:
+        cand_list = candidates(settings, site, priority=priority) if has_phones else []
         orig_patience = getattr(cand_list, "patience", patience)
         orig_preferred_count = getattr(cand_list, "preferred_count", None)
         pref_base_set = (
@@ -600,7 +610,7 @@ async def _from_browser(
         )
 
         remaining_cands = list(cand_list)
-        if priority == 0 and getattr(settings, "speed_routing", True):
+        if pool_guard is None and priority == 0 and getattr(settings, "speed_routing", True):
             # пары в кулдауне после капчи не трогаем: каждая попытка только плодит капчи и тратит время человека
             try:
                 from .speed import get_speed_table
@@ -635,6 +645,41 @@ async def _from_browser(
             remaining_cands = ordered_part + rest_part
         if target_device:
             remaining_cands = [target_device]
+        if pool_guard is not None:
+            workers = {
+                w.device: w for w in settings.chrome_workers
+                if site.name in w.sites and chrome_worker.supported(site, q)
+            }
+            remaining_cands = [d for d in remaining_cands if not d.startswith("chrome:")]
+            if settings.speed_routing:
+                from .speed import get_speed_table
+
+                remaining_cands = await run_metrics_io(
+                    get_speed_table(settings).mixed_order, site.name, remaining_cands, list(workers), priority
+                )
+            else:
+                remaining_cands += list(workers)
+            if not remaining_cands:
+                raise DroidhubError("нет доступных устройств для этого запроса")
+            # Одна очередь. Если первый кандидат занят, сразу берём следующий свободный.
+            cand_list = PreferenceList(remaining_cands)
+            orig_patience = 0
+            orig_preferred_count = len(cand_list)
+            pref_base_set = None
+
+            async def load_server(dev: str) -> Snapshot | None:
+                if pool_guard.site_paused(site.name):
+                    raise DroidhubError("сбор временно приостановлен из-за ограничения сайта")
+                if dev not in workers:
+                    return None  # телефон обрабатывает DroidHub
+                try:
+                    return await chrome_worker.collect(workers[dev], site, q, extra)
+                except chrome_worker.Unavailable as exc:
+                    # SSH не установился, задание ещё не отправлялось.
+                    raise DroidhubError("сервер сбора недоступен", status_code=502) from exc
+                except chrome_worker.WorkerError as exc:
+                    raise DroidhubError(str(exc)) from exc
+
         last_snap = None
         last_finished = True
         last_exc: Exception | None = None
@@ -749,6 +794,8 @@ async def _from_browser(
                     fetch_kwargs["replay_post"] = site.replay_post
                 if eval_cb is not None:
                     fetch_kwargs["evaluate"] = eval_cb
+                if pool_guard is not None:
+                    fetch_kwargs["load_server"] = load_server
 
                 snap, finished = await fetch_page_snapshot_any(
                     settings,
@@ -801,6 +848,8 @@ async def _from_browser(
                 remaining_cands.pop(0)
 
             if snap.blocked:
+                if pool_guard is not None:
+                    pool_guard.pause_site(site.name)
                 _record_attempt_nowait(
                     settings=settings,
                     site_name=site.name,
@@ -817,6 +866,8 @@ async def _from_browser(
                     t_last_improve=cur_stats.get("t_last_improve"),
                     role=role,
                 )
+                if pool_guard is not None:
+                    raise DroidhubError("сайт показал капчу или блокировку, сбор приостановлен")
                 if remaining_cands:
                     try:
                         from .droidhub import _record_failure
@@ -861,7 +912,7 @@ async def _from_browser(
                     t_last_improve=cur_stats.get("t_last_improve"),
                     role=role,
                 )
-                if remaining_cands and _can_retry_on_phone(
+                if pool_guard is None and remaining_cands and _can_retry_on_phone(
                     priority,
                     cur_stats,
                     wait_seconds,
@@ -957,7 +1008,7 @@ async def _from_browser(
                     t_last_improve=cur_stats.get("t_last_improve"),
                     role=role,
                 )
-                if remaining_cands and _can_retry_on_phone(
+                if pool_guard is None and remaining_cands and _can_retry_on_phone(
                     priority,
                     cur_stats,
                     wait_seconds,
@@ -1024,6 +1075,8 @@ async def _from_browser(
             raise last_exc
         raise RuntimeError("не удалось получить данные ни с одного телефона")
     else:
+        if getattr(settings, "chrome_workers", ()):
+            raise DroidhubError("нет доступного телефона, серверный сбор для сайта выключен")
         snap = await fetch_snapshot(
             url,
             site,
@@ -1077,6 +1130,7 @@ async def _run_site(
     search_started: float | None = None,
     deep: bool = False,
     hedge_tracker: Any | None = None,
+    reuse_completed: bool = True,
 ) -> SiteResult:
     if q.return_date and not site.url_template_rt:
         return SiteResult(
@@ -1315,6 +1369,15 @@ async def _run_site(
         if site.source == "api":
             offers, page_url = await _from_api(site, q, settings)
             return offers, page_url, False
+        elif any(site.name in w.sites for w in getattr(settings, "chrome_workers", ())):
+            # Для общего пула отправляем одно задание без параллельной копии и повтора пустой выдачи.
+            if g.site_paused(site.name):
+                raise DroidhubError("сбор временно приостановлен из-за ограничения сайта")
+            return await _from_browser(
+                site, q, settings, priority=priority, weight=weight, stats=stats, device_order=device_order,
+                search_id=search_id, attempt_tracker=attempt_tracker, search_started=search_started,
+                now=now, deep=deep, pool_guard=g,
+            )
         else:
             try:
                 return await _fetch_browser()
@@ -1367,6 +1430,7 @@ async def _run_site(
             key_query=(("deep", q) if deep else q),
             factory=_fetch,
             live=priority == 0,
+            reuse_completed=reuse_completed,
             # пустые и неполные ответы не кэшируем: иначе следующий поиск получит «ничего не нашлось из кэша»
             cache_if=lambda r: bool(r[0]) and not r[2],
         )
@@ -1458,7 +1522,7 @@ async def search(
     now: float | None = None,
     deep: bool = False,
     fresh_cache: FreshCache | None = None,
-    fresh_max_age: float = 0,
+    fresh_max_age: float | None = None,
 ) -> list[SiteResult]:
     if search_id is None:
         search_id = uuid.uuid4().hex[:8]
@@ -1485,6 +1549,10 @@ async def search(
     limit = settings.search_parallel_live if priority == 0 else settings.search_parallel_bg
     sem = asyncio.Semaphore(max(1, int(limit)))
     g = guard if guard is not None else globals()["guard"]
+    # При явной политике бота решение о возрасте принимает только внешний кэш.
+    # Общий запрос в процессе выполнения по-прежнему можно разделить с другим клиентом.
+    reuse_completed = priority != 0 or (fresh_cache is None and fresh_max_age is None)
+    max_age = fresh_max_age or 0.0
 
     device_assignments: dict[str, list[str]] = {}
     if priority == 0 and getattr(settings, "live_assignment", True):
@@ -1508,9 +1576,9 @@ async def search(
 
     async def guarded(s: SiteConfig) -> SiteResult:
         cached_item = None
-        if priority == 0 and not deep and fresh_cache is not None and fresh_max_age > 0:
+        if priority == 0 and not deep and fresh_cache is not None and max_age > 0:
             try:
-                cached_item = fresh_cache.get(q, s.name, fresh_max_age)
+                cached_item = fresh_cache.get(q, s.name, max_age)
             except Exception as e:
                 log.warning("Ошибка чтения fresh_cache для сайта %s: %s", s.name, e)
                 cached_item = None
@@ -1556,6 +1624,7 @@ async def search(
                         search_started=search_started,
                         deep=deep,
                         hedge_tracker=hedge_tracker,
+                        reuse_completed=reuse_completed,
                     )
                 except PreemptedError:
                     if priority >= 1:
@@ -1563,7 +1632,10 @@ async def search(
                         return None
                     raise
 
-            if fresh_cache is not None and res is not None:
+            mixed_partial = res is not None and res.partial and any(
+                s.name in w.sites for w in getattr(settings, "chrome_workers", ())
+            )
+            if fresh_cache is not None and res is not None and not mixed_partial:
                 try:
                     fresh_cache.put(q, s.name, res)
                 except Exception as e:
@@ -1578,5 +1650,14 @@ async def search(
                 log.exception("Исключение в on_site_done для сайта %s: %s", s.name, e)
         return res
 
-    results = await asyncio.gather(*(guarded(s) for s in sites))
-    return [r for r in results if r is not None]
+    order = list(range(len(sites)))
+    workers = getattr(settings, "chrome_workers", ())
+    if workers and 1 < limit < len(sites):
+        # Иначе первые N задач могут занять весь семафор ожиданием одного телефона.
+        # Стартуем один сайт только для телефона и сразу даём работу доступным серверам.
+        mixed = [i for i, s in enumerate(sites) if chrome_worker.supported(s, q)
+                 and any(s.name in worker.sites for worker in workers)]
+        others = [i for i in order if i not in mixed]
+        order = others[:1] + mixed + others[1:]
+    results = await asyncio.gather(*(guarded(sites[i]) for i in order))
+    return [r for _, r in sorted(zip(order, results)) if r is not None]

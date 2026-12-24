@@ -1,0 +1,24 @@
+Match User avia-chrome-link
+    AuthorizedKeysFile /etc/avia-chrome-link/authorized_keys
+    AuthenticationMethods publickey
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    PubkeyAuthentication yes
+    AllowAgentForwarding no
+    # OpenSSH 9.6 also checks the remote forwarding flag for Unix sockets.
+    # Deny every TCP listener and destination separately.
+    AllowTcpForwarding remote
+    PermitListen none
+    PermitOpen none
+    AllowStreamLocalForwarding remote
+    StreamLocalBindMask 0117
+    StreamLocalBindUnlink yes
+    GatewayPorts no
+    MaxSessions 0
+    ForceCommand /usr/sbin/nologin
+    ClientAliveInterval 15
+    ClientAliveCountMax 3
+    PermitTunnel no
+    PermitTTY no
+    PermitUserRC no
+    X11Forwarding no

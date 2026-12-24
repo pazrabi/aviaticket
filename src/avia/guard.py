@@ -58,6 +58,14 @@ class SearchGuard:
         self._inflight: dict[tuple[str, Hashable], _InFlight] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._last_starts: dict[str, float] = {}
+        self._paused_until: dict[str, float] = {}
+
+    def pause_site(self, site: str, seconds: float = 3600) -> None:
+        """Общая пауза источника для всей очереди, включая подписки и фон."""
+        self._paused_until[site] = max(self._paused_until.get(site, 0), self.clock() + seconds)
+
+    def site_paused(self, site: str) -> bool:
+        return self._paused_until.get(site, 0) > self.clock()
 
     def _get_lock(self, site: str) -> asyncio.Lock:
         lock = self._locks.get(site)
@@ -75,7 +83,7 @@ class SearchGuard:
         """Возвращает (найдено, значение) из кэша с проверкой TTL."""
         if cache_key in self._cache:
             ts, val = self._cache[cache_key]
-            if self.clock() - ts < self.cache_ttl:
+            if 0 <= self.clock() - ts < self.cache_ttl:
                 return True, val
             del self._cache[cache_key]
         return False, None
@@ -88,9 +96,13 @@ class SearchGuard:
         retry_delay: float | None = None,
         live: bool = False,
         cache_if: Callable[[Any], bool] | None = None,
+        reuse_completed: bool = True,
     ) -> tuple[T, bool]:
         """Выполняет поиск через factory с кэшированием, защитой сайта и повтором при сбое."""
         cache_key = (key_site, key_query)
+        if not reuse_completed:
+            # Внешний кэш уже проверил возраст. Общий текущий запрос, паузы и блокировки остаются.
+            self._cache.pop(cache_key, None)
 
         while True:
             # 1. Быстрая проверка кэша без ожидания блокировок
@@ -179,6 +191,7 @@ class SearchGuard:
         self._cache.clear()
         self._inflight.clear()
         self._last_starts.clear()
+        self._paused_until.clear()
         self._locks.clear()
 
 

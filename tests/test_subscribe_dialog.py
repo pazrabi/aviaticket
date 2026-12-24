@@ -167,7 +167,7 @@ def test_subscribe_snapshot_expired(dialog):
     """При устаревшем снимке поиск сообщает об этом."""
     rep = dialog.on_callback(106, "track:d1")[0]
     assert "Результаты устарели" in rep.text
-    assert rep.keyboard == [[("Найти билеты", "menu:go")]]
+    assert rep.keyboard == [[("История поиска", "menu:history")], [("Найти билеты", "menu:go")]]
 
 
 def test_my_subscriptions_list_empty_and_items(dialog, subs):

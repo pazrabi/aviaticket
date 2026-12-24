@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 import logging
 import sqlite3
 import time
@@ -23,6 +23,7 @@ from typing import Any
 import httpx
 import pytest
 
+from avia import tp_recent
 from avia.bot import Bot
 from avia.config import Settings, SiteConfig, load_settings
 from avia.criteria import SearchCriteria
@@ -785,6 +786,42 @@ async def test_round_trip_line_duration_sum_not_taken_for_one_leg(tmp_path, monk
 
 
 # --- метрики в searches --------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("age,shown", [(154, True), (300, False), (14_400, False)])
+async def test_timed_preview_is_only_a_hint_before_first_live_fare(tmp_path, monkeypatch, age, shown):
+    bot = make_bot(tmp_path, preview=True)
+    bot.s.tp_preview_fresh_only = True
+    puts, history = spy_store(bot), spy_history(bot)
+    query = replace(QUERY, depart=date.today() + timedelta(days=30))
+    legacy = FakeCache()
+    calls = []
+
+    async def latest(q, token):
+        calls.append((q, token))
+        now = datetime.now(timezone.utc)
+        return tp_recent.parse_response({"success": True, "data": [{
+            "origin": q.origin, "destination": q.destination, "depart_date": q.depart.isoformat(),
+            "found_at": (now - timedelta(seconds=age)).isoformat(), "value": 3824,
+            "trip_class": 0, "show_to_affiliates": True, "actual": True,
+        }]}, q, now)
+
+    monkeypatch.setattr(tp_recent, "fetch", latest)
+    search = await run(bot, monkeypatch, PLAN, legacy, query=query)
+    assert calls == [(query, TOKEN)] and not legacy.calls
+    waits = [html_to_plain(c.params["text"]) for c in wait_calls(bot)]
+    hints = [s for s in waits if "кэш Авиасейлс" in s]
+    assert bool(hints) is shown
+    assert all(money(3824, "RUB") in s and "МСК" in s and "пока от" not in s for s in hints)
+    assert any("пока от" in s for s in waits)
+    assert [c.params["text"] for c in final_cards(bot)] == full_chunks(search, query)
+    assert puts == history == [sorted(LIVE)]
+    assert metric_sites(tmp_path) == set(LIVE)
+    row = last_search_row(tmp_path)
+    assert row["preview_min_price"] == (3824 if shown else None)
+    assert row["full_min_price"] == PRICES["aviasales"]
+    assert_search_closed(bot)
 
 
 @pytest.mark.asyncio

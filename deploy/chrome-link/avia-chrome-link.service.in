@@ -1,0 +1,49 @@
+[Unit]
+Description=Reverse SSH connection for the Aviaticket Chromium worker
+Wants=network-online.target
+Requires=avia-chrome-worker.socket
+After=network-online.target avia-chrome-worker.socket
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=avia-chrome-link
+Group=avia-chrome-link
+UMask=0077
+LoadCredential=identity:/etc/avia-chrome-link/identity
+ExecStart=/usr/bin/ssh -F /dev/null -NT -p 22 \
+    -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none \
+    -o PreferredAuthentications=publickey -o PasswordAuthentication=no \
+    -o KbdInteractiveAuthentication=no -o HostKeyAlias=avia-chrome-moscow \
+    -o HostKeyAlgorithms=ssh-ed25519 -o StrictHostKeyChecking=yes \
+    -o UpdateHostKeys=no -o VerifyHostKeyDNS=no \
+    -o UserKnownHostsFile=/etc/avia-chrome-link/known_hosts \
+    -o GlobalKnownHostsFile=/dev/null -o ForwardAgent=no -o ForwardX11=no \
+    -o ControlMaster=no -o ControlPath=none -o PermitLocalCommand=no \
+    -o ExitOnForwardFailure=yes -o ConnectTimeout=8 -o ConnectionAttempts=1 \
+    -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -i %d/identity \
+    -R /run/avia-chrome-bulgaria/worker.sock:/run/avia-chrome-worker/worker.sock \
+    avia-chrome-link@@COORDINATOR@
+Restart=always
+RestartSec=5s
+TimeoutStopSec=12s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=@COORDINATOR@/32
+
+[Install]
+WantedBy=multi-user.target

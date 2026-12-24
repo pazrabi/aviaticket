@@ -1,0 +1,16 @@
+[Unit]
+Description=Private Aviaticket Chromium job socket
+After=systemd-tmpfiles-setup.service
+
+[Socket]
+ListenStream=/run/avia-chrome-worker/worker.sock
+SocketUser=root
+SocketGroup=avia-chrome-link
+SocketMode=0660
+DirectoryMode=0750
+Accept=yes
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

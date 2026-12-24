@@ -36,6 +36,7 @@ from .clouds.messages import styled
 from .config import Settings, load_settings
 from .criteria import SearchCriteria
 from .deep_cache import DeepCache
+from .droidhub import hub_client
 from .fresh_cache import FreshCache
 from .dialog import (
     HELP,
@@ -72,6 +73,7 @@ from .store import ResultStore
 from .subscriptions import NotifyRules, SubscriptionStore
 from .tg_text import html_to_plain, split_html
 from .tp_preview import missing_token, preview_enabled, preview_metrics, run_preview, stop_preview
+from .tp_recent import PREVIEW_AGE
 from .sub_prefilter import SubPrefilter
 from .sub_prefilter import missing_token as sub_prefilter_missing_token
 from .sub_prefilter import prefilter_enabled as sub_prefilter_enabled
@@ -163,6 +165,8 @@ class WaitMessageUpdater:
         self.site_names = {site.name for site in sites}
         self.results_by_site: dict[str, SiteResult] = {}
         self.preview_line: str | None = None  # П32: строка кэша Aviasales под шапкой; None — строки нет
+        self._preview_until: float | None = None
+        self._preview_timer: asyncio.Task[None] | None = None
         self.last_edit_time: float = float("-inf")
         self.last_rendered_text: str = self._render()
         self.closed: bool = False
@@ -183,19 +187,44 @@ class WaitMessageUpdater:
             lines.append(status)
         if not total:
             lines.append(self.footer)
-        if self.preview_line:
+        if self.preview_line and (self._preview_until is None or time.time() < self._preview_until):
             lines.append(self.preview_line)
         return "\n".join(lines)
+
+    def _has_price(self) -> bool:
+        # Подсказка с ограничением времени доступна только без пользовательских фильтров.
+        return any(r.ok and any(o.price > 0 and o.currency == self.currency for o in r.offers)
+                   for r in self.results_by_site.values())
+
+    def clear_timed_preview(self) -> None:
+        if self._preview_timer is not None:
+            self._preview_timer.cancel()
+            self._preview_timer = None
+        if self._preview_until is not None:
+            self._preview_until = None
+            self.preview_line = None
+
+    async def _expire_preview(self, deadline: float) -> None:
+        await asyncio.sleep(max(0.0, deadline - time.time()))
+        async with self._lock:
+            if self.closed or self._preview_until != deadline:
+                return
+            self._preview_timer = None
+            self.clear_timed_preview()
+            await self._push_edit(time.monotonic(), force=True)
 
     async def on_site_done(self, res: SiteResult) -> None:
         async with self._lock:
             self.results_by_site[res.site] = res
             if not self.closed:
                 now = time.monotonic()
-                if self.last_edit_time == float("-inf") or (now - self.last_edit_time >= self.min_interval):
+                if self._preview_until is not None and self._has_price():
+                    self.clear_timed_preview()
+                    await self._push_edit(now, force=True)
+                elif self.last_edit_time == float("-inf") or (now - self.last_edit_time >= self.min_interval):
                     await self._push_edit(now)
 
-    async def show_preview(self, line: str) -> bool:
+    async def show_preview(self, line: str, *, valid_until: float | None = None) -> bool:
         """П32: строка кэша под шапкой, правка сразу; True — сообщение ожидания её показывает.
 
         Правка не прошла или задачу сняли посреди правки (конец поиска) — строку не держим: иначе она всплывёт
@@ -204,18 +233,30 @@ class WaitMessageUpdater:
         async with self._lock:
             if self.closed or self.message_id is None:
                 return False
+            if valid_until is not None and (time.time() >= valid_until or self._has_price()):
+                return False
+            self.clear_timed_preview()
+            self._preview_until = valid_until
             self.preview_line = line
             shown = False
             try:
                 await self._push_edit(time.monotonic(), force=True)
-                shown = self.last_rendered_text == self._render()
+                shown = self.last_rendered_text == self._render() and line in self.last_rendered_text
+                if valid_until is not None and shown:
+                    self._preview_timer = asyncio.create_task(self._expire_preview(valid_until))
+                elif valid_until is not None and line in self.last_rendered_text:
+                    # Отправка заняла остаток срока жизни подсказки.
+                    self.clear_timed_preview()
+                    await self._push_edit(time.monotonic(), force=True)
             finally:
                 if not shown:
+                    self.clear_timed_preview()
                     self.preview_line = None
             return shown
 
     async def flush(self) -> None:
         async with self._lock:
+            self.clear_timed_preview()
             now = time.monotonic()
             await self._push_edit(now, force=True)
             self.closed = True
@@ -348,6 +389,8 @@ class Bot:
         self._trial_notified: dict[str, float] = {}
         if missing_token(settings):
             log.warning("TP_PREVIEW=1, но TP_TOKEN пуст: предварительных цен из кэша Aviasales не будет")
+        elif preview_enabled(settings) and getattr(settings, "tp_preview_fresh_only", False):
+            log.info("tp_preview mode=fresh max_age_s=%d", PREVIEW_AGE.total_seconds())
         # КТ4, работа 2: предфильтр подписок по кэшу Aviasales; без флага или токена — None, сбор как сейчас
         self.sub_prefilter: SubPrefilter | None = None
         if sub_prefilter_enabled(settings) and self.subs is not None:
@@ -740,6 +783,12 @@ class Bot:
             early: EarlyCard | None = None
             preview_task: asyncio.Task | None = None  # П32: строка кэша Aviasales в сообщении ожидания
             try:
+                fresh_cache = getattr(self, "fresh_cache", None)
+                if req.refresh:
+                    self.deep_cache.discard(q)
+                    if fresh_cache is not None:
+                        for site in enabled_sites:
+                            fresh_cache.discard(q, site.name)
                 search_task = asyncio.create_task(
                     _search_call(
                         search,
@@ -749,8 +798,8 @@ class Bot:
                         search_id=search_id,
                         samples_dir=self.s.storage_dir / "samples",
                         on_site_done=updater.on_site_done if watch is None else watch.on_site_done,
-                        fresh_cache=None if req.refresh else getattr(self, "fresh_cache", None),
-                        fresh_max_age=float(getattr(self.s, "fresh_max_age_seconds", 600.0)),
+                        fresh_cache=fresh_cache,
+                        fresh_max_age=0.0 if req.refresh else float(getattr(self.s, "fresh_max_age_seconds", 600.0)),
                     )
                 )
                 if not req.refresh and preview_enabled(self.s):
@@ -782,6 +831,7 @@ class Bot:
             finally:
                 self._active_searches -= 1
                 preview = await stop_preview(preview_task)  # кэш не ответил к концу поиска — строки уже не будет
+                updater.clear_timed_preview()
 
             try:
                 await updater.flush()
@@ -2292,7 +2342,7 @@ class Bot:
         headers = {}
         if self.s.droidhub_token:
             headers["Authorization"] = f"Bearer {self.s.droidhub_token.strip()}"
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with hub_client(self.s, timeout=10.0) as client:
             resp = await client.get(url, headers=headers)
             if resp.status_code != 200:
                 raise RuntimeError(f"HTTP {resp.status_code}")

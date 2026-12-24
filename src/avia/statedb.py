@@ -275,11 +275,11 @@ SCHEMA_VERSION = MIGRATIONS[-1][0]
 
 def _schema_groups() -> dict[str, str]:
     """{таблица: старый файл} по SCHEMA сторов владельца: таблицы, созданные уже в avia.sqlite."""
-    from . import history, metrics, subscriptions, users
+    from . import group_store, history, metrics, subscriptions, users
 
     out: dict[str, str] = {}
     for group, module in (("users", users), ("subscriptions", subscriptions), ("history", history),
-                          ("metrics", metrics)):
+                          ("subscriptions", group_store), ("metrics", metrics)):
         for name in re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", module.SCHEMA):
             out[name] = group
     return out

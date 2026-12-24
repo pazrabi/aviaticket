@@ -6,7 +6,9 @@
 """
 from __future__ import annotations
 
-from ..models import Offer, Query
+from datetime import datetime
+
+from ..models import Leg, Offer, Query
 
 ENDPOINT = "https://api.travelpayouts.com/aviasales/v3/prices_for_dates"
 SITE_URL = "https://www.aviasales.ru"
@@ -15,7 +17,7 @@ SITE_URL = "https://www.aviasales.ru"
 def format_duration(minutes) -> str | None:
     try:
         m = int(minutes)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if m <= 0:
         return None
@@ -23,39 +25,82 @@ def format_duration(minutes) -> str | None:
 
 
 def search_url(q: Query, marker: str = "") -> str:
-    url = f"{SITE_URL}/search/{q.origin}{q.depart:%d%m}{q.destination}{q.adults}"
+    back = q.return_date.strftime("%d%m") if q.return_date else ""
+    url = f"{SITE_URL}/search/{q.origin}{q.depart:%d%m}{q.destination}{back}{q.adults}"
     return f"{url}?marker={marker}" if marker else url
+
+
+def _local_time(value: object) -> datetime | None:
+    if not isinstance(value, str) or len(value) < 16:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _matches_location(item: dict, field: str, code: str) -> bool:
+    # API может вернуть код города и отдельно код аэропорта из запроса.
+    city, airport = item.get(field), item.get(f"{field}_airport")
+    return (not city and not airport) or code in (city, airport)
+
+
+def _transfers(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
 
 
 def parse_prices_for_dates(payload: dict, q: Query, marker: str = "") -> list[Offer]:
     """Чистая функция: JSON ответа -> список Offer (легко тестировать без сети)."""
     if not isinstance(payload, dict) or not payload.get("success", True):
-        err = payload.get("error") if isinstance(payload, dict) else None
-        raise RuntimeError(f"API вернул ошибку: {err or 'success=false'}")
+        # Ответ об ошибке не выносим в журнал, в нём могут быть параметры доступа.
+        raise RuntimeError("API Travelpayouts вернул ошибку")
     currency = str(payload.get("currency") or q.currency).upper()
+    if currency != q.currency.upper():
+        return []
     offers: list[Offer] = []
     for item in payload.get("data") or []:
+        if not isinstance(item, dict) or isinstance(item.get("price"), bool):
+            continue
+        if not _matches_location(item, "origin", q.origin) or not _matches_location(item, "destination", q.destination):
+            continue
+        if str(item.get("currency") or currency).upper() != currency:
+            continue
+        departure = _local_time(item.get("departure_at"))
+        if not departure or departure.date() != q.depart:
+            continue
+        back = None
+        if q.return_date is not None:
+            returning = _local_time(item.get("return_at"))
+            if not returning or returning.date() != q.return_date:
+                continue
+            back = Leg(
+                depart_at=returning.isoformat(), depart_time=returning.strftime("%H:%M"),
+                transfers=_transfers(item.get("return_transfers")),
+                duration=format_duration(item.get("duration_back")),
+            )
+        elif item.get("return_at"):
+            continue
         try:
             price = int(float(item["price"])) * q.adults
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             continue
         if price <= 0:
             continue
-        departure = str(item.get("departure_at") or "")
         link = item.get("link")
         url = f"{SITE_URL}{link}" if isinstance(link, str) and link.startswith("/") else search_url(q, marker)
         if marker and "marker=" not in url:
             url += ("&" if "?" in url else "?") + f"marker={marker}"
-        transfers = item.get("transfers")
         offers.append(
             Offer(
                 site="aviasales (кэш)",
                 price=price,
                 currency=currency,
-                airline=item.get("airline") or None,
-                depart_time=departure[11:16] if len(departure) >= 16 else None,
-                duration=format_duration(item.get("duration")),
-                transfers=int(transfers) if isinstance(transfers, (int, float)) else None,
+                airline=item.get("airline") if isinstance(item.get("airline"), str) else None,
+                depart_time=departure.strftime("%H:%M"),
+                depart_at=departure.isoformat(),
+                duration=format_duration(item.get("duration_to") if back else item.get("duration")),
+                transfers=_transfers(item.get("transfers")),
+                back=back,
                 url=url,
             )
         )
