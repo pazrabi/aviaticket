@@ -579,6 +579,7 @@ async def _from_browser(
     already_acquired: bool = False,
     role: str = "primary",
     pool_guard: SearchGuard | None = None,
+    tight_fleet: bool = False,
 ) -> tuple[list[Offer], str | None, bool]:
     if attempt_tracker is None:
         attempt_tracker = [0]
@@ -694,9 +695,14 @@ async def _from_browser(
                 else:
                     cur_patience = orig_patience
                     cur_pref_count = orig_preferred_count
+                if priority == 0 and tight_fleet and len(remaining_cands) > 1:
+                    # Телефонов меньше, чем сайтов: не простаиваем по 10-15 с в ожидании одного устройства.
+                    cur_patience = min(cur_patience, 3.0)
                 pref_arg = PreferenceList(remaining_cands, patience=cur_patience, preferred_count=cur_pref_count)
             else:
                 cur_patience = orig_patience
+                if priority == 0 and tight_fleet and len(remaining_cands) > 1:
+                    cur_patience = min(cur_patience, 3.0)
                 pref_arg = remaining_cands
 
             eval_cb = None
@@ -796,6 +802,11 @@ async def _from_browser(
                     fetch_kwargs["evaluate"] = eval_cb
                 if pool_guard is not None:
                     fetch_kwargs["load_server"] = load_server
+                if priority == 0 and search_started is not None:
+                    cap_attr = "deep_safety_seconds" if deep else "live_safety_seconds"
+                    cap_val = float(getattr(settings, cap_attr, 150.0 if deep else 90.0) or 0.0)
+                    if cap_val > 20.0:
+                        fetch_kwargs["retry_deadline"] = search_started + cap_val - 15.0
 
                 snap, finished = await fetch_page_snapshot_any(
                     settings,
@@ -831,6 +842,11 @@ async def _from_browser(
                     t_last_improve=cur_stats.get("t_last_improve"),
                     role=role,
                 )
+                try:
+                    from .speed import get_speed_table
+                    get_speed_table(settings).invalidate()
+                except Exception:
+                    pass
                 raise
 
             cur_stats["finished"] = bool(finished)
@@ -968,6 +984,11 @@ async def _from_browser(
                     t_last_improve=cur_stats.get("t_last_improve"),
                     role=role,
                 )
+                try:
+                    from .speed import get_speed_table
+                    get_speed_table(settings).invalidate()
+                except Exception:
+                    pass
                 raise
             except Exception as exc:
                 exc_str = str(exc).lower()
@@ -988,6 +1009,11 @@ async def _from_browser(
                     t_last_improve=cur_stats.get("t_last_improve"),
                     role=role,
                 )
+                try:
+                    from .speed import get_speed_table
+                    get_speed_table(settings).invalidate()
+                except Exception:
+                    pass
                 raise
 
             # Проверка: неполная выдача без офферов
@@ -1060,6 +1086,15 @@ async def _from_browser(
                     _FUSE_STATE[site.name]["degraded"] = False
             except Exception:
                 pass
+            if offers and used_dev:
+                try:
+                    from .speed import get_speed_table
+                    tbl = get_speed_table(settings)
+                    pst = tbl.get_pair_status(site.name, used_dev, now=now)
+                    if pst.consecutive_failures > 0 or pst.awaiting_trial or pst.in_quarantine:
+                        tbl.invalidate()
+                except Exception:
+                    pass
             if getattr(settings, "price_timeline", True) and offers:
                 try:
                     t = asyncio.create_task(
@@ -1131,6 +1166,7 @@ async def _run_site(
     deep: bool = False,
     hedge_tracker: Any | None = None,
     reuse_completed: bool = True,
+    tight_fleet: bool = False,
 ) -> SiteResult:
     if q.return_date and not site.url_template_rt:
         return SiteResult(
@@ -1327,6 +1363,7 @@ async def _run_site(
                     search_started=search_started,
                     now=now,
                     deep=deep,
+                    tight_fleet=tight_fleet,
                 )
             return await _from_browser(
                 site,
@@ -1341,6 +1378,7 @@ async def _run_site(
                 search_started=search_started,
                 now=now,
                 deep=deep,
+                tight_fleet=tight_fleet,
             )
         except TypeError as e:
             # повтор только для старой сигнатуры _from_browser; TypeError из парсера — настоящая ошибка,
@@ -1376,7 +1414,7 @@ async def _run_site(
             return await _from_browser(
                 site, q, settings, priority=priority, weight=weight, stats=stats, device_order=device_order,
                 search_id=search_id, attempt_tracker=attempt_tracker, search_started=search_started,
-                now=now, deep=deep, pool_guard=g,
+                now=now, deep=deep, pool_guard=g, tight_fleet=tight_fleet,
             )
         else:
             try:
@@ -1565,6 +1603,12 @@ async def search(
             log.warning("Ошибка при расчёте live assignment: %s", e)
             device_assignments = {}
 
+    tight_fleet = False
+    if priority == 0 and device_assignments:
+        unique_phones = {d for devs in device_assignments.values() for d in devs}
+        if unique_phones and len(device_assignments) > len(unique_phones):
+            tight_fleet = True
+
     hedge_tracker = None
     if priority == 0 and getattr(settings, "hedge", True):
         try:
@@ -1576,9 +1620,11 @@ async def search(
 
     async def guarded(s: SiteConfig) -> SiteResult:
         cached_item = None
-        if priority == 0 and not deep and fresh_cache is not None and max_age > 0:
+        if priority == 0 and fresh_cache is not None and max_age > 0:
             try:
-                cached_item = fresh_cache.get(q, s.name, max_age)
+                hit = fresh_cache.get(q, s.name, max_age)
+                if hit is not None and (not deep or (hit[0].ok and not hit[0].partial and bool(hit[0].offers))):
+                    cached_item = hit
             except Exception as e:
                 log.warning("Ошибка чтения fresh_cache для сайта %s: %s", s.name, e)
                 cached_item = None
@@ -1610,9 +1656,9 @@ async def search(
             )
         else:
             dev_order = device_assignments.get(s.name)
-            async with sem:
+            async def _exec_site() -> SiteResult | None:
                 try:
-                    res = await _run_site(
+                    return await _run_site(
                         s,
                         q,
                         settings,
@@ -1625,12 +1671,20 @@ async def search(
                         deep=deep,
                         hedge_tracker=hedge_tracker,
                         reuse_completed=reuse_completed,
+                        tight_fleet=tight_fleet,
                     )
                 except PreemptedError:
                     if priority >= 1:
                         log.info("Сайт %s вытеснен живым поиском (пропуск без ошибки)", s.name)
                         return None
                     raise
+
+            # API-источники не занимают телефоны и браузеры — не должны ждать браузерный семафор.
+            if s.source == "api":
+                res = await _exec_site()
+            else:
+                async with sem:
+                    res = await _exec_site()
 
             mixed_partial = res is not None and res.partial and any(
                 s.name in w.sites for w in getattr(settings, "chrome_workers", ())

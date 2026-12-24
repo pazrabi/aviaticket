@@ -1262,7 +1262,11 @@ class Bot:
                         samples_dir=self.s.storage_dir / "samples",
                         on_site_done=updater.on_site_done,
                         fresh_cache=getattr(self, "fresh_cache", None),
-                        fresh_max_age=0.0,
+                        fresh_max_age=(
+                            self.s.fresh_max_age_seconds
+                            if getattr(self.s, "deep_reuse_complete", True)
+                            else 0.0
+                        ),
                     )
                 )
                 deep_timeout = getattr(self.s, "deep_safety_seconds", 150.0)
@@ -1316,12 +1320,14 @@ class Bot:
             keep_charge = any(r.ok for r in results)
             self._record_metrics("user", results)
             if self.metrics is not None and results:
+                deep_prices = [o.price for r in results if r.ok for o in r.offers]
                 self.metrics.record_search(  # type: ignore[attr-defined]
                     "user",
                     time.monotonic() - t_search0,
                     results,
                     queue_seconds=0.0,
                     cls="deep",
+                    full_min_price=float(min(deep_prices)) if deep_prices else None,
                 )
 
             # Сохраняем в DeepCache

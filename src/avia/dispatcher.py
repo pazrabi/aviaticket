@@ -425,6 +425,7 @@ def plan_live_assignment(
 
         candidates_fn = default_candidates_fn
 
+    chrome_workers = getattr(settings, "chrome_workers", ()) or ()
     eligible_sites: list[SiteConfig] = []
     for s in sites:
         if not getattr(s, "enabled", True):
@@ -433,6 +434,26 @@ def plan_live_assignment(
             continue
         if not (getattr(s, "phone", "") or "").strip():
             continue
+        # Если сайт обслуживается здоровым серверным Chromium (не в карантине и не на пробе),
+        # не отбираем ради него телефон у чисто-телефонных сайтов.
+        server_devs = [w.device for w in chrome_workers if s.name in getattr(w, "sites", ())]
+        if server_devs:
+            has_healthy_server = False
+            for sdev in server_devs:
+                if speed_table is None:
+                    has_healthy_server = True
+                    break
+                try:
+                    pst = speed_table.get_pair_status(s.name, sdev, now=now)
+                except TypeError:
+                    pst = speed_table.get_pair_status(s.name, sdev)
+                except Exception:
+                    pst = None
+                if pst is None or (not getattr(pst, "in_quarantine", False) and not getattr(pst, "awaiting_trial", False)):
+                    has_healthy_server = True
+                    break
+            if has_healthy_server:
+                continue
         is_fused, _ = check_site_fuse(s.name, settings, now=now, consume_probe=False)
         if is_fused:
             continue

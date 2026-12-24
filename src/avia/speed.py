@@ -559,6 +559,9 @@ class SpeedTable:
             st = live if (priority == 0 and live.n >= minimum) or bg.n < minimum else bg
             if priority == 2 and (pair.awaiting_trial or live.n + bg.n < minimum):
                 key = (0, live.n + bg.n, 0)
+            elif priority == 0 and pair.awaiting_trial:
+                # После карантина узел сначала проверяет фон, а не живой пользователь.
+                key = (4, int(dev in servers), st.cost or float("inf"))
             elif st.n < minimum:
                 key = (2, int(dev in servers), 0)
             else:

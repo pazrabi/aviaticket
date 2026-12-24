@@ -24,7 +24,7 @@ sites:
     source: browser
     parser: aviasales
     enabled: true
-    phone: "redmi,realme"   # сначала redmi, чтобы realme оставался для tutu и Яндекса
+    phone: "auto"           # автовыбор по SpeedTable и PhoneRegistry под любой состав телефонов
     phone_patience_seconds: 10
     phone_capture_json: ["/search/v3.2/results"]
     phone_wait_seconds: 45
@@ -40,7 +40,7 @@ sites:
     source: browser
     parser: kupibilet
     enabled: true
-    phone: "redmi,realme"   # сначала redmi, чтобы realme оставался для tutu и Яндекса
+    phone: "auto"           # автовыбор по SpeedTable и PhoneRegistry под любой состав телефонов
     phone_patience_seconds: 15
     phone_wait_seconds: 30
     phone_capture_json: ["/frontend_search"]
@@ -56,7 +56,7 @@ sites:
     parser: tutu
     id_resolver: tutu
     enabled: true
-    phone: "realme,redmi"   # realme первым; redmi подхватывает, когда realme занят (замеры 2026-11-04)
+    phone: "auto"           # автовыбор по SpeedTable и PhoneRegistry под любой состав телефонов
     phone_patience_seconds: 5
     phone_wait_seconds: 25
     phone_capture_json: ["/avia/offers/v2"]
@@ -77,7 +77,7 @@ sites:
     parser: yandex_travel
     id_resolver: yandex
     enabled: true
-    phone: "realme,redmi"
+    phone: "auto"
     phone_patience_seconds: 5
     phone_wait_seconds: 30
     phone_full_wait_seconds: 45
@@ -94,7 +94,7 @@ sites:
     source: browser
     parser: ozon_travel
     enabled: true
-    phone: "redmi,realme"   # сначала redmi, чтобы realme оставался для tutu и Яндекса
+    phone: "auto"           # автовыбор по SpeedTable и PhoneRegistry под любой состав телефонов
     phone_patience_seconds: 10
     phone_wait_seconds: 30
     phone_capture_json: ["aviaSearchResult"]
@@ -110,7 +110,7 @@ sites:
     parser: ttravel
     enabled: true
     # 2026-11-09: хаб снова отдаёт startStreaming (проверено на redmi9t), сайт опять в боевом режиме
-    phone: "redmi9t,huawei2,galaxya12"
+    phone: "auto"
     phone_patience_seconds: 10
     phone_capture_json: ["startStreaming"]
     phone_wait_seconds: 30
@@ -126,7 +126,7 @@ sites:
     parser: city_travel
     enabled: true
     stage: live
-    phone: "galaxya12,huawei2"
+    phone: "auto"
     phone_patience_seconds: 10
     phone_wait_seconds: 25
     url_template: "https://city.travel/avia/search/{origin}/{destination}/E/{dd_mm_yyyy}/0/{adults}-0-0/0/0/0/00000000000000000000000000000000"
