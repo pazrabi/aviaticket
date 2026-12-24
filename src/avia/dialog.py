@@ -70,7 +70,8 @@ HELP = (
     "В «Ещё» есть текстовый список.\n\n"
     "В билете можно следить за конкретным вылетом или всем маршрутом.\n"
     "/history — повторить поиск или изменить условия\n"
-    "/tracking — подписки на цены\n/view — вид сообщений\n/sky — небо по времени города"
+    "/tracking — отслеживания цен\n"
+    "/settings — настройки интерфейса (/view, /sky)"
 )
 
 
@@ -231,24 +232,31 @@ class Dialog:
         store: ResultStore | None = None,
         today: Callable[[], date] | None = None,
         subs: SubscriptionStore | None = None,
+        billing: Any | None = None,
     ):
         self.sessions: dict[int | str, Session] = sessions if sessions is not None else {}
         self.store: ResultStore = store if store is not None else ResultStore()
         self.today: Callable[[], date] = today if today is not None else date.today
         self.subs: SubscriptionStore | None = subs
+        self.billing = billing
         if self.subs is not None:
             self.store.on_search = self.subs.remember_search
 
     def start_menu(self, chat_id: int | str) -> Reply:
         self.sessions[chat_id] = Session(step=Step.MENU)
+        rows: list[list[tuple[str, str]]] = [
+            [("Найти билеты", "menu:go")],
+            [HISTORY_BUTTON],
+        ]
+        if self.billing is not None:
+            rows.append([("Отслеживания", "menu:track"), ("Подписки", "pay:menu")])
+        else:
+            rows.append([("Отслеживания", "menu:track")])
+        rows.append([("Настройки", "settings:open"), ("Помощь", "menu:help")])
         return Reply(
             text=MENU_TEXT,
             surface="home",
-            keyboard=[
-                [("Найти билеты", "menu:go")],
-                [HISTORY_BUTTON],
-                [("Подписки", "menu:track"), ("Помощь", "menu:help")],
-            ],
+            keyboard=rows,
         )
 
     @staticmethod
@@ -256,7 +264,7 @@ class Dialog:
         return Reply(text=HELP, answer=answer, keyboard=[
             [("Найти билеты", "menu:go")],
             [HISTORY_BUTTON],
-            [("Вид сообщений", "view:open"), ("Небо", "sky:open")],
+            [("Настройки", "settings:open"), ("В меню", "menu:menu")],
         ])
 
     def _recent_searches(self, chat_id: int | str, action: str = "list", value: str = "") -> Reply:
@@ -686,7 +694,7 @@ class Dialog:
 
     def _my_subscriptions(self, chat_id: int | str) -> list[Reply]:
         subs = self.subs.list_active(int(chat_id)) if self.subs else []
-        rows = [[("Найти билеты", "menu:go")], [("Вид сообщений", "view:open"), ("Небо", "sky:open")]]
+        rows = [[("Найти билеты", "menu:go")], [("В меню", "menu:menu")]]
         if not subs:
             text = ("Отслеживание недоступно." if self.subs is None
                     else "<b>Пока нет отслеживаний</b>\nНайдите маршрут и нажмите «Следить за ценой».")
@@ -708,11 +716,26 @@ class Dialog:
         sid = sub.id
         lines = self._subscription_lines(sub)
         lines.append(f"Уведомления · {NOTIFICATION_MODES[sub.notification_mode]}")
+        show_plus_btn = False
+        if self.billing is not None:
+            from .billing import _fmt_date
+
+            user_tier = self.billing.effective_for_user(sub.chat_id)
+            if user_tier.name == "plus" and user_tier.valid_until is not None:
+                lines.append(f"✨ Plus активен до {_fmt_date(user_tier.valid_until)} (проверки каждые 30–60 мин)")
+            elif user_tier.name == "free":
+                ent = self.billing.active_entitlement_for_sub(sid)
+                if ent is not None:
+                    lines.append(f"✨ Про-режим активен до {_fmt_date(ent.valid_until)}")
+                else:
+                    show_plus_btn = True
         rows = [[("Изменить бюджет" if sub.threshold is not None else "Задать бюджет", f"thr:{sid}")]]
         if sub.threshold is not None:
             rows[0].append(("Убрать бюджет", f"clearbudget:{sid}"))
+        rows.append([("Режим уведомлений", f"submodes:{sid}"), ("История цен", f"hist:sub:{sid}")])
+        if show_plus_btn:
+            rows.append([("🎫 Проверять в 2× чаще · Plus", "pay:menu")])
         rows.extend([
-            [("Режим уведомлений", f"submodes:{sid}"), ("История цен", f"hist:sub:{sid}")],
             [("Отключить отслеживание", f"unsub:{sid}")],
             [("Мои отслеживания", "menu:track")],
         ])
@@ -726,7 +749,25 @@ class Dialog:
             return [Reply(text="Подписка не найдена", answer="Подписка не найдена",
                           keyboard=[[("Мои отслеживания", "menu:track")]])]
         if action == "restore":
-            if self.subs.restore(sub.id, int(chat_id), self.today(), MAX_SUBSCRIPTIONS):
+            restore_limit = MAX_SUBSCRIPTIONS
+            if self.billing is not None:
+                from .billing import tier_for_plan
+
+                user_tier = self.billing.effective_for_user(int(chat_id))
+                if sub.flight_filter and not user_tier.allow_flight_filter:
+                    sub_tier = self.billing.effective_for_sub(sub.id, int(chat_id))
+                    if not sub_tier.allow_flight_filter:
+                        return [Reply(
+                            text="Отслеживание одного нужного вылета доступно в Aviaticket Plus (от 75 ⭐).",
+                            keyboard=[
+                                [("🎫 Plus · 30 дней — 150 ⭐", "pay:buy:plus_30d")],
+                                [("🎫 7 дней — 75 ⭐", "pay:buy:plus_7d"), ("Подробнее", "pay:menu")],
+                                [("Мои отслеживания", "menu:track")],
+                            ],
+                        )]
+                free_cap = tier_for_plan("free", settings=self.billing.s).trip_cap
+                restore_limit = max(user_tier.trip_cap, free_cap + self.billing.paid_personal_slots(int(chat_id)))
+            if self.subs.restore(sub.id, int(chat_id), self.today(), restore_limit):
                 return [self._subscription_reply(sub, answer="Отслеживание восстановлено", edit=True)]
             return [Reply(text="Не удалось вернуть отслеживание. Проверьте свободное место и даты.",
                           keyboard=[[("Мои отслеживания", "menu:track")]])]
@@ -792,7 +833,30 @@ class Dialog:
             ),
             None,
         )
-        if existing is None and len(active_subs) >= MAX_SUBSCRIPTIONS:
+        if existing is None and self.billing is not None:
+            from .billing import (
+                flight_filter_paywall_text,
+                tier_for_plan,
+                trip_paywall_text,
+            )
+
+            uid = int(chat_id)
+            user_tier = self.billing.effective_for_user(uid)
+            plus_rows: list[list[tuple[str, str]]] = [
+                [("🎫 Plus · 30 дней — 150 ⭐", "pay:buy:plus_30d")],
+                [("🎫 7 дней — 75 ⭐", "pay:buy:plus_7d"), ("Подробнее", "pay:menu")],
+                [("🔔 Мои отслеживания", "menu:track")],
+            ]
+            if pin and not user_tier.allow_flight_filter:
+                label = f"{city_name(snap.query.origin)} → {city_name(snap.query.destination)}, {date_ru(snap.query.depart)}"
+                return [Reply(text=flight_filter_paywall_text(label), keyboard=plus_rows)]
+            free_cap = tier_for_plan("free", settings=self.billing.s).trip_cap
+            allowed_cap = max(user_tier.trip_cap, free_cap + self.billing.paid_personal_slots(uid))
+            if len(active_subs) >= allowed_cap:
+                first = active_subs[0]
+                active_route = f"{city_name(first.origin)} → {city_name(first.destination)}"
+                return [Reply(text=trip_paywall_text(active_route), keyboard=plus_rows)]
+        elif existing is None and len(active_subs) >= MAX_SUBSCRIPTIONS:
             return [
                 Reply(
                     text=f"⚠️ Лимит отслеживаний: {MAX_SUBSCRIPTIONS}. Отключите ненужное, чтобы добавить новое.",

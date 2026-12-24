@@ -35,6 +35,42 @@ LABELS = {
 }
 
 
+def settings_page(view: View) -> Page:
+    """Единый раздел настроек интерфейса (вид сообщений, небо и будущие опции)."""
+    preset_label = next(
+        (title for key, title in zip(PRESETS, ("коротко", "обычно", "подробно")) if view.preset(key) == view),
+        "свои поля",
+    )
+    notify_kind = "картинки" if view.cards else "текст"
+    board_kind = "картинки" if view.images else "текст"
+    design_parts = [
+        "обложка вкл." if view.cover else "обложка выкл.",
+        "значки вкл." if view.icons else "значки выкл.",
+    ]
+    if view.caption:
+        design_parts.append("цена в подписи")
+    now = local_clock(view.zone)
+    scene = view.scene(now)
+    sky_label = f"{zone_name(view.zone)} · {now:%H:%M} · {SKIES[scene].lower()}" if now else SKIES[scene]
+    sky_icon = "moon" if scene == "night" else "sun"
+    text = (
+        "<b>Настройки</b>\n\n"
+        f"• Уведомления: <b>{notify_kind}</b> · {preset_label}\n"
+        f"• Табло и билеты: <b>{board_kind}</b>\n"
+        f"• Оформление: {' · '.join(design_parts)}\n"
+        f"• Фон: <b>{escape(sky_label)}</b>\n\n"
+        "Выберите раздел:"
+    )
+    rows = [
+        [
+            btn(icon(view, "mail", "Вид сообщений"), "view:open", BLUE),
+            btn(icon(view, sky_icon, "Фон"), "sky:open", BLUE),
+        ],
+        [btn("‹ В меню", "menu:menu")],
+    ]
+    return Page(text, rows)
+
+
 def view_page(v: View, tab: str, example: Change | None = None, *, index: int = 0, count: int = 0) -> Page:
     def choice(text: str, action: str, on: bool = False):
         suffix = f":{index}" if count > 1 else ""
@@ -115,14 +151,14 @@ def sky_page(view: View) -> Page:
     label = f"{escape(zone_name(view.zone))} · {now:%H:%M} · {SKIES[scene].lower()}" if now else SKIES[scene]
     text = (
         f"<b>{label}</b>\nПриветствие и табло могут меняться по часам вашего города."
-        "\n\nНа билете и в уведомлении небо зависит от местного времени вылета."
+        "\n\nНа билете и в уведомлении фон зависит от местного времени вылета."
     )
     if not view.cover:
         text += "\nОбложка скрыта. Включите её в /view."
     rows = [
         [btn(icon(view, "origin", "Изменить город" if now else "По времени моего города"), "sky:page:0", BLUE)],
         [btn(("✓ " if not now else "") + "Всегда закат", "sky:reset")],
-        [btn(icon(view, "done", "Готово"), "menu:menu", GREEN)],
+        [btn("‹ К настройкам", "settings:open"), btn(icon(view, "done", "Готово"), "menu:menu", GREEN)],
     ]
     return Page(text, rows, partial(cover, scene), text, scene)
 

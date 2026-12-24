@@ -75,7 +75,12 @@ def _observed(trip: GroupTrip) -> str:
     return f"<i>Цена на {date_ru(dt.date())}, {dt:%H:%M} мск</i>"
 
 
-def card(trip: GroupTrip) -> tuple[str, dict]:
+def card(
+    trip: GroupTrip,
+    *,
+    badge: str | None = None,
+    show_upsell: bool = False,
+) -> tuple[str, dict]:
     """Постоянное сообщение поездки. Отметки покупателей не меняют число мест в запросе."""
     sub = trip.sub
     q = sub.query()
@@ -83,7 +88,10 @@ def card(trip: GroupTrip) -> tuple[str, dict]:
     filters = sub.criteria.describe()
     if sub.baggage_mode != "any":
         filters.insert(0, "с багажом" if sub.baggage_mode == "with" else "без багажа")
-    lines = ["✈️ " + trip_title(q), escape(" · ".join([scope, *filters])), ""]
+    lines = ["✈️ " + trip_title(q), escape(" · ".join([scope, *filters]))]
+    if badge:
+        lines.append(escape(badge))
+    lines.append("")
     if not trip.available and (trip.offer or sub.last_checked_at is not None):
         lines.append("<b>Сейчас нет подходящих билетов</b>")
     if trip.offer:
@@ -116,6 +124,8 @@ def card(trip: GroupTrip) -> tuple[str, dict]:
         ],
         [btn("Настройки", f"grp:settings:{sub.id}"), btn("Все поездки", "grp:list")],
     ]
+    if show_upsell:
+        rows.append([btn("✨ Plus · до 3 отслеживаний и пороги", "pay:plus:grp")])
     return "\n".join(lines), {"inline_keyboard": rows}
 
 
@@ -157,7 +167,7 @@ def ticket(trip: GroupTrip) -> tuple[str, dict]:
     return split_html(text)[0], {"inline_keyboard": rows}
 
 
-def _reason(trip: GroupTrip, price: int) -> str | None:
+def _reason(trip: GroupTrip, price: int, *, min_pct: int = 3) -> str | None:
     baseline = trip.baseline
     sub = trip.sub
     mode = sub.notification_mode
@@ -165,17 +175,17 @@ def _reason(trip: GroupTrip, price: int) -> str | None:
         return None
     if sub.threshold is not None and price <= sub.threshold < baseline:
         return "🎯 Цена в пределах бюджета · до " + money(sub.threshold, "RUB")
-    if mode in {"drop", "changes"} and (baseline - price) * 100 >= 3 * baseline:
+    if mode in {"drop", "changes"} and (baseline - price) * 100 >= min_pct * baseline:
         return "📉 Цена снизилась"
-    if mode == "changes" and (price - baseline) * 100 >= 3 * baseline:
+    if mode == "changes" and (price - baseline) * 100 >= min_pct * baseline:
         return "📈 Цена выросла"
     return None
 
 
-def next_baseline(trip: GroupTrip, offer: Offer) -> int:
+def next_baseline(trip: GroupTrip, offer: Offer, *, min_pct: int = 3) -> int:
     """Мелкие движения суммируются. Выход за бюджет разрешает новое уведомление о входе."""
     sub, before, now = trip.sub, trip.baseline, offer.price
-    if not before or _reason(trip, now) or sub.notification_mode in {"silent", "budget"}:
+    if not before or _reason(trip, now, min_pct=min_pct) or sub.notification_mode in {"silent", "budget"}:
         return now
     if sub.notification_mode == "drop" and now > before:
         return now
@@ -184,9 +194,9 @@ def next_baseline(trip: GroupTrip, offer: Offer) -> int:
     return before
 
 
-def alert(trip: GroupTrip, offer: Offer) -> str | None:
+def alert(trip: GroupTrip, offer: Offer, *, min_pct: int = 3) -> str | None:
     """Уведомление о цене отдельно от тихого обновления карточки."""
-    reason = _reason(trip, offer.price)
+    reason = _reason(trip, offer.price, min_pct=min_pct)
     if not reason or not trip.baseline:
         return None
     q = trip.sub.query()

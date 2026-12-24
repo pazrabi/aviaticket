@@ -73,31 +73,36 @@ def truncate_text(text: str, max_chars: int = 3800) -> str:
     return cut + "\n\n… [часть данных обрезана]"
 
 
-def make_home_keyboard() -> dict[str, Any]:
+def make_home_keyboard(*, billing_enabled: bool = False) -> dict[str, Any]:
     """Inline-кнопки главного меню (по 2 в ряд)."""
-    return {
-        "inline_keyboard": [
-            [
-                {"text": "📊 Обзор", "callback_data": "adm:over"},
-                {"text": "🌐 Парсинг", "callback_data": "adm:parse:24h"},
-            ],
-            [
-                {"text": "👥 Пользователи", "callback_data": "adm:users"},
-                {"text": "🗄 База", "callback_data": "adm:db"},
-            ],
-            [
-                {"text": "🎫 Билеты", "callback_data": "adm:tickets"},
-                {"text": "🔔 Подписки", "callback_data": "adm:subs"},
-            ],
-            [
-                {"text": "📱 Телефоны", "callback_data": "adm:ph"},
-                {"text": "🛟 Бэкапы", "callback_data": "adm:backup"},
-            ],
-            [
-                {"text": "🔄 Обновить", "callback_data": "adm:home"},
-            ],
-        ]
-    }
+    rows = [
+        [
+            {"text": "📊 Обзор", "callback_data": "adm:over"},
+            {"text": "🌐 Парсинг", "callback_data": "adm:parse:24h"},
+        ],
+        [
+            {"text": "👥 Пользователи", "callback_data": "adm:users"},
+            {"text": "🗄 База", "callback_data": "adm:db"},
+        ],
+        [
+            {"text": "🎫 Билеты", "callback_data": "adm:tickets"},
+            {"text": "🔔 Подписки", "callback_data": "adm:subs"},
+        ],
+        [
+            {"text": "📱 Телефоны", "callback_data": "adm:ph"},
+            {"text": "🛟 Бэкапы", "callback_data": "adm:backup"},
+        ],
+    ]
+    if billing_enabled:
+        rows.append([
+            {"text": "💰 Звёзды", "callback_data": "adm:stars"},
+            {"text": "🔄 Обновить", "callback_data": "adm:home"},
+        ])
+    else:
+        rows.append([
+            {"text": "🔄 Обновить", "callback_data": "adm:home"},
+        ])
+    return {"inline_keyboard": rows}
 
 
 def make_section_keyboard(section: str, period: str = "24h") -> dict[str, Any]:
@@ -155,6 +160,36 @@ def make_section_keyboard(section: str, period: str = "24h") -> dict[str, Any]:
                 [
                     {"text": "◀ Назад", "callback_data": "adm:home"},
                     {"text": "🔄 Обновить", "callback_data": "adm:backup"},
+                ],
+            ]
+        }
+    if section == "users":
+        return {
+            "inline_keyboard": [
+                [{"text": "🎁 Выдать Plus", "callback_data": "adm:grant"}],
+                [
+                    {"text": "◀ Назад", "callback_data": "adm:home"},
+                    {"text": "🔄 Обновить", "callback_data": "adm:users"},
+                ],
+            ]
+        }
+    if section == "stars":
+        return {
+            "inline_keyboard": [
+                [{"text": "🎁 Выдать Plus", "callback_data": "adm:grant"}],
+                [{"text": "📋 Лист ожидания B2B", "callback_data": "adm:waitlist"}],
+                [
+                    {"text": "◀ Назад", "callback_data": "adm:home"},
+                    {"text": "🔄 Обновить", "callback_data": "adm:stars"},
+                ],
+            ]
+        }
+    if section == "waitlist":
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "◀ К звёздам", "callback_data": "adm:stars"},
+                    {"text": "🔄 Обновить", "callback_data": "adm:waitlist"},
                 ],
             ]
         }
@@ -993,4 +1028,24 @@ def make_phones_keyboard(phones: list[dict[str, Any]]) -> dict[str, Any]:
         ]
     )
     return {"inline_keyboard": rows}
+
+
+def build_stars(ctx: dict[str, Any]) -> str:
+    """Раздел биллинга Telegram Stars."""
+    from .billing import format_stars_admin
+
+    return truncate_text(format_stars_admin(ctx))
+
+
+def build_waitlist(rows: list[dict[str, Any]]) -> str:
+    """Лист ожидания B2B."""
+    lines = ["📋 <b>Лист ожидания B2B</b>", ""]
+    if not rows:
+        lines.append("Пока пусто.")
+    else:
+        for row in rows:
+            uname = f"@{escape(row['username'])}" if row.get("username") else "без username"
+            dt = datetime.fromtimestamp(float(row["created_at"])).strftime("%d.%m %H:%M")
+            lines.append(f"• <code>{row['tg_id']}</code> ({uname}) · {escape(str(row['plan']))} · {dt}")
+    return truncate_text("\n".join(lines))
 

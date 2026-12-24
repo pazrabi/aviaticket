@@ -90,7 +90,15 @@ def icon_rejected(error: dict) -> bool:
     return any(s in description for s in ("emoji", "premium", "button icon", "button type invalid"))
 
 
-_MENU = {"menu:go": "search", "menu:history": "clock", "menu:track": "bell", "menu:help": "info", "view:open": "mail"}
+_MENU = {
+    "menu:go": "search",
+    "menu:history": "clock",
+    "menu:track": "bell",
+    "pay:menu": "ticket",
+    "settings:open": "filter",
+    "menu:help": "info",
+    "view:open": "mail",
+}
 _ACTIONS = {
     "search": "search", "editdate": "date", "dates": "date", "baggage": "bag", "filters": "filter",
     "thr": "goal", "hist": "hist", "track": "bell", "submodes": "mail", "sug": "origin",

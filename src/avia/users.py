@@ -86,6 +86,23 @@ class UserStore:
             row = db.execute("SELECT * FROM users WHERE tg_id = ?", (int(tg_id),)).fetchone()
         return self._row(row) if row else None
 
+    def find_by_username(self, username: str) -> User | None:
+        """Поиск пользователя по @username без учёта регистра."""
+        clean = username.strip()
+        for prefix in ("https://t.me/", "http://t.me/", "t.me/", "@"):
+            if clean.lower().startswith(prefix):
+                clean = clean[len(prefix):]
+        clean = clean.strip().lstrip("@").rstrip("/")
+        if not clean:
+            return None
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT * FROM users WHERE username IS NOT NULL AND LOWER(username) = LOWER(?) "
+                "ORDER BY last_seen_at DESC LIMIT 1",
+                (clean,),
+            ).fetchone()
+        return self._row(row) if row else None
+
     def display_settings(self, tg_id: int) -> str | None:
         with self._connect() as db:
             row = db.execute("SELECT settings FROM display_settings WHERE tg_id = ?", (tg_id,)).fetchone()

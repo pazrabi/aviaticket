@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 import statistics
 import time
-from typing import Sequence
+from typing import Callable, Sequence
 
 from .criteria import SearchCriteria
 from .models import Query
@@ -510,7 +510,32 @@ class SubscriptionStore:
             )
             return int(cur.rowcount)
 
-    def due(self, now: float, today: date) -> list[Subscription]:
+    def list_all_active(self) -> list[Subscription]:
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT * FROM subscriptions WHERE active = 1 ORDER BY id ASC"
+            ).fetchall()
+        return [self._row_to_sub(row) for row in rows]
+
+    def group_owner(self, sub_id: int) -> int | None:
+        """Возвращает owner_id для совместной поездки (если есть таблица group_trips)."""
+        with self._connect() as db:
+            try:
+                row = db.execute(
+                    "SELECT owner_id FROM group_trips WHERE sub_id = ?",
+                    (int(sub_id),),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                return None
+        return int(row[0]) if row else None
+
+    def due(
+        self,
+        now: float,
+        today: date,
+        *,
+        interval_fn: Callable[[Subscription, date], int] | None = None,
+    ) -> list[Subscription]:
         with self._connect() as db:
             rows = db.execute(
                 "SELECT * FROM subscriptions WHERE active = 1 ORDER BY id ASC"
@@ -521,7 +546,11 @@ class SubscriptionStore:
             if sub.last_checked_at is None:
                 result.append(sub)
                 continue
-            base_interval = poll_interval_seconds(sub.depart, today)
+            base_interval = (
+                interval_fn(sub, today)
+                if interval_fn is not None
+                else poll_interval_seconds(sub.depart, today)
+            )
             j = ((sub.id * 37) % 21 - 10) / 100.0
             interval = base_interval * (1.0 + j)
             if (now - sub.last_checked_at) >= interval:

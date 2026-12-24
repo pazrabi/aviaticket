@@ -28,15 +28,15 @@ from .messages import (
     watch_menu,
 )
 from .preferences import ZONES, View, find_zone, local_clock
-from .settings import adjust, sky_page, view_page, zones_page
+from .settings import adjust, settings_page, sky_page, view_page, zones_page
 from .tracking import Notice
 
 if TYPE_CHECKING:
     from ..bot import Bot
 
 log = logging.getLogger("avia.clouds")
-UI_PREFIXES = ("view:", "sky:", "board:", "air:", "note:")
-COMMANDS = ("/view", "/sky", "/zone")
+UI_PREFIXES = ("view:", "sky:", "settings:", "board:", "air:", "note:")
+COMMANDS = ("/view", "/sky", "/zone", "/settings")
 
 
 class CloudUI:
@@ -141,13 +141,16 @@ class CloudUI:
             await self._save(chat, prefs)
             await self.delivery.publish(chat, sky_page(prefs))
         else:
-            await self.callback(chat, "view:open" if cmd == "/view" else "sky:open", None, False)
+            target = {"/view": "view:open", "/settings": "settings:open"}.get(cmd, "sky:open")
+            await self.callback(chat, target, None, False)
 
     async def _settings(self, chat: int, parts: list[str], v: View) -> Page:
+        if parts == ["settings", "open"]:
+            return settings_page(v)
         if parts == ["view", "open"]:
             return self._sample_page(chat, v, "main")
         if parts == ["view", "cancel"]:
-            return Page("Изменения отменены.", [[btn("К настройкам", "view:open"), btn("В начало", "menu:menu")]])
+            return Page("Изменения отменены.", [[btn("‹ К настройкам", "settings:open"), btn("В меню", "menu:menu")]])
         if parts[0] == "view" and len(parts) in (4, 5):
             _, code, tab, action, *rest = parts
             index = int(rest[0]) if rest else 0
@@ -159,7 +162,7 @@ class CloudUI:
                     + ("картинки" if draft.cards else "текст")
                     + "\nТабло и билеты · "
                     + ("картинки" if draft.images else "текст"),
-                    [[btn("К настройкам", "view:open"), btn("В начало", "menu:menu", BLUE)]],
+                    [[btn("‹ К настройкам", "settings:open"), btn("В меню", "menu:menu", BLUE)]],
                 )
             if action == "next":
                 index += 1
@@ -246,7 +249,7 @@ class CloudUI:
             parts = data.split(":")
             prefs = await self.prefs(chat)
             try:
-                if parts[0] in ("view", "sky"):
+                if parts[0] in ("view", "sky", "settings"):
                     page = await self._settings(chat, parts, prefs)
                 else:
                     page = self._journey(chat, parts, prefs)

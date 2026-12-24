@@ -310,6 +310,20 @@ class Settings:
     cloud_icon_ids: str = ""       # опциональные custom_emoji_id для кнопок
     chrome_workers: tuple[ChromeWorker, ...] = ()
     droidhub_uds: str = ""  # абсолютный путь к локальному сокету выделенного канала
+    billing_enabled: bool = False  # BILLING_ENABLED=1 включает лимиты и оплату Telegram Stars
+    billing_b2b_enabled: bool = False  # BILLING_B2B_ENABLED=1 показывает 3-й тариф (B2B) в витринах и paywall
+    billing_support_contact: str = ""
+    billing_free_subs: int = 1
+    billing_free_group_trips: int = 1
+    billing_free_daily_searches: int = 5
+    billing_free_daily_deep: int = 0
+    billing_b2b_start_cap: int = 10
+    billing_b2b_pro_cap: int = 4
+    billing_capacity_stop_pct: float = 75.0
+    billing_order_ttl_seconds: int = 1800
+    billing_trip_max_days: int = 90
+    billing_star_usd: float = 0.013
+    billing_refund_reserve_pct: float = 10.0
 
     def __post_init__(self) -> None:
         if self.droidhub_uds and not Path(self.droidhub_uds).is_absolute():
@@ -586,6 +600,22 @@ def load_settings(path: Path | None = None) -> Settings:
     except ValueError:
         new_users_per_day = 0
 
+    def _b_int(name: str, default: int, minimum: int = 0) -> int:
+        try:
+            return max(minimum, int(os.getenv(name, str(default))))
+        except ValueError:
+            return default
+
+    def _b_float(name: str, default: float, minimum: float = 0.0) -> float:
+        try:
+            val = float(os.getenv(name, str(default)))
+            return max(minimum, val) if val == val else default
+        except ValueError:
+            return default
+
+    billing_enabled = os.getenv("BILLING_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
+    billing_b2b_enabled = os.getenv("BILLING_B2B_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
+
     return Settings(
         sites=sites,
         tp_token=os.getenv("TP_TOKEN", ""),
@@ -622,6 +652,20 @@ def load_settings(path: Path | None = None) -> Settings:
         tg_open=os.getenv("TG_OPEN", "0") == "1",
         cloud_cards=os.getenv("CLOUD_CARDS", "1") != "0",
         cloud_icon_ids=os.getenv("CLOUD_ICON_IDS", ""),
+        billing_enabled=billing_enabled,
+        billing_b2b_enabled=billing_b2b_enabled,
+        billing_support_contact=os.getenv("BILLING_SUPPORT_CONTACT", "").strip(),
+        billing_free_subs=_b_int("BILLING_FREE_SUBS", 1, 1),
+        billing_free_group_trips=_b_int("BILLING_FREE_GROUP_TRIPS", 1, 1),
+        billing_free_daily_searches=_b_int("BILLING_FREE_DAILY_SEARCHES", 5, 0),
+        billing_free_daily_deep=_b_int("BILLING_FREE_DAILY_DEEP", 0, 0),
+        billing_b2b_start_cap=_b_int("BILLING_B2B_START_CAP", 10, 0),
+        billing_b2b_pro_cap=_b_int("BILLING_B2B_PRO_CAP", 4, 0),
+        billing_capacity_stop_pct=_b_float("BILLING_CAPACITY_STOP_PCT", 75.0, 0.0),
+        billing_order_ttl_seconds=_b_int("BILLING_ORDER_TTL_SECONDS", 1800, 60),
+        billing_trip_max_days=_b_int("BILLING_TRIP_MAX_DAYS", 90, 1),
+        billing_star_usd=_b_float("BILLING_STAR_USD", 0.013, 0.001),
+        billing_refund_reserve_pct=_b_float("BILLING_REFUND_RESERVE_PCT", 10.0, 0.0),
         daily_search_limit=int(os.getenv("DAILY_SEARCH_LIMIT", "40")),
         search_budget_per_hour=search_budget_per_hour,
         new_users_per_day=new_users_per_day,
