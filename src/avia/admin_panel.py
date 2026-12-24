@@ -163,9 +163,20 @@ def make_section_keyboard(section: str, period: str = "24h") -> dict[str, Any]:
                 ],
             ]
         }
+    if section == "users":
+        return {
+            "inline_keyboard": [
+                [{"text": "🎁 Выдать Plus", "callback_data": "adm:grant"}],
+                [
+                    {"text": "◀ Назад", "callback_data": "adm:home"},
+                    {"text": "🔄 Обновить", "callback_data": "adm:users"},
+                ],
+            ]
+        }
     if section == "stars":
         return {
             "inline_keyboard": [
+                [{"text": "🎁 Выдать Plus", "callback_data": "adm:grant"}],
                 [{"text": "📋 Лист ожидания B2B", "callback_data": "adm:waitlist"}],
                 [
                     {"text": "◀ Назад", "callback_data": "adm:home"},

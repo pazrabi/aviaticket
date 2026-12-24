@@ -36,7 +36,7 @@ FREE_POLL_INTERVALS = (7200, 5400, 2700)      # >30 дн: 120 мин, 8–30 д�
 STANDARD_POLL_INTERVALS = (3600, 2700, 1800)  # >30 дн: 60 мин, 8–30 дн: 45 мин, ≤7 дн: 30 мин
 PRO_POLL_INTERVALS = (2700, 1800, 1200)       # >30 дн: 45 мин, 8–30 дн: 30 мин, ≤7 дн: 20 мин
 
-BILLING_COMMANDS = ("/paysupport", "/terms", "/b2b", "/grant", "/subscriptions", "/plans")
+BILLING_COMMANDS = ("/paysupport", "/terms", "/b2b", "/grant", "/revoke", "/subscriptions", "/plans")
 BILLING_PREFIXES = ("pay:", "b2b:")
 
 SCHEMA = """
@@ -102,6 +102,14 @@ CREATE TABLE IF NOT EXISTS sub_alert_settings (
     sub_id     INTEGER PRIMARY KEY,
     min_pct    INTEGER NOT NULL DEFAULT 3,
     updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pending_grants (
+    username_lower TEXT PRIMARY KEY,
+    sku            TEXT NOT NULL,
+    days           INTEGER NOT NULL,
+    actor_id       INTEGER NOT NULL,
+    created_at     REAL NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS daily_quotas (
@@ -437,6 +445,20 @@ def sanitize_branding(text: str | None) -> str:
     cleaned = re.sub(r"https?://\S+", "", cleaned, flags=re.IGNORECASE).strip()
     cleaned = re.sub(r"\s+", " ", cleaned)
     return cleaned[:36]
+
+
+def normalize_username(raw: str | None) -> str | None:
+    """Нормализует @username или ссылку t.me/username; возвращает имя без '@' или None."""
+    if not raw:
+        return None
+    s = str(raw).strip()
+    for prefix in ("https://t.me/", "http://t.me/", "t.me/", "@"):
+        if s.lower().startswith(prefix):
+            s = s[len(prefix):]
+    s = s.strip().lstrip("@").rstrip("/")
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{2,31}", s):
+        return None
+    return s
 
 
 def parse_order_id(payload: str | None) -> int | None:
@@ -1338,7 +1360,6 @@ class BillingStore:
             raise ValueError("Для ручной выдачи доступны: plus (plus_7d/plus_30d/plus_90d), b2b_start, b2b_pro.")
         ts = time.time() if now is None else float(now)
         dur_days = days if (days is not None and days > 0) else spec.max_days
-        valid_until = ts + dur_days * DAY_SECONDS
         with self._tx() as db:
             if sku in ("trip_solo", "trip_group"):
                 if target_sub_id is None:
@@ -1346,19 +1367,33 @@ class BillingStore:
                 scope, scope_id = "sub", int(target_sub_id)
             else:
                 scope, scope_id = "user", int(target_tg_id)
-            db.execute(
-                "UPDATE entitlements SET active = 0, updated_at = ? WHERE scope = ? AND scope_id = ? AND active = 1",
-                (ts, scope, scope_id),
-            )
-            cur = db.execute(
-                """INSERT INTO entitlements (
-                       scope, scope_id, plan, payer_id, valid_from, valid_until, active,
-                       trip_cap, unique_route_cap, chat_cap, deep_credits, created_at, updated_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)""",
-                (scope, scope_id, spec.plan, int(target_tg_id), ts, valid_until,
-                 spec.trip_cap, spec.unique_route_cap, spec.chat_cap, spec.deep_credits, ts, ts),
-            )
-            ent_id = int(cur.lastrowid)
+            existing = db.execute(
+                "SELECT * FROM entitlements WHERE scope = ? AND scope_id = ? AND active = 1",
+                (scope, scope_id),
+            ).fetchone()
+            if scope == "user" and spec.plan == "plus" and existing is not None and existing["plan"] == "plus":
+                base = max(float(existing["valid_until"]), ts)
+                valid_until = base + dur_days * DAY_SECONDS
+                db.execute(
+                    "UPDATE entitlements SET valid_until = ?, expiry_warned_at = NULL, updated_at = ? WHERE id = ?",
+                    (valid_until, ts, existing["id"]),
+                )
+                ent_id = int(existing["id"])
+            else:
+                valid_until = ts + dur_days * DAY_SECONDS
+                db.execute(
+                    "UPDATE entitlements SET active = 0, updated_at = ? WHERE scope = ? AND scope_id = ? AND active = 1",
+                    (ts, scope, scope_id),
+                )
+                cur = db.execute(
+                    """INSERT INTO entitlements (
+                           scope, scope_id, plan, payer_id, valid_from, valid_until, active,
+                           trip_cap, unique_route_cap, chat_cap, deep_credits, created_at, updated_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)""",
+                    (scope, scope_id, spec.plan, int(target_tg_id), ts, valid_until,
+                     spec.trip_cap, spec.unique_route_cap, spec.chat_cap, spec.deep_credits, ts, ts),
+                )
+                ent_id = int(cur.lastrowid)
             if scope == "user" and target_chat_id is not None and target_chat_id < 0:
                 db.execute(
                     "UPDATE entitlements SET active = 0, updated_at = ? WHERE scope = 'chat' AND scope_id = ? AND active = 1",
@@ -1375,6 +1410,112 @@ class BillingStore:
             self._audit(db, actor_id, "manual_grant", ts, ent_id=ent_id,
                         detail={"target_tg_id": target_tg_id, "sku": sku, "days": dur_days})
             return self._row_ent(db.execute("SELECT * FROM entitlements WHERE id = ?", (ent_id,)).fetchone())
+
+    def revoke_manual(self, actor_id: int, target_tg_id: int, now: float | None = None) -> bool:
+        """Снимает активный пользовательский тариф (Plus / B2B) у target_tg_id."""
+        ts = time.time() if now is None else float(now)
+        with self._tx() as db:
+            cur = db.execute(
+                "UPDATE entitlements SET active = 0, updated_at = ? "
+                "WHERE scope = 'user' AND scope_id = ? AND active = 1",
+                (ts, int(target_tg_id)),
+            )
+            db.execute(
+                "UPDATE entitlements SET active = 0, updated_at = ? "
+                "WHERE scope = 'chat' AND payer_id = ? AND active = 1",
+                (ts, int(target_tg_id)),
+            )
+            if cur.rowcount > 0:
+                self._audit(db, actor_id, "manual_revoke", ts, detail={"target_tg_id": int(target_tg_id)})
+                return True
+            return False
+
+    def save_pending_grant(
+        self,
+        actor_id: int,
+        username: str,
+        sku: str = "plus_30d",
+        days: int | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Сохраняет отложенную выдачу по @username для человека, который ещё не запускал бота."""
+        clean = normalize_username(username)
+        if not clean:
+            raise ValueError("Некорректный @username.")
+        if sku == "plus":
+            sku = "plus_30d"
+        spec = SKU_CATALOG.get(sku)
+        if spec is None or sku in ("trip_solo", "trip_group", "trip_upgrade", "trip_solo_ext30", "trip_group_ext30"):
+            raise ValueError("Для отложенной выдачи доступны: plus (plus_7d/plus_30d/plus_90d), b2b_start, b2b_pro.")
+        dur_days = days if (days is not None and days > 0) else spec.max_days
+        ts = time.time() if now is None else float(now)
+        key = clean.lower()
+        with self._tx() as db:
+            db.execute(
+                "INSERT INTO pending_grants (username_lower, sku, days, actor_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(username_lower) DO UPDATE SET sku = excluded.sku, days = excluded.days, "
+                "actor_id = excluded.actor_id, created_at = excluded.created_at",
+                (key, sku, int(dur_days), int(actor_id), ts),
+            )
+            self._audit(db, actor_id, "pending_grant_created", ts,
+                        detail={"username": key, "sku": sku, "days": int(dur_days)})
+        return {"username": key, "sku": sku, "days": int(dur_days), "actor_id": int(actor_id), "created_at": ts}
+
+    def get_pending_grant(self, username: str) -> dict[str, Any] | None:
+        clean = normalize_username(username)
+        if not clean:
+            return None
+        with self._tx(write=False) as db:
+            row = db.execute(
+                "SELECT username_lower, sku, days, actor_id, created_at FROM pending_grants WHERE username_lower = ?",
+                (clean.lower(),),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_pending_grants(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._tx(write=False) as db:
+            rows = db.execute(
+                "SELECT username_lower, sku, days, actor_id, created_at FROM pending_grants "
+                "ORDER BY created_at DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_pending_grant(self, username: str, actor_id: int, now: float | None = None) -> bool:
+        clean = normalize_username(username)
+        if not clean:
+            return False
+        ts = time.time() if now is None else float(now)
+        with self._tx() as db:
+            cur = db.execute("DELETE FROM pending_grants WHERE username_lower = ?", (clean.lower(),))
+            if cur.rowcount > 0:
+                self._audit(db, actor_id, "pending_grant_deleted", ts, detail={"username": clean.lower()})
+                return True
+            return False
+
+    def claim_pending_grant(self, tg_id: int, username: str | None, now: float | None = None) -> Entitlement | None:
+        """Активирует отложенную выдачу по @username, как только человек написал боту."""
+        clean = normalize_username(username)
+        if not clean:
+            return None
+        ts = time.time() if now is None else float(now)
+        with self._tx() as db:
+            row = db.execute(
+                "SELECT username_lower, sku, days, actor_id FROM pending_grants WHERE username_lower = ?",
+                (clean.lower(),),
+            ).fetchone()
+            if row is None:
+                return None
+            sku = row["sku"]
+            days = int(row["days"])
+            actor_id = int(row["actor_id"])
+            db.execute("DELETE FROM pending_grants WHERE username_lower = ?", (clean.lower(),))
+        ent = self.grant_manual(actor_id, int(tg_id), sku, days=days, now=ts)
+        with self._tx() as db:
+            self._audit(db, actor_id, "pending_grant_claimed", ts, ent_id=ent.id,
+                        detail={"tg_id": int(tg_id), "username": clean.lower(), "sku": sku, "days": days})
+        return ent
 
     def attach_b2b_chat(self, owner_id: int, chat_id: int, now: float | None = None) -> Entitlement:
         if chat_id >= 0:
@@ -2146,10 +2287,48 @@ class BillingService:
         self.store = store
         self.on_group_paid: Callable[[int], Any] | None = None
         self._awaiting_brand: set[int] = set()
+        self._awaiting_grant: set[int] = set()
+
+    async def claim_pending_for_user(self, chat_id: int, user: dict[str, Any]) -> None:
+        """Если для @username была отложенная выдача Plus — активирует её при первом сообщении."""
+        uid = user.get("id")
+        uname = user.get("username")
+        if not isinstance(uid, int) or not uname:
+            return
+        try:
+            ent = await asyncio.to_thread(self.store.claim_pending_grant, uid, uname)
+        except Exception:
+            log.exception("ошибка активации отложенного гранта uid=%s", uid)
+            return
+        if ent is None:
+            return
+        try:
+            await self.bot.send(
+                chat_id,
+                f"✨ <b>Вам активирован {escape(PLAN_TITLES.get(ent.plan, ent.plan))}!</b>\n"
+                f"Действует до <b>{_fmt_date(ent.valid_until)}</b>.\n\n"
+                "Открыты: глубокий поиск, до 5 отслеживаний с закреплением рейса, "
+                "проверки каждые 30–60 мин, история за 30 дней и прогноз «брать / ждать».",
+            )
+        except Exception:
+            log.exception("не удалось уведомить пользователя об активации отложенного гранта uid=%s", uid)
 
     async def handle_pending_text(self, chat_id: int, user: dict[str, Any], text: str) -> bool:
         uid = int(user.get("id") or chat_id)
-        if uid not in self._awaiting_brand or chat_id < 0:
+        if chat_id < 0:
+            return False
+        if uid in self._awaiting_grant and uid in self.bot.s.tg_allowed_ids:
+            if text.startswith("/"):
+                self._awaiting_grant.discard(uid)
+                return False
+            self._awaiting_grant.discard(uid)
+            raw = text.strip().split()[0] if text.strip() else ""
+            if not raw:
+                await self.bot.send(chat_id, "Отправьте ID или <code>@username</code> пользователя.")
+                return True
+            await self.show_admin_grant_target(chat_id, uid, raw)
+            return True
+        if uid not in self._awaiting_brand:
             return False
         if text.startswith("/"):
             self._awaiting_brand.discard(uid)
@@ -2552,25 +2731,250 @@ class BillingService:
             if uid not in self.bot.s.tg_allowed_ids:
                 return
             parts = text.split()
-            if len(parts) < 3:
-                await self.bot.send(
-                    chat_id,
-                    "Формат: <code>/grant &lt;tg_id&gt; &lt;plus|plus_7d|plus_30d|plus_90d|b2b_start|b2b_pro&gt; [days]</code>",
-                )
+            if len(parts) < 2:
+                await self.show_admin_grant_menu(chat_id, uid)
                 return
-            try:
-                target_id = int(parts[1])
+            target_raw = parts[1]
+            sku = "plus_30d"
+            days: int | None = None
+            sub_id: int | None = None
+            if len(parts) == 3:
+                if parts[2].isdecimal():
+                    days = int(parts[2])
+                else:
+                    sku = parts[2]
+            elif len(parts) >= 4:
                 sku = parts[2]
-                days = int(parts[3]) if len(parts) >= 4 else None
-                sub_id = int(parts[4]) if len(parts) >= 5 else None
-                ent = self.store.grant_manual(uid, target_id, sku, target_sub_id=sub_id, days=days)
-                await self.bot.send(
-                    chat_id,
-                    f"✅ Выдан <b>{escape(PLAN_TITLES[ent.plan])}</b> пользователю <code>{target_id}</code> "
-                    f"до <b>{_fmt_date(ent.valid_until)}</b>.",
+                if not parts[3].isdecimal():
+                    await self.bot.send(chat_id, "⚠️ Число дней должно быть положительным целым числом.")
+                    return
+                days = int(parts[3])
+                if len(parts) >= 5 and parts[4].isdecimal():
+                    sub_id = int(parts[4])
+            msg_text = await self._execute_admin_grant(uid, target_raw, sku=sku, days=days, sub_id=sub_id)
+            await self.bot.send(chat_id, msg_text)
+            return
+        if cmd == "/revoke":
+            if uid not in self.bot.s.tg_allowed_ids:
+                return
+            parts = text.split()
+            if len(parts) < 2:
+                await self.bot.send(chat_id, "Формат: <code>/revoke &lt;tg_id | @username&gt;</code>")
+                return
+            msg_text = await self._execute_admin_revoke(uid, parts[1])
+            await self.bot.send(chat_id, msg_text)
+            return
+
+    def _resolve_target(self, target_raw: str) -> tuple[int | None, str | None, Any | None]:
+        """Разбирает tg_id или @username → (tg_id, clean_username, User|None)."""
+        raw = target_raw.strip()
+        if raw.isdecimal() and len(raw) <= 18:
+            tid = int(raw)
+            rec = self.bot.users.get(tid) if getattr(self.bot, "users", None) is not None else None
+            return tid, (rec.username if rec else None), rec
+        uname = normalize_username(raw)
+        if not uname:
+            raise ValueError("Укажите числовой Telegram ID или корректный @username (например, @ivan или 123456789).")
+        rec = self.bot.users.find_by_username(uname) if getattr(self.bot, "users", None) is not None else None
+        if rec is not None:
+            return rec.tg_id, rec.username or uname, rec
+        return None, uname, None
+
+    async def _execute_admin_grant(
+        self,
+        admin_uid: int,
+        target_raw: str,
+        *,
+        sku: str = "plus_30d",
+        days: int | None = None,
+        sub_id: int | None = None,
+    ) -> str:
+        try:
+            tid, uname, rec = self._resolve_target(target_raw)
+            if tid is None:
+                assert uname is not None
+                pending = self.store.save_pending_grant(admin_uid, uname, sku=sku, days=days)
+                plan_key = SKU_CATALOG.get(pending["sku"]).plan if pending["sku"] in SKU_CATALOG else "plus"
+                return (
+                    f"⏳ Пользователь <code>@{escape(uname)}</code> ещё не запускал бота.\n"
+                    f"Сохранил отложенную выдачу <b>{escape(PLAN_TITLES.get(plan_key, plan_key))}</b> "
+                    f"на <b>{pending['days']} дн.</b> — активируется автоматически, как только он напишет /start."
                 )
-            except Exception as exc:
-                await self.bot.send(chat_id, f"⚠️ {escape(str(exc))}")
+            ent = self.store.grant_manual(admin_uid, tid, sku, target_sub_id=sub_id, days=days)
+            who = f"@{escape(uname)} (<code>{tid}</code>)" if uname else f"<code>{tid}</code>"
+            if rec and rec.first_name:
+                who = f"{escape(rec.first_name)} · {who}"
+            notified = ""
+            if tid != admin_uid:
+                try:
+                    await self.bot.send(
+                        tid,
+                        f"✨ <b>Вам выдан {escape(PLAN_TITLES.get(ent.plan, ent.plan))}!</b>\n"
+                        f"Действует до <b>{_fmt_date(ent.valid_until)}</b>.\n\n"
+                        "Открыты: глубокий поиск, до 5 отслеживаний с закреплением рейса, "
+                        "проверки каждые 30–60 мин, история за 30 дней и прогноз «брать / ждать».",
+                    )
+                    notified = "\nУведомление пользователю отправлено."
+                except Exception:
+                    notified = "\n<i>Уведомление не доставлено (пользователь ещё не открыл чат с ботом).</i>"
+            return (
+                f"✅ Выдан <b>{escape(PLAN_TITLES.get(ent.plan, ent.plan))}</b>\n"
+                f"Кому: {who}\n"
+                f"Действует до: <b>{_fmt_date(ent.valid_until)}</b>{notified}"
+            )
+        except Exception as exc:
+            return f"⚠️ {escape(str(exc))}"
+
+    async def _execute_admin_revoke(self, admin_uid: int, target_raw: str) -> str:
+        try:
+            tid, uname, _ = self._resolve_target(target_raw)
+            revoked_ent = self.store.revoke_manual(admin_uid, tid) if tid is not None else False
+            revoked_pending = self.store.delete_pending_grant(uname, admin_uid) if uname else False
+            if not revoked_ent and not revoked_pending:
+                who = f"@{escape(uname)}" if uname else f"<code>{escape(target_raw)}</code>"
+                return f"У {who} нет активного тарифа или отложенной выдачи."
+            who = f"@{escape(uname)} (<code>{tid}</code>)" if (uname and tid) else (
+                f"@{escape(uname)}" if uname else f"<code>{tid}</code>"
+            )
+            return f"🗑 Тариф снят для {who}."
+        except Exception as exc:
+            return f"⚠️ {escape(str(exc))}"
+
+    async def show_admin_grant_menu(self, chat_id: int, admin_uid: int, *, edit_mid: int | None = None) -> None:
+        self._awaiting_grant.add(admin_uid)
+        admins = getattr(self.bot.s, "tg_allowed_ids", set()) or set()
+        recent = self.bot.users.recent(12) if getattr(self.bot, "users", None) is not None else []
+        candidates = [u for u in recent if u.tg_id not in admins][:6]
+        pending = self.store.list_pending_grants(5)
+
+        lines = [
+            "🎁 <b>Выдача Aviaticket Plus</b>",
+            "",
+            "Выберите пользователя из списка или отправьте новым сообщением его <b>ID</b> или <b>@username</b>.",
+            "<i>Быстрые команды:</i>",
+            "• <code>/grant @username 30</code> — Plus на 30 дн.",
+            "• <code>/grant 123456789 7</code> — Plus на 7 дн.",
+            "• <code>/revoke @username</code> — снять тариф",
+        ]
+        if pending:
+            lines.append("")
+            lines.append("<b>⏳ Ожидают старта бота:</b>")
+            for p in pending:
+                lines.append(f"• <code>@{escape(p['username_lower'])}</code> — {p['days']} дн.")
+
+        rows: list[list[dict[str, str]]] = []
+        for u in candidates:
+            plus = self.store.active_plus_for_user(u.tg_id)
+            mark = "✨ " if plus is not None else ""
+            uname = f"@{u.username}" if u.username else (u.first_name or "без имени")
+            label = f"{mark}{uname} · {u.tg_id}"
+            rows.append([_btn(label[:48], f"adm:grant_u:{u.tg_id}")])
+        rows.append([_btn("◀ К звёздам", "adm:grant_cancel"), _btn("👥 Пользователи", "adm:users")])
+        await self._reply(chat_id, "\n".join(lines), reply_markup={"inline_keyboard": rows}, edit_mid=edit_mid)
+
+    async def show_admin_grant_target(
+        self, chat_id: int, admin_uid: int, target_raw: str, *, edit_mid: int | None = None
+    ) -> None:
+        try:
+            tid, uname, rec = self._resolve_target(target_raw)
+        except ValueError as exc:
+            await self.bot.send(
+                chat_id,
+                f"⚠️ {escape(str(exc))}",
+                reply_markup={"inline_keyboard": [[_btn("◀ Назад", "adm:grant")]]},
+            )
+            return
+
+        key = str(tid) if tid is not None else f"@{uname}"
+        lines = ["🎁 <b>Выдать Aviaticket Plus</b>", ""]
+        has_active = False
+        if tid is not None:
+            who = f"@{escape(uname)} (<code>{tid}</code>)" if uname else f"<code>{tid}</code>"
+            if rec and rec.first_name:
+                who = f"{escape(rec.first_name)} · {who}"
+            lines.append(f"Пользователь: {who}")
+            ent = self.store.active_plus_for_user(tid) or self.store.active_b2b_for_user(tid)
+            if ent is not None:
+                has_active = True
+                lines.append(f"Сейчас: <b>{escape(PLAN_TITLES.get(ent.plan, ent.plan))}</b> до <b>{_fmt_date(ent.valid_until)}</b>")
+                lines.append("<i>Новая выдача Plus продлит текущий срок.</i>")
+            else:
+                lines.append("Сейчас: <b>Бесплатный</b>")
+        else:
+            assert uname is not None
+            lines.append(f"Пользователь: <code>@{escape(uname)}</code>")
+            lines.append("<i>Ещё не запускал бота — доступ активируется автоматически после /start.</i>")
+            pend = self.store.get_pending_grant(uname)
+            if pend is not None:
+                has_active = True
+                lines.append(f"Уже есть отложенная выдача: <b>{pend['days']} дн.</b>")
+
+        lines.extend(["", "Выберите срок:"])
+        rows: list[list[dict[str, str]]] = [
+            [_btn("7 дней", f"adm:grant_do:7:{key}"), _btn("30 дней", f"adm:grant_do:30:{key}", "success")],
+            [_btn("90 дней", f"adm:grant_do:90:{key}"), _btn("365 дней", f"adm:grant_do:365:{key}")],
+        ]
+        if has_active:
+            rows.append([_btn("🗑 Снять тариф", f"adm:revoke_do:{key}", "danger")])
+        rows.append([_btn("◀ К выбору", "adm:grant")])
+        await self._reply(chat_id, "\n".join(lines), reply_markup={"inline_keyboard": rows}, edit_mid=edit_mid)
+
+    async def handle_admin_grant_callback(self, cq: dict[str, Any], data: str) -> None:
+        cq_id = cq.get("id")
+        uid = int((cq.get("from") or {}).get("id") or 0)
+        msg = cq.get("message") or {}
+        chat_id = int((msg.get("chat") or {}).get("id") or uid)
+        edit_mid = msg.get("message_id") if not msg.get("photo") else None
+
+        async def _ack(text: str = "") -> None:
+            if cq_id:
+                try:
+                    await self.bot.call("answerCallbackQuery", callback_query_id=cq_id, text=text[:195] if text else None)
+                except Exception:
+                    pass
+
+        parts = data.split(":")
+        section = parts[1] if len(parts) > 1 else ""
+        if section == "grant":
+            await _ack()
+            await self.show_admin_grant_menu(chat_id, uid, edit_mid=edit_mid)
+            return
+        if section == "grant_cancel":
+            self._awaiting_grant.discard(uid)
+            await _ack()
+            await self.bot._show_admin_panel(chat_id, section="stars", message_id=edit_mid)
+            return
+        if section == "grant_u" and len(parts) >= 3:
+            self._awaiting_grant.discard(uid)
+            await _ack()
+            await self.show_admin_grant_target(chat_id, uid, parts[2], edit_mid=edit_mid)
+            return
+        if section == "grant_do" and len(parts) >= 4:
+            self._awaiting_grant.discard(uid)
+            days = int(parts[2])
+            target_key = ":".join(parts[3:])
+            result_text = await self._execute_admin_grant(uid, target_key, sku="plus_30d", days=days)
+            await _ack("Готово")
+            await self._reply(
+                chat_id,
+                result_text,
+                reply_markup={"inline_keyboard": [[_btn("🎁 Выдать ещё", "adm:grant"), _btn("◀ К звёздам", "adm:stars")]]},
+                edit_mid=edit_mid,
+            )
+            return
+        if section == "revoke_do" and len(parts) >= 3:
+            self._awaiting_grant.discard(uid)
+            target_key = ":".join(parts[2:])
+            result_text = await self._execute_admin_revoke(uid, target_key)
+            await _ack("Готово")
+            await self._reply(
+                chat_id,
+                result_text,
+                reply_markup={"inline_keyboard": [[_btn("🎁 К выдаче", "adm:grant"), _btn("◀ К звёздам", "adm:stars")]]},
+                edit_mid=edit_mid,
+            )
+            return
+        await _ack()
 
     async def _reply(
         self,

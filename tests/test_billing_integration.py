@@ -469,3 +469,73 @@ def test_legacy_entitlements_check_constraint_auto_migrates_for_plus(tmp_path):
     o = store.create_order(42, "plus_30d", now=1_800_000_000.0)
     out = store.apply_successful_payment(f"ord:{o.id}", 42, "XTR", 150, "chg_mig_1", now=1_800_000_000.0)
     assert out.entitlement is not None and out.entitlement.plan == "plus"
+
+
+@pytest.mark.asyncio
+async def test_admin_grant_and_revoke_by_id_username_and_admin_ui(tmp_path):
+    fb = FakeBot(_make_settings(tmp_path, billing_enabled=True))
+    fb.users.register(10, "IvanPetrov", "Иван")
+
+    # 1. Обычный пользователь не может вызывать /grant и /revoke.
+    await fb.handle({"chat": {"id": 10, "type": "private"}, "from": {"id": 10}, "text": "/grant 10 30"})
+    assert fb.billing.active_plus_for_user(10) is None
+
+    # 2. Админ выдаёт Plus по @username без учёта регистра (30 дн. по умолчанию) + продлевает по ID (+15 дн.).
+    await fb.handle({"chat": {"id": 999, "type": "private"}, "from": {"id": 999}, "text": "/grant @ivanpetrov"})
+    ent1 = fb.billing.active_plus_for_user(10)
+    assert ent1 is not None and ent1.plan == "plus"
+    assert any(p.get("chat_id") == 10 and "Aviaticket Plus" in p.get("text", "") for m, p in fb.calls if m == "sendMessage")
+
+    await fb.handle({"chat": {"id": 999, "type": "private"}, "from": {"id": 999}, "text": "/grant 10 15"})
+    ent2 = fb.billing.active_plus_for_user(10)
+    assert ent2 is not None and round((ent2.valid_until - ent1.valid_until) / 86400) == 15
+
+    # 3. Отложенная выдача по @username для пользователя, который ещё не запускал бота.
+    await fb.handle({"chat": {"id": 999, "type": "private"}, "from": {"id": 999}, "text": "/grant t.me/NewFriend 14"})
+    assert fb.billing.get_pending_grant("newfriend") is not None
+    admin_reply = [p["text"] for m, p in fb.calls if m == "sendMessage" and p.get("chat_id") == 999][-1]
+    assert "отложенную выдачу" in admin_reply
+
+    # Как только @NewFriend впервые пишет боту — Plus активируется автоматически!
+    await fb.handle({
+        "chat": {"id": 222, "type": "private"},
+        "from": {"id": 222, "username": "NewFriend", "first_name": "Олег"},
+        "text": "/start",
+    })
+    assert fb.billing.get_pending_grant("newfriend") is None
+    claimed = fb.billing.active_plus_for_user(222)
+    assert claimed is not None and claimed.plan == "plus"
+
+    # 4. Снятие тарифа по @username через /revoke.
+    await fb.handle({"chat": {"id": 999, "type": "private"}, "from": {"id": 999}, "text": "/revoke @newfriend"})
+    assert fb.billing.active_plus_for_user(222) is None
+
+    # 5. Интерактивная выдача из /admin → 🎁 Выдать Plus (ввод @username текстом + кнопка «90 дней»).
+    await fb.handle_callback({
+        "id": "ag1",
+        "from": {"id": 999},
+        "message": {"chat": {"id": 999, "type": "private"}, "message_id": 50},
+        "data": "adm:grant",
+    })
+    assert 999 in fb.billing_service._awaiting_grant
+    await fb.handle({"chat": {"id": 999, "type": "private"}, "from": {"id": 999}, "text": "@future_vip"})
+    assert 999 not in fb.billing_service._awaiting_grant
+    target_msg = [p for m, p in fb.calls if m == "sendMessage" and p.get("chat_id") == 999][-1]
+    assert "adm:grant_do:90:@future_vip" in str(target_msg["reply_markup"])
+
+    await fb.handle_callback({
+        "id": "ag2",
+        "from": {"id": 999},
+        "message": {"chat": {"id": 999, "type": "private"}, "message_id": 51},
+        "data": "adm:grant_do:90:@future_vip",
+    })
+    pend = fb.billing.get_pending_grant("future_vip")
+    assert pend is not None and pend["days"] == 90
+
+    await fb.handle_callback({
+        "id": "ag3",
+        "from": {"id": 999},
+        "message": {"chat": {"id": 999, "type": "private"}, "message_id": 51},
+        "data": "adm:revoke_do:@future_vip",
+    })
+    assert fb.billing.get_pending_grant("future_vip") is None

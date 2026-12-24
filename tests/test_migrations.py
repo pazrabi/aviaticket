@@ -51,7 +51,7 @@ def test_four_files_into_one_all_rows_in_place(state):
     path = statedb.ensure_single_db(state)
 
     assert path == state / "avia.sqlite"
-    billing_tables = {"payment_orders", "entitlements", "daily_quotas", "b2b_waitlist", "billing_audit", "sub_alert_settings"}
+    billing_tables = {"payment_orders", "entitlements", "daily_quotas", "b2b_waitlist", "billing_audit", "sub_alert_settings", "pending_grants"}
     assert set(user_tables(path)) == set(before) | KT4_TABLES | billing_tables
     for table, rows in before.items():
         assert len(rows) > 0, table
@@ -172,7 +172,7 @@ def test_fresh_install_without_old_files(tmp_path, monkeypatch):
     monkeypatch.setenv("DB_SINGLE", "1")
     statedb.forget_ready()
     path = statedb.ensure_single_db(tmp_path / "new_state")
-    billing_tables = {"payment_orders", "entitlements", "daily_quotas", "b2b_waitlist", "billing_audit", "sub_alert_settings"}
+    billing_tables = {"payment_orders", "entitlements", "daily_quotas", "b2b_waitlist", "billing_audit", "sub_alert_settings", "pending_grants"}
     assert set(user_tables(path)) == KT4_TABLES | billing_tables
 
 

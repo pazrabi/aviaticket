@@ -1582,6 +1582,8 @@ class Bot:
             return
         if not self._admit(msg.get("from", {}), msg.get("chat")):
             return
+        if self.billing_service is not None:
+            await self.billing_service.claim_pending_for_user(chat_id, msg.get("from", {}))
         if cmd in COMMANDS:
             await self.cloud.command(chat_id, cmd, text)
             return
@@ -1836,6 +1838,13 @@ class Bot:
         parts = data.split(":")
         section = parts[1] if len(parts) > 1 else "home"
         param = parts[2] if len(parts) > 2 else None
+
+        if section in ("grant", "grant_u", "grant_do", "revoke_do", "grant_cancel"):
+            if self.billing_service is not None:
+                await self.billing_service.handle_admin_grant_callback(cq, data)
+            elif cq_id:
+                await self.call("answerCallbackQuery", callback_query_id=cq_id, text="Биллинг выключен")
+            return
 
         if section == "backup_now":
             if self._backup_in_progress:
