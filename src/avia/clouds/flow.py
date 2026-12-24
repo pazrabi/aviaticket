@@ -9,6 +9,8 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from ..dialog import HOME_CAPTION, Reply, to_reply_markup
+from ..group_share import SHARE_LABEL
+from ..group_trips import GroupRouter
 from ..offers import compute_offer_id
 from ..store import SearchSnapshot
 from ..subscriptions import Subscription
@@ -42,6 +44,8 @@ class CloudUI:
         self.bot = bot
         self.delivery = Delivery(bot)
         self._locks = [asyncio.Lock() for _ in range(64)]
+        self.groups = GroupRouter(bot)
+        self.groups.install()
 
     async def prefs(self, chat: int) -> View:
         try:
@@ -90,6 +94,9 @@ class CloudUI:
         return True, await self.delivery.publish(chat, screen, mid, photo)
 
     async def reply(self, chat: int, item: Reply, mid: int | None, photo: bool) -> bool:
+        if item.surface == "ticket" and item.offer and item.result_id:
+            share = (SHARE_LABEL, f"share:{item.result_id}:{compute_offer_id(item.offer)}")
+            item.keyboard = [*(item.keyboard or []), [share]]
         if not item.surface or not self.bot.s.cloud_cards:
             return False
         if item.surface in {"board", "more"}:
@@ -102,11 +109,18 @@ class CloudUI:
             snap = self._last(chat, item.result_id)
             if not snap or snap.view != "compact" or not is_timetable([item.offer], snap.query):
                 return False
-            page = Journey.search(snap, item.offer).ticket(prefs)
+            page = self._ticket(Journey.search(snap, item.offer), prefs)
         else:
             return False
         await self.delivery.publish(chat, page, mid, photo)
         return True
+
+    @staticmethod
+    def _ticket(journey: Journey, view: View) -> Page:
+        page = journey.ticket(view)
+        if not journey.is_notice:
+            page.rows.insert(-1, [btn(SHARE_LABEL, "share:" + journey.prefix.split(":", 1)[1])])
+        return page
 
     async def notify(self, sub: Subscription, notice: Notice) -> None:
         view = await self.prefs(sub.chat_id)
@@ -194,7 +208,9 @@ class CloudUI:
                 return self.expired(chat, sid)
             if group == "board":
                 if key == "watch":
-                    return watch_menu(snap, v)
+                    page = watch_menu(snap, v)
+                    page.rows.insert(-1, [btn(SHARE_LABEL, f"share:{sid}")])
+                    return page
                 if key in ("text", "extra") and snap.flat and snap.view == "compact":
                     return board_page(snap, v, section=key)
                 return self.expired(chat, sid)
@@ -203,12 +219,15 @@ class CloudUI:
                 return self.expired(chat, sid)
             journey = Journey.search(snap, offer)
             if rest == ["watch"]:
-                return watch_menu(snap, v, offer)
+                page = watch_menu(snap, v, offer)
+                page.rows.insert(-1, [btn(SHARE_LABEL, f"share:{sid}:{key}")])
+                return page
             if rest == ["choose"]:
                 return watch_menu(snap, v, journey.event.former or offer)
         action = rest[-1] if rest else ""
+        if action == "ticket":
+            return self._ticket(journey, v)
         handlers = {
-            "ticket": journey.ticket,
             "change": journey.compare,
             "via": journey.connection,
             "sites": journey.sellers,
