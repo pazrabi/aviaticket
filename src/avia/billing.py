@@ -36,7 +36,7 @@ FREE_POLL_INTERVALS = (7200, 5400, 2700)      # >30 дн: 120 мин, 8–30 д�
 STANDARD_POLL_INTERVALS = (3600, 2700, 1800)  # >30 дн: 60 мин, 8–30 дн: 45 мин, ≤7 дн: 30 мин
 PRO_POLL_INTERVALS = (2700, 1800, 1200)       # >30 дн: 45 мин, 8–30 дн: 30 мин, ≤7 дн: 20 мин
 
-BILLING_COMMANDS = ("/paysupport", "/terms", "/b2b", "/grant")
+BILLING_COMMANDS = ("/paysupport", "/terms", "/b2b", "/grant", "/subscriptions", "/plans")
 BILLING_PREFIXES = ("pay:", "b2b:")
 
 SCHEMA = """
@@ -651,6 +651,16 @@ class BillingStore:
         ts = time.time() if now is None else float(now)
         with self._tx(write=False) as db:
             return self._active_ent_in(db, "chat", chat_id, ts)
+
+    def active_sub_entitlements_for_payer(self, payer_id: int, now: float | None = None) -> list[Entitlement]:
+        ts = time.time() if now is None else float(now)
+        with self._tx(write=False) as db:
+            rows = db.execute(
+                "SELECT * FROM entitlements WHERE scope = 'sub' AND payer_id = ? "
+                "AND active = 1 AND valid_until > ? ORDER BY valid_until ASC, id ASC",
+                (int(payer_id), ts),
+            ).fetchall()
+            return [self._row_ent(r) for r in rows]
 
     def expire_entitlements(self, now: float | None = None) -> int:
         ts = time.time() if now is None else float(now)
@@ -2238,6 +2248,9 @@ class BillingService:
 
     async def handle_command(self, chat_id: int, user: dict[str, Any], cmd: str, text: str) -> None:
         uid = int(user.get("id") or chat_id)
+        if cmd in ("/subscriptions", "/plans"):
+            await self._show_subscriptions_menu(chat_id, uid)
+            return
         if cmd == "/paysupport":
             contact = getattr(self.bot.s, "billing_support_contact", "") or ""
             await self.bot.send(chat_id, paysupport_text(uid, contact))
@@ -2272,6 +2285,284 @@ class BillingService:
             except Exception as exc:
                 await self.bot.send(chat_id, f"⚠️ {escape(str(exc))}")
 
+    async def _reply(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+        edit_mid: int | None = None,
+    ) -> None:
+        """Плавное обновление экрана внутри меню подписок (текст → правка, фото → новое сообщение)."""
+        if edit_mid is not None:
+            try:
+                await self.bot.call(
+                    "editMessageText",
+                    chat_id=chat_id,
+                    message_id=edit_mid,
+                    text=text,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                )
+                return
+            except RuntimeError as exc:
+                if "not modified" in str(exc).lower():
+                    return
+            except Exception:
+                pass
+        await self.bot.send(chat_id, text, reply_markup=reply_markup)
+
+    def _sub_route_label(self, sub: Any) -> str:
+        from .formatting import date_ru
+        from .parsing import city_name
+
+        arrow = "⇄" if sub.return_date else "→"
+        when = date_ru(sub.depart)
+        if sub.return_date:
+            when += f"–{date_ru(sub.return_date)}"
+        pax = f" ×{sub.adults}" if getattr(sub, "adults", 1) > 1 else ""
+        return f"{city_name(sub.origin)} {arrow} {city_name(sub.destination)} · {when}{pax}"
+
+    def _recent_route_label(self, entry: Any) -> str:
+        from .formatting import date_ru
+        from .parsing import city_name
+
+        q = entry.query
+        arrow = "⇄" if q.return_date else "→"
+        when = date_ru(q.depart)
+        if q.return_date:
+            when += f"–{date_ru(q.return_date)}"
+        pax = f" ×{q.adults}" if q.adults > 1 else ""
+        return f"{city_name(q.origin)} {arrow} {city_name(q.destination)} · {when}{pax}"
+
+    async def _send_invoice_card(
+        self,
+        chat_id: int,
+        order: Order,
+        *,
+        subtitle: str = "",
+        edit_mid: int | None = None,
+    ) -> None:
+        link = await self.create_invoice(order.id)
+        spec = SKU_CATALOG[order.sku]
+        head = f"<b>{escape(spec.title)} — {order.stars_amount} ⭐</b>"
+        if subtitle:
+            head += f"\n{escape(subtitle)}"
+        body = f"{head}\n\n{escape(spec.description)}"
+        if order.sku in ("trip_group", "trip_upgrade") and chat_id < 0:
+            body += "\n\nСчёт откроется поверх чата. Оплатить может любой участник."
+        rows: list[list[dict[str, str]]] = [
+            [{"text": f"💳 Оплатить {order.stars_amount} ⭐", "url": link, "style": "success"}],
+        ]
+        if chat_id > 0:
+            rows.append([_btn("ℹ️ Условия", "pay:terms"), _btn("‹ К подпискам", "pay:menu")])
+        else:
+            rows.append([_btn("Условия и возвраты", "pay:terms")])
+        await self._reply(chat_id, body, reply_markup={"inline_keyboard": rows}, edit_mid=edit_mid)
+
+    async def _show_subscriptions_menu(self, chat_id: int, uid: int, *, edit_mid: int | None = None) -> None:
+        now = time.time()
+        b2b = self.store.active_b2b_for_user(uid, now)
+        trip_ents = self.store.active_sub_entitlements_for_payer(uid, now)
+        subs = getattr(self.bot, "subs", None)
+        today = self.bot.dialog.today() if getattr(self.bot, "dialog", None) is not None else date.today()
+        is_admin = uid in (getattr(self.bot.s, "tg_allowed_ids", set()) or set())
+
+        lines = ["<b>Подписки · Telegram Stars</b>", ""]
+        extendable: list[tuple[Entitlement, Any]] = []
+
+        if b2b is not None:
+            status = "отменено (доступ до конца срока)" if b2b.canceled_at else "активно"
+            lines.append(
+                f"Ваш тариф: <b>{escape(PLAN_TITLES.get(b2b.plan, b2b.plan))}</b> "
+                f"({status}, до <b>{_fmt_date(b2b.valid_until)}</b>)"
+            )
+        elif trip_ents:
+            lines.append("<b>Активные Trip Pass:</b>")
+            for ent in trip_ents:
+                sub = subs.get(ent.scope_id) if subs is not None else None
+                label = self._sub_route_label(sub) if sub is not None else f"Поездка #{ent.scope_id}"
+                credits = f" · глуб. поисков: {ent.deep_credits}" if ent.deep_credits > 0 else ""
+                lines.append(f"• {escape(label)} — до <b>{_fmt_date(ent.valid_until)}</b>{credits}")
+                if sub is not None and sub.active and sub.depart > today:
+                    if depart_end_ts(sub.depart) - ent.valid_until > DAY_SECONDS:
+                        extendable.append((ent, sub))
+        else:
+            free_subs = max(1, int(getattr(self.bot.s, "billing_free_subs", 1) or 1))
+            free_daily = int(getattr(self.bot.s, "billing_free_daily_searches", 15) or 15)
+            free_deep = int(getattr(self.bot.s, "billing_free_daily_deep", 1) or 1)
+            lines.append("Ваш тариф: <b>Бесплатный</b>")
+            lines.append(
+                f"• {free_subs} личное отслеживание · 1 поездка в беседе\n"
+                f"• {free_daily} поисков и {free_deep} глубокий в сутки"
+            )
+
+        if is_admin:
+            lines.append("<i>Админ-доступ активен (лимиты сняты). Витрина ниже работает для покупки и проверки.</i>")
+
+        lines.extend([
+            "",
+            "<b>Trip Pass · Личный — 100 ⭐</b> <i>(разово, до вылета, макс. 90 дн.)</i>",
+            "• +1 отслеживание и слежение за конкретным рейсом",
+            "• приоритет и частые проверки (60 / 45 / 30 мин)",
+            "• 30 поисков/сут и +5 глубоких поисков",
+            "",
+            "<b>Trip Pass · Беседа — 250 ⭐</b> <i>(разово, для всей компании)</i>",
+            "• конкретный рейс и +1 слот поездки в беседе",
+            "• пороги 3% / 5% / 10% и напоминания «кто не купил»",
+            "• приоритет проверок и +10 глубоких поисков",
+        ])
+
+        rows: list[list[dict[str, str]]] = [
+            [_btn("🎫 Trip Pass · Личный — 100 ⭐", "pay:pick:solo", "success")],
+            [_btn("👥 Trip Pass · Беседа — 250 ⭐", "pay:pick:group", "primary")],
+        ]
+        if extendable:
+            if len(extendable) == 1:
+                ent, sub = extendable[0]
+                ext_price = 100 if ent.plan == "trip_group" else 50
+                rows.append([_btn(f"🕒 Продлить Trip Pass · {ext_price} ⭐", f"pay:ext:{sub.id}")])
+            else:
+                rows.append([_btn("🕒 Продлить Trip Pass (+30 дн.)", "pay:pick:ext")])
+        if self.store.b2b_enabled() or b2b is not None or is_admin:
+            label = "🏢 Кабинет B2B" if b2b is not None else "🏢 B2B для туров и каналов"
+            rows.append([_btn(label, "pay:b2b:info", "primary")])
+        rows.append([_btn("ℹ️ Условия", "pay:terms"), _btn("✉️ Поддержка", "pay:support")])
+        rows.append([_btn("‹ В меню", "menu:menu")])
+        await self._reply(chat_id, "\n".join(lines), reply_markup={"inline_keyboard": rows}, edit_mid=edit_mid)
+
+    async def _show_pick_solo(self, chat_id: int, uid: int, *, edit_mid: int | None = None) -> None:
+        subs = getattr(self.bot, "subs", None)
+        today = self.bot.dialog.today() if getattr(self.bot, "dialog", None) is not None else date.today()
+        unpaid_subs = []
+        active_keys: set[tuple] = set()
+        if subs is not None:
+            for sub in subs.list_active(uid):
+                active_keys.add((sub.origin, sub.destination, sub.depart, sub.return_date, sub.adults))
+                if self.store.active_entitlement_for_sub(sub.id) is None:
+                    unpaid_subs.append(sub)
+        recent_choices = []
+        if subs is not None:
+            for entry in subs.recent_searches(uid):
+                q = entry.query
+                if q.depart < today:
+                    continue
+                key = (q.origin, q.destination, q.depart, q.return_date, q.adults)
+                if key in active_keys:
+                    continue
+                active_keys.add(key)
+                recent_choices.append(entry)
+                if len(recent_choices) >= 5:
+                    break
+
+        if len(unpaid_subs) == 1 and not recent_choices:
+            sub = unpaid_subs[0]
+            order = self.store.create_order(uid, "trip_solo", target_sub_id=sub.id, capacity_full=self._capacity_full())
+            await self._send_invoice_card(chat_id, order, subtitle=self._sub_route_label(sub), edit_mid=edit_mid)
+            return
+
+        if not unpaid_subs and not recent_choices:
+            text = (
+                "<b>Trip Pass · Личный — 100 ⭐</b>\n\n"
+                "Trip Pass подключается к конкретной поездке и действует до вылета (до 90 дн.).\n\n"
+                "Сначала найдите нужный маршрут — после этого поездка появится здесь для оплаты в один клик."
+            )
+            rows = [
+                [_btn("🔎 Найти билеты", "menu:go", "success")],
+                [_btn("‹ К подпискам", "pay:menu")],
+            ]
+            await self._reply(chat_id, text, reply_markup={"inline_keyboard": rows}, edit_mid=edit_mid)
+            return
+
+        lines = [
+            "<b>Trip Pass · Личный — 100 ⭐</b>",
+            "",
+            "Выберите поездку — счёт Telegram Stars откроется сразу после нажатия:",
+        ]
+        rows: list[list[dict[str, str]]] = []
+        for sub in unpaid_subs[:5]:
+            rows.append([_btn("🔔 " + self._sub_route_label(sub), f"pay:sub:{sub.id}", "primary")])
+        for entry in recent_choices[: max(0, 6 - len(rows))]:
+            rows.append([_btn("🕒 " + self._recent_route_label(entry), f"pay:draft:{entry.id}", "primary")])
+        rows.append([_btn("🔎 Другой маршрут", "menu:go"), _btn("‹ К подпискам", "pay:menu")])
+        await self._reply(chat_id, "\n".join(lines), reply_markup={"inline_keyboard": rows}, edit_mid=edit_mid)
+
+    async def _show_pick_group(self, chat_id: int, uid: int, *, edit_mid: int | None = None) -> None:
+        cloud = getattr(self.bot, "cloud", None)
+        groups = getattr(cloud, "groups", None) if cloud is not None else None
+        gstore = getattr(groups, "store", None) if groups is not None else None
+        trips = []
+        if gstore is not None and hasattr(gstore, "list_by_owner"):
+            for trip in gstore.list_by_owner(uid):
+                ent = self.store.active_entitlement_for_sub(trip.sub.id)
+                if ent is None or ent.plan != "trip_group":
+                    trips.append((trip, ent))
+
+        if len(trips) == 1:
+            trip, ent = trips[0]
+            sku = "trip_upgrade" if (ent is not None and ent.plan == "trip_solo") else "trip_group"
+            order = self.store.create_order(
+                uid, sku, target_sub_id=trip.sub.id, target_chat_id=trip.sub.chat_id,
+                capacity_full=self._capacity_full(),
+            )
+            await self._send_invoice_card(chat_id, order, subtitle=self._sub_route_label(trip.sub), edit_mid=edit_mid)
+            return
+
+        if trips:
+            lines = [
+                "<b>Trip Pass · Беседа — 250 ⭐</b>",
+                "",
+                "Выберите совместную поездку для включения Про-режима:",
+            ]
+            rows = [
+                [_btn("👥 " + self._sub_route_label(trip.sub), f"pay:grp:{trip.sub.id}", "primary")]
+                for trip, _ in trips[:5]
+            ]
+            rows.append([_btn("‹ К подпискам", "pay:menu")])
+            await self._reply(chat_id, "\n".join(lines), reply_markup={"inline_keyboard": rows}, edit_mid=edit_mid)
+            return
+
+        text = (
+            "<b>Trip Pass · Беседа — 250 ⭐</b>\n\n"
+            "Про-режим подключается к совместной поездке в группе и действует для всех участников до вылета (до 90 дн.).\n\n"
+            "<b>Как подключить:</b>\n"
+            "1. Найдите билет и нажмите «Отслеживать в беседе».\n"
+            "2. На карточке в беседе нажмите «✨ Про-режим · 250 ⭐» — или вернитесь сюда."
+        )
+        rows = [
+            [_btn("🔎 Найти билеты", "menu:go", "success")],
+            [_btn("‹ К подпискам", "pay:menu")],
+        ]
+        await self._reply(chat_id, text, reply_markup={"inline_keyboard": rows}, edit_mid=edit_mid)
+
+    async def _show_pick_ext(self, chat_id: int, uid: int, *, edit_mid: int | None = None) -> None:
+        subs = getattr(self.bot, "subs", None)
+        today = self.bot.dialog.today() if getattr(self.bot, "dialog", None) is not None else date.today()
+        rows: list[list[dict[str, str]]] = []
+        for ent in self.store.active_sub_entitlements_for_payer(uid):
+            sub = subs.get(ent.scope_id) if subs is not None else None
+            if sub is None or not sub.active or sub.depart <= today:
+                continue
+            if depart_end_ts(sub.depart) - ent.valid_until <= DAY_SECONDS:
+                continue
+            price = 100 if ent.plan == "trip_group" else 50
+            rows.append([_btn(f"{self._sub_route_label(sub)} · {price} ⭐", f"pay:ext:{sub.id}", "primary")])
+        if not rows:
+            await self._reply(
+                chat_id,
+                "Сейчас нет Trip Pass, которым требуется продление.",
+                reply_markup={"inline_keyboard": [[_btn("‹ К подпискам", "pay:menu")]]},
+                edit_mid=edit_mid,
+            )
+            return
+        rows.append([_btn("‹ К подпискам", "pay:menu")])
+        await self._reply(
+            chat_id,
+            "<b>Продление Trip Pass (+30 дн.)</b>\n\nВыберите поездку:",
+            reply_markup={"inline_keyboard": rows},
+            edit_mid=edit_mid,
+        )
+
     async def _show_b2b(self, chat_id: int, uid: int) -> None:
         ent = self.store.active_b2b_for_user(uid)
         if ent is not None:
@@ -2283,6 +2574,7 @@ class BillingService:
             ]
             if ent.canceled_at is None:
                 rows.append([_btn("Отменить автопродление", "b2b:cancel_ask", "danger")])
+            rows.append([_btn("‹ К подпискам", "pay:menu")])
             await self.bot.send(
                 chat_id,
                 b2b_cabinet_text(ent, chats_used=len(chats), active_trips=active_trips, unique_routes=uniq),
@@ -2310,7 +2602,7 @@ class BillingService:
             rows.append([_btn("B2B Про · 2 500 ⭐ / 30 дн.", "pay:buy:b2b_pro", "primary")])
         else:
             rows.append([_btn("Лист ожидания · Про", "b2b:waitlist:b2b_pro")])
-        rows.append([_btn("Условия и возвраты", "pay:terms")])
+        rows.append([_btn("Условия и возвраты", "pay:terms"), _btn("‹ К подпискам", "pay:menu")])
         await self.bot.send(chat_id, b2b_storefront_text(), reply_markup={"inline_keyboard": rows})
 
     def _b2b_counts(self, uid: int, chats: list[Entitlement]) -> tuple[int, int]:
@@ -2344,9 +2636,80 @@ class BillingService:
                     pass
 
         try:
+            edit_mid = msg.get("message_id") if (chat_id > 0 and not msg.get("photo")) else None
+            if data == "pay:menu":
+                await _ack()
+                await self._show_subscriptions_menu(chat_id, uid, edit_mid=edit_mid)
+                return
+            if data == "pay:support":
+                await _ack()
+                contact = getattr(self.bot.s, "billing_support_contact", "") or ""
+                rows = [[_btn("ℹ️ Условия", "pay:terms"), _btn("‹ К подпискам", "pay:menu")]] if chat_id > 0 else None
+                await self._reply(
+                    chat_id,
+                    paysupport_text(uid, contact),
+                    reply_markup={"inline_keyboard": rows} if rows else None,
+                    edit_mid=edit_mid,
+                )
+                return
+            if data == "pay:pick:solo":
+                await _ack()
+                await self._show_pick_solo(chat_id, uid, edit_mid=edit_mid)
+                return
+            if data == "pay:pick:group":
+                await _ack()
+                await self._show_pick_group(chat_id, uid, edit_mid=edit_mid)
+                return
+            if data == "pay:pick:ext":
+                await _ack()
+                await self._show_pick_ext(chat_id, uid, edit_mid=edit_mid)
+                return
+            if data.startswith("pay:draft:"):
+                raw_id = data.split(":", 2)[2]
+                subs = getattr(self.bot, "subs", None)
+                today = self.bot.dialog.today() if getattr(self.bot, "dialog", None) is not None else date.today()
+                entry = (
+                    next((e for e in subs.recent_searches(uid) if str(e.id) == raw_id), None)
+                    if subs is not None
+                    else None
+                )
+                if entry is None or entry.query.depart < today:
+                    await _ack("Эта поездка устарела. Выполните новый поиск.", alert=True)
+                    return
+                from .subscriptions import criteria_to_json
+
+                q = entry.query
+                draft_json = json.dumps(
+                    {
+                        "origin": q.origin,
+                        "destination": q.destination,
+                        "depart": q.depart.isoformat(),
+                        "return_date": q.return_date.isoformat() if q.return_date else None,
+                        "adults": q.adults,
+                        "currency": q.currency,
+                        "baggage_mode": entry.baggage_mode,
+                        "criteria": criteria_to_json(entry.criteria),
+                        "flight_filter": "",
+                    },
+                    ensure_ascii=False,
+                )
+                order = self.store.create_order(
+                    uid, "trip_solo", draft_json=draft_json, capacity_full=self._capacity_full()
+                )
+                await _ack()
+                await self._send_invoice_card(
+                    chat_id, order, subtitle=self._recent_route_label(entry), edit_mid=edit_mid
+                )
+                return
             if data == "pay:terms":
                 await _ack()
-                await self.bot.send(chat_id, terms_text())
+                rows = [[_btn("✉️ Поддержка", "pay:support"), _btn("‹ К подпискам", "pay:menu")]] if chat_id > 0 else None
+                await self._reply(
+                    chat_id,
+                    terms_text(),
+                    reply_markup={"inline_keyboard": rows} if rows else None,
+                    edit_mid=edit_mid,
+                )
                 return
             if data in ("pay:b2b:info", "b2b:info", "b2b:home"):
                 await _ack()
@@ -2447,23 +2810,18 @@ class BillingService:
                     await _ack("Про-режим для этой поездки уже активен.", alert=True)
                     return
                 sku = "trip_upgrade" if (ent is not None and ent.plan == "trip_solo") else "trip_group"
+                sub = getattr(self.bot, "subs", None).get(sid) if getattr(self.bot, "subs", None) is not None else None
+                target_chat = chat_id if chat_id < 0 else (sub.chat_id if (sub is not None and sub.chat_id < 0) else None)
                 order = self.store.create_order(
-                    uid, sku, target_sub_id=sid, target_chat_id=chat_id if chat_id < 0 else None,
+                    uid, sku, target_sub_id=sid, target_chat_id=target_chat,
                     capacity_full=self._capacity_full(),
                 )
-                link = await self.create_invoice(order.id)
                 await _ack()
-                await self.bot.send(
+                await self._send_invoice_card(
                     chat_id,
-                    f"<b>{escape(SKU_CATALOG[sku].title)} — {order.stars_amount} ⭐</b>\n"
-                    f"{escape(SKU_CATALOG[sku].description)}\n\n"
-                    "Счёт откроется поверх чата. Оплатить может любой участник.",
-                    reply_markup={
-                        "inline_keyboard": [
-                            [{"text": f"💳 Оплатить {order.stars_amount} ⭐", "url": link, "style": "success"}],
-                            [_btn("Условия и возвраты", "pay:terms")],
-                        ]
-                    },
+                    order,
+                    subtitle=self._sub_route_label(sub) if sub is not None else "",
+                    edit_mid=edit_mid if chat_id > 0 else None,
                 )
                 return
             if data.startswith("pay:ord:"):
@@ -2472,37 +2830,14 @@ class BillingService:
                 if order is None or order.tg_id != uid or order.status != "pending":
                     await _ack("Счёт устарел. Откройте билет заново.", alert=True)
                     return
-                link = await self.create_invoice(order.id)
-                spec = SKU_CATALOG[order.sku]
                 await _ack()
-                await self.bot.send(
-                    chat_id,
-                    f"<b>{escape(spec.title)} — {order.stars_amount} ⭐</b>\n"
-                    f"{escape(spec.description)}",
-                    reply_markup={
-                        "inline_keyboard": [
-                            [{"text": f"💳 Оплатить {order.stars_amount} ⭐", "url": link, "style": "success"}],
-                            [_btn("Условия и возвраты", "pay:terms")],
-                        ]
-                    },
-                )
+                await self._send_invoice_card(chat_id, order, edit_mid=edit_mid)
                 return
             if data.startswith("pay:buy:"):
                 sku = data.split(":", 2)[2]
                 order = self.store.create_order(uid, sku, capacity_full=self._capacity_full())
-                link = await self.create_invoice(order.id)
                 await _ack()
-                await self.bot.send(
-                    chat_id,
-                    f"<b>{escape(SKU_CATALOG[sku].title)} — {order.stars_amount} ⭐</b>\n"
-                    f"{escape(SKU_CATALOG[sku].description)}",
-                    reply_markup={
-                        "inline_keyboard": [
-                            [{"text": f"💳 Оплатить {order.stars_amount} ⭐", "url": link, "style": "success"}],
-                            [_btn("Условия и возвраты", "pay:terms")],
-                        ]
-                    },
-                )
+                await self._send_invoice_card(chat_id, order, edit_mid=edit_mid)
                 return
             if data.startswith(("pay:sub:", "pay:up:", "pay:ext:")):
                 _, kind, sid_raw = data.split(":", 2)
@@ -2514,22 +2849,18 @@ class BillingService:
                 else:
                     ent = self.store.active_entitlement_for_sub(sid)
                     sku = "trip_group_ext30" if (ent and ent.plan == "trip_group") else "trip_solo_ext30"
+                sub = getattr(self.bot, "subs", None).get(sid) if getattr(self.bot, "subs", None) is not None else None
+                target_chat = chat_id if chat_id < 0 else (sub.chat_id if (sub is not None and sub.chat_id < 0) else None)
                 order = self.store.create_order(
-                    uid, sku, target_sub_id=sid, target_chat_id=chat_id if chat_id < 0 else None,
+                    uid, sku, target_sub_id=sid, target_chat_id=target_chat,
                     capacity_full=self._capacity_full(),
                 )
-                link = await self.create_invoice(order.id)
                 await _ack()
-                await self.bot.send(
+                await self._send_invoice_card(
                     chat_id,
-                    f"<b>{escape(SKU_CATALOG[sku].title)} — {order.stars_amount} ⭐</b>\n"
-                    f"{escape(SKU_CATALOG[sku].description)}",
-                    reply_markup={
-                        "inline_keyboard": [
-                            [{"text": f"💳 Оплатить {order.stars_amount} ⭐", "url": link, "style": "success"}],
-                            [_btn("Условия и возвраты", "pay:terms")],
-                        ]
-                    },
+                    order,
+                    subtitle=self._sub_route_label(sub) if sub is not None else "",
+                    edit_mid=edit_mid,
                 )
                 return
             if data.startswith("pay:refund:"):

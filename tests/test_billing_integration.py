@@ -351,3 +351,97 @@ async def test_group_threshold_periodic_tasks_and_canvas_badge(tmp_path):
     cv.badge("TRIP PASS · КЛУБ АЛТАЙ")
     jpeg = cv.jpeg()
     assert jpeg.startswith(b"\xff\xd8") and len(jpeg) > 1000
+
+
+@pytest.mark.asyncio
+async def test_home_subscriptions_storefront_and_settings_hub(tmp_path):
+    fb = FakeBot(_make_settings(tmp_path, billing_enabled=True, billing_b2b_enabled=False))
+    today = fb.dialog.today()
+
+    # 1. Главное меню при BILLING_ENABLED=1: Отслеживания + Подписки + Настройки.
+    home = fb.dialog.start_menu(10)
+    flat = [btn for row in home.keyboard for btn in row]
+    assert flat == [
+        ("Найти билеты", "menu:go"),
+        ("История поиска", "menu:history"),
+        ("Отслеживания", "menu:track"),
+        ("Подписки", "pay:menu"),
+        ("Настройки", "settings:open"),
+        ("Помощь", "menu:help"),
+    ]
+    # В «Отслеживаниях» и «Помощи» больше нет «Вид сообщений» и «Небо».
+    track_kb = [cb for row in fb.dialog.on_callback(10, "menu:track")[0].keyboard for _, cb in row]
+    assert "view:open" not in track_kb and "sky:open" not in track_kb
+    help_kb = [cb for row in fb.dialog.on_callback(10, "menu:help")[0].keyboard for _, cb in row]
+    assert "settings:open" in help_kb and "view:open" not in help_kb and "sky:open" not in help_kb
+
+    # 2. Открываем «Подписки» (обычный пользователь): B2B скрыт, Trip Pass виден.
+    await fb.handle_callback({
+        "id": "cq_menu",
+        "from": {"id": 10, "first_name": "Иван"},
+        "message": {"chat": {"id": 10, "type": "private"}, "message_id": 10, "photo": [{}]},
+        "data": "pay:menu",
+    })
+    last_msg = [p for m, p in fb.calls if m == "sendMessage"][-1]
+    assert "Бесплатный" in last_msg["text"] and "100 ⭐" in last_msg["text"] and "250 ⭐" in last_msg["text"]
+    cbs = [b.get("callback_data") for r in last_msg["reply_markup"]["inline_keyboard"] for b in r]
+    assert "pay:pick:solo" in cbs and "pay:pick:group" in cbs and "pay:b2b:info" not in cbs
+
+    # Админу (999) кнопка B2B видна даже при BILLING_B2B_ENABLED=0.
+    await fb.handle({"chat": {"id": 999, "type": "private"}, "from": {"id": 999}, "text": "/subscriptions"})
+    admin_msg = [p for m, p in fb.calls if m == "sendMessage"][-1]
+    admin_cbs = [b.get("callback_data") for r in admin_msg["reply_markup"]["inline_keyboard"] for b in r]
+    assert "pay:b2b:info" in admin_cbs
+
+    # 3. Выбор Trip Pass · Личный при 0 поездках → мягкая подсказка с кнопкой «Найти билеты».
+    await fb.handle_callback({
+        "id": "cq_empty",
+        "from": {"id": 10},
+        "message": {"chat": {"id": 10, "type": "private"}, "message_id": 11},
+        "data": "pay:pick:solo",
+    })
+    empty_edit = [p for m, p in fb.calls if m == "editMessageText"][-1]
+    assert any(b.get("callback_data") == "menu:go" for r in empty_edit["reply_markup"]["inline_keyboard"] for b in r)
+
+    # 4. Добавляем 1 отслеживание + 1 недавний поиск → в выборе обе поездки, оплата по pay:draft создаёт счёт XTR.
+    s1 = fb.subs.create(10, Query("MOW", "LED", today + timedelta(days=15)), "any", SearchCriteria(), now=time.time())
+    fb.subs.remember_search(10, Query("MOW", "AER", today + timedelta(days=20)), "any", SearchCriteria())
+    recent = fb.subs.recent_searches(10)[0]
+
+    # В карточке отслеживания есть кнопка покупки Trip Pass.
+    sub_card = fb.dialog.on_callback(10, f"sub:{s1.id}")[0]
+    assert any(cb == f"pay:sub:{s1.id}" for row in sub_card.keyboard for _, cb in row)
+
+    await fb.handle_callback({
+        "id": "cq_pick",
+        "from": {"id": 10},
+        "message": {"chat": {"id": 10, "type": "private"}, "message_id": 11},
+        "data": "pay:pick:solo",
+    })
+    pick_edit = [p for m, p in fb.calls if m == "editMessageText"][-1]
+    pick_cbs = [b.get("callback_data") for r in pick_edit["reply_markup"]["inline_keyboard"] for b in r]
+    assert f"pay:sub:{s1.id}" in pick_cbs and f"pay:draft:{recent.id}" in pick_cbs
+
+    await fb.handle_callback({
+        "id": "cq_draft",
+        "from": {"id": 10},
+        "message": {"chat": {"id": 10, "type": "private"}, "message_id": 11},
+        "data": f"pay:draft:{recent.id}",
+    })
+    inv_calls = [p for m, p in fb.calls if m == "createInvoiceLink"]
+    assert inv_calls and inv_calls[-1]["currency"] == "XTR" and inv_calls[-1]["prices"][0]["amount"] == 100
+
+    # 5. Групповая поездка владельца 10 → pay:pick:group сразу создаёт счёт 250 ⭐.
+    trip = fb.cloud.groups.store.create(
+        -100777, 0, 10, Query("MOW", "KZN", today + timedelta(days=25), adults=2),
+        "any", SearchCriteria(), "", _offer(12000), time.time(),
+    )
+    await fb.handle_callback({
+        "id": "cq_grp_pick",
+        "from": {"id": 10},
+        "message": {"chat": {"id": 10, "type": "private"}, "message_id": 11},
+        "data": "pay:pick:group",
+    })
+    assert fb.calls[-1][0] == "editMessageText"
+    assert [p for m, p in fb.calls if m == "createInvoiceLink"][-1]["prices"][0]["amount"] == 250
+    assert trip.sub.id is not None

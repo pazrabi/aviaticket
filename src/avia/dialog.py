@@ -70,7 +70,8 @@ HELP = (
     "В «Ещё» есть текстовый список.\n\n"
     "В билете можно следить за конкретным вылетом или всем маршрутом.\n"
     "/history — повторить поиск или изменить условия\n"
-    "/tracking — подписки на цены\n/view — вид сообщений\n/sky — небо по времени города"
+    "/tracking — отслеживания цен\n"
+    "/settings — настройки интерфейса (/view, /sky)"
 )
 
 
@@ -243,14 +244,19 @@ class Dialog:
 
     def start_menu(self, chat_id: int | str) -> Reply:
         self.sessions[chat_id] = Session(step=Step.MENU)
+        rows: list[list[tuple[str, str]]] = [
+            [("Найти билеты", "menu:go")],
+            [HISTORY_BUTTON],
+        ]
+        if self.billing is not None:
+            rows.append([("Отслеживания", "menu:track"), ("Подписки", "pay:menu")])
+        else:
+            rows.append([("Отслеживания", "menu:track")])
+        rows.append([("Настройки", "settings:open"), ("Помощь", "menu:help")])
         return Reply(
             text=MENU_TEXT,
             surface="home",
-            keyboard=[
-                [("Найти билеты", "menu:go")],
-                [HISTORY_BUTTON],
-                [("Подписки", "menu:track"), ("Помощь", "menu:help")],
-            ],
+            keyboard=rows,
         )
 
     @staticmethod
@@ -258,7 +264,7 @@ class Dialog:
         return Reply(text=HELP, answer=answer, keyboard=[
             [("Найти билеты", "menu:go")],
             [HISTORY_BUTTON],
-            [("Вид сообщений", "view:open"), ("Небо", "sky:open")],
+            [("Настройки", "settings:open"), ("В меню", "menu:menu")],
         ])
 
     def _recent_searches(self, chat_id: int | str, action: str = "list", value: str = "") -> Reply:
@@ -688,7 +694,7 @@ class Dialog:
 
     def _my_subscriptions(self, chat_id: int | str) -> list[Reply]:
         subs = self.subs.list_active(int(chat_id)) if self.subs else []
-        rows = [[("Найти билеты", "menu:go")], [("Вид сообщений", "view:open"), ("Небо", "sky:open")]]
+        rows = [[("Найти билеты", "menu:go")], [("В меню", "menu:menu")]]
         if not subs:
             text = ("Отслеживание недоступно." if self.subs is None
                     else "<b>Пока нет отслеживаний</b>\nНайдите маршрут и нажмите «Следить за ценой».")
@@ -710,11 +716,23 @@ class Dialog:
         sid = sub.id
         lines = self._subscription_lines(sub)
         lines.append(f"Уведомления · {NOTIFICATION_MODES[sub.notification_mode]}")
+        show_trip_pass_btn = False
+        if self.billing is not None:
+            from .billing import _fmt_date
+
+            ent = self.billing.active_entitlement_for_sub(sid)
+            if ent is not None:
+                credits = f" · глубоких поисков: {ent.deep_credits}" if ent.deep_credits > 0 else ""
+                lines.append(f"✨ Trip Pass активен до {_fmt_date(ent.valid_until)}{credits}")
+            elif self.billing.active_b2b_for_user(sub.chat_id) is None:
+                show_trip_pass_btn = True
         rows = [[("Изменить бюджет" if sub.threshold is not None else "Задать бюджет", f"thr:{sid}")]]
         if sub.threshold is not None:
             rows[0].append(("Убрать бюджет", f"clearbudget:{sid}"))
+        rows.append([("Режим уведомлений", f"submodes:{sid}"), ("История цен", f"hist:sub:{sid}")])
+        if show_trip_pass_btn:
+            rows.append([("✨ Trip Pass · 100 ⭐", f"pay:sub:{sid}")])
         rows.extend([
-            [("Режим уведомлений", f"submodes:{sid}"), ("История цен", f"hist:sub:{sid}")],
             [("Отключить отслеживание", f"unsub:{sid}")],
             [("Мои отслеживания", "menu:track")],
         ])

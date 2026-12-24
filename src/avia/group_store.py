@@ -117,6 +117,13 @@ class GroupStore:
             )
             return [self._trip(db, row) for row in rows]
 
+    def list_by_owner(self, owner_id: int) -> list[GroupTrip]:
+        with self._transaction(write=False) as db:
+            rows = db.execute(
+                _ACTIVE + " AND g.owner_id = ? ORDER BY s.id", (int(owner_id),)
+            )
+            return [self._trip(db, row) for row in rows]
+
     def _check_unique(
         self,
         db: sqlite3.Connection,

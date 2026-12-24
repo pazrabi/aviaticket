@@ -229,7 +229,7 @@ class GroupRouter(GroupDelivery):
         if billing_service is not None and data.startswith(("pay:", "b2b:")):
             if group and chat.get("id", 0) >= 0:
                 return
-            if data != "pay:terms" and not self._allowed(user):
+            if data not in ("pay:terms", "pay:support") and not self._allowed(user):
                 return await self._answer(cq, "Нет доступа.")
             return await billing_service.handle_callback(cq)
         if not group and not data.startswith("share:"):

@@ -72,11 +72,11 @@ def styled(markup: dict | None, view: View) -> dict | None:
         for b in row:
             key = b.get("callback_data", "")
             action = key.partition(":")[0]
-            if key == "menu:go" or action in {"search", "restore"} or b.get("url"):
+            if key == "menu:go" or action in {"search", "restore"} or key.startswith(("pay:sub:", "pay:ord:")) or b.get("url"):
                 b["style"] = GREEN
             elif action == "unsub" or key.startswith("recent:confirm:"):
                 b["style"] = "danger"
-            elif (key in ("menu:history", "menu:track", "menu:help") or key.startswith("recent:open:")
+            elif (key in ("menu:history", "menu:track", "pay:menu") or key.startswith("recent:open:")
                   or action in {"ticket", "repeat", "sub", "trip", "sug"}):
                 b["style"] = BLUE
             b["text"] = dialog_label(view, key, b["text"])
