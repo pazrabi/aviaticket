@@ -171,8 +171,10 @@ async def tg(tmp_path, monkeypatch):
     bot.dialog.today = lambda: date(2027, 1, 12)
     api.bot = bot
     api.offers = [NIGHT, MORNING, EVENING, DAYTIME, replace(NIGHT, price=7400, site="tutu")]
+    api.searches = []
 
     async def fake_search(q, s, **kwargs):
+        api.searches.append(q)
         return results(*api.offers)
 
     monkeypatch.setattr("avia.bot.search", fake_search)
@@ -581,7 +583,8 @@ async def test_private_chat_only_for_everyone(tg):
 @pytest.mark.asyncio
 async def test_compact_home_and_preview_other_real_offers(tg):
     await tg.say("/start")
-    assert len(tg.buttons) == 3
+    assert len(tg.buttons) == 4
+    assert all(tg.button(label) for label in ("Найти билеты", "История поиска", "Подписки", "Помощь"))
     await tg.press("Помощь")
     assert tg.button("Небо")
     await tg.press("Вид сообщений")
@@ -601,6 +604,81 @@ async def test_compact_home_and_preview_other_real_offers(tg):
     prefs = await tg.bot.cloud.prefs(11)
     assert not prefs.cards and prefs.images and prefs.previous
     assert not tg.bot.subs.list_active(11) and tg.bot.store.get(11) is snap
+
+
+@pytest.mark.asyncio
+async def test_edit_one_filter_from_empty_results_without_immediate_search(tg):
+    tg.offers = [MORNING]
+    await tg.say("LED MRV 21.01 2")
+    for label in ("Условия", "Багаж", "С багажом", "Фильтры", "Пересадки", "Только прямые",
+                  "Время вылета", "вечер", "Назад", "Готово", "Найти билеты"):
+        await tg.press(label)
+    assert "нет подходящих" in tg.body["text"]
+    assert tg.button("Показать с пересадками")
+    empty = tg.bot.store.get(11)
+    assert not empty.pool
+    await tg.press("Изменить фильтры")
+    assert "вечером" in tg.body["text"] and "с багажом" in tg.body["text"]
+    await tg.press("Сбросить всё")
+    await tg.press("К результатам")
+    assert "вечером" in tg.body["text"] and "только прямые" in tg.body["text"]
+    for label in ("Изменить фильтры", "Время вылета", "Не важно", "Назад", "Готово"):
+        await tg.press(label)
+    assert len(tg.searches) == 2
+    assert "вечером" not in tg.body["text"] and "только прямые" in tg.body["text"]
+    assert "с багажом" in tg.body["text"] and tg.button("Пассажиры · 2")
+    assert tg.bot.subs.recent_searches(11)[0].criteria == empty.criteria
+    await tg.press("Найти билеты")
+    assert tg.button("07:40") and tg.searches == [replace(TRIP, adults=2)] * 3
+    updated = tg.bot.store.get(11)
+    assert updated.baggage_mode == "with" and updated.criteria == replace(empty.criteria, depart_parts=frozenset())
+
+
+@pytest.mark.asyncio
+async def test_search_history_opens_editable_confirmation_before_running_search(tg):
+    await tg.say("LED MRV 21.01")
+    await tg.say("/start")
+    await tg.press("История поиска")
+    assert "21 янв" in tg.button("Минводы")["text"]
+    await tg.press("Минводы")
+    assert "21 янв" in tg.body["text"] and tg.button("Изменить даты")
+    assert tg.button("Найти билеты")["callback_data"].startswith("search:")
+    for label in ("Пассажиры", "2", "Багаж", "С багажом", "Фильтры", "Пересадки", "Только прямые", "Готово"):
+        await tg.press(label)
+    assert tg.searches == [TRIP]
+    await tg.press("Найти билеты")
+    assert tg.searches == [TRIP, replace(TRIP, adults=2)]
+    snap = tg.bot.store.get(11)
+    assert snap.baggage_mode == "with" and snap.criteria.max_transfers == 0
+
+    await tg.say("/history")
+    await tg.press("Минводы")
+    assert tg.button("Пассажиры · 2")
+    assert "с багажом" in tg.body["text"] and "только прямые" in tg.body["text"]
+    assert len(tg.searches) == 2
+
+
+@pytest.mark.asyncio
+async def test_search_history_is_private_and_clear_requires_confirmation(tg):
+    await tg.say("LED MRV 21.01")
+    await tg.say("/history")
+    entry = tg.button("Минводы")["callback_data"]
+    await tg.say("/history", user=12)
+    assert "Минводы" not in str(tg.body)
+    await tg.press(data=entry, user=12)
+    assert "Петербург" not in str(tg.body)
+    assert tg.bot.users.get(12).total_searches == 0
+
+    await tg.say("/history")
+    await tg.press("Очистить историю")
+    assert tg.bot.subs.recent_searches(11)
+    await tg.press("Да, очистить")
+    assert not tg.bot.subs.recent_searches(11)
+    await tg.say("/history")
+    assert "Минводы" not in str(tg.body)
+    await tg.press(data=entry)
+    assert "Петербург" not in str(tg.body)
+    assert tg.searches == [TRIP]
 
 
 @pytest.mark.asyncio

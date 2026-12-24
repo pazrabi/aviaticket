@@ -5,8 +5,10 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from enum import Enum
 from html import escape
+import logging
 import re
 import secrets
+import sqlite3
 import time
 
 from .criteria import (
@@ -15,7 +17,7 @@ from .criteria import (
     DAY_PARTS,
     SearchCriteria,
 )
-from .clouds.content import Change, clock
+from .clouds.content import Change, clock, dates, route
 from .clouds.tracking import Notice, flight_filter
 from .formatting import (
     build_compact_report,
@@ -42,9 +44,13 @@ from .parsing import (
     to_iata,
 )
 from .store import ResultStore, SearchSnapshot
-from .subscriptions import NOTIFICATION_MODES, Subscription, SubscriptionStore
+from .subscriptions import NOTIFICATION_MODES, RecentSearch, Subscription, SubscriptionStore
 
+log = logging.getLogger("avia.dialog")
 MAX_SUBSCRIPTIONS = 3
+RECENT_PAGE_SIZE = 5
+HISTORY_BUTTON = ("История поиска", "menu:history")
+BAGGAGE_LABELS = {"with": "с багажом", "without": "без багажа"}
 
 # сайты, умеющие «туда и обратно» (все пять сайтов); пустое множество включает заглушку «скоро»
 ROUND_TRIP_SITES: frozenset[str] = frozenset({"aviasales", "kupibilet", "yandex_travel", "tutu", "ozon_travel"})
@@ -63,7 +69,8 @@ HELP = (
     "Нажмите время под табло, чтобы открыть билет. Время местное, +1 означает прилёт на следующий день. "
     "В «Ещё» есть текстовый список.\n\n"
     "В билете можно следить за конкретным вылетом или всем маршрутом.\n"
-    "/tracking — мои маршруты\n/view — вид сообщений\n/sky — небо по времени города"
+    "/history — повторить поиск или изменить условия\n"
+    "/tracking — подписки на цены\n/view — вид сообщений\n/sky — небо по времени города"
 )
 
 
@@ -129,6 +136,8 @@ class Session:
     threshold_mode: str | None = None
     return_result_id: str | None = None
     currency: str = "RUB"
+    history_page: int | None = None
+    clear_through_id: int | None = None
 
 
 def to_reply_markup(keyboard: list[list[tuple[str, str]]] | None) -> dict | None:
@@ -143,6 +152,10 @@ def to_reply_markup(keyboard: list[list[tuple[str, str]]] | None) -> dict | None
     }
 
 
+def _edit_filters_button(result_id: str) -> tuple[str, str]:
+    return "Изменить фильтры", f"filters:{result_id}:edit"
+
+
 def compact_keyboard(
     dialog_id: str, *, has_more: bool, offers: list[Offer] | None = None,
     empty: bool = False, dropped_baggage: int = 0, dropped_criteria: int = 0,
@@ -150,6 +163,8 @@ def compact_keyboard(
 ) -> list[list[tuple[str, str]]]:
     rows: list[list[tuple[str, str]]] = []
     if empty:
+        if dropped_criteria or dropped_baggage:
+            rows.append([_edit_filters_button(dialog_id)])
         if dropped_criteria:
             label = "Показать с пересадками" if direct_only else "Ослабить фильтры"
             rows.append([(label, f"relax:{dialog_id}")])
@@ -172,35 +187,41 @@ def compact_keyboard(
 
 
 def _baggage_text(session: Session) -> str:
-    route = f"{escape(city_name(session.origin or ''))} → {escape(city_name(session.destination or ''))}"
-    dates = date_ru(session.depart) if session.depart else ""
+    arrow = "⇄" if session.return_date else "→"
+    route = f"{escape(city_name(session.origin or ''))} {arrow} {escape(city_name(session.destination or ''))}"
+    dates = f"{date_ru(session.depart)} {session.depart.year}" if session.depart else ""
     if session.return_date:
-        dates += f" – {date_ru(session.return_date)}"
-    conditions = _format_filters(session.baggage_mode, session.criteria)
-    return "\n".join([
-        f"<b>{route}</b>",
-        f"{dates} · {session.adults} пасс.",
-        escape(" · ".join(conditions)) if conditions else "Любой багаж",
-    ])
+        dates += f" – {date_ru(session.return_date)} {session.return_date.year}"
+    baggage = BAGGAGE_LABELS.get(session.baggage_mode, "Любой багаж")
+    lines = [f"<b>{route}</b>", dates, f"{session.adults} пасс. · {baggage}"]
+    filters = session.criteria.describe()
+    if filters:
+        lines.append("")
+        lines.extend(f"• {escape(item)}" for item in filters)
+    return "\n".join(lines)
 
 
-def _format_filters(baggage_mode: str, criteria: SearchCriteria) -> list[str]:
-    items: list[str] = []
-    if baggage_mode == "with":
-        items.append("с багажом")
-    elif baggage_mode == "without":
-        items.append("без багажа")
-    items.extend(criteria.describe())
-    return items
+def _recent_label(q: Query, today: date) -> str:
+    when = dates(q).replace(" – ", "–")
+    if q.return_date and q.return_date.year != q.depart.year:
+        when = f"{q.depart:%d.%m}–{q.return_date:%d.%m.%y}"
+    elif q.depart.year != today.year:
+        when += f" {q.depart.year}"
+    suffix = " · " + when + (f" ×{q.adults}" if q.adults > 1 else "")
+    prefix = "↻ " if q.depart < today else ""
+    # На узкой кнопке важны оба города и даты. Длинные названия заменяем кодами аэропортов.
+    cities = route(q)
+    if len(prefix + cities + suffix) > 36:
+        cities = route(q, short=True)
+    if len(prefix + cities + suffix) > 36:
+        cities = q.origin + (" ⇄ " if q.return_date else " → ") + q.destination
+    return prefix + cities + suffix
 
 
-def full_keyboard(dialog_id: str) -> list[list[tuple[str, str]]]:
-    return [
-        [
-            ("⬅️ К сводке", f"list:{dialog_id}:compact"),
-            ("🔎 Новый поиск", f"new:{dialog_id}"),
-        ]
-    ]
+def full_keyboard(dialog_id: str, *, edit_filters: bool = False) -> list[list[tuple[str, str]]]:
+    rows = [[_edit_filters_button(dialog_id)]] if edit_filters else []
+    rows.append([("⬅️ К сводке", f"list:{dialog_id}:compact"), ("🔎 Новый поиск", f"new:{dialog_id}")])
+    return rows
 
 
 class Dialog:
@@ -215,6 +236,8 @@ class Dialog:
         self.store: ResultStore = store if store is not None else ResultStore()
         self.today: Callable[[], date] = today if today is not None else date.today
         self.subs: SubscriptionStore | None = subs
+        if self.subs is not None:
+            self.store.on_search = self.subs.remember_search
 
     def start_menu(self, chat_id: int | str) -> Reply:
         self.sessions[chat_id] = Session(step=Step.MENU)
@@ -223,7 +246,8 @@ class Dialog:
             surface="home",
             keyboard=[
                 [("Найти билеты", "menu:go")],
-                [("Маршруты", "menu:track"), ("Помощь", "menu:help")],
+                [HISTORY_BUTTON],
+                [("Подписки", "menu:track"), ("Помощь", "menu:help")],
             ],
         )
 
@@ -231,8 +255,81 @@ class Dialog:
     def _help_reply(answer: str | None = None) -> Reply:
         return Reply(text=HELP, answer=answer, keyboard=[
             [("Найти билеты", "menu:go")],
+            [HISTORY_BUTTON],
             [("Вид сообщений", "view:open"), ("Небо", "sky:open")],
         ])
+
+    def _recent_searches(self, chat_id: int | str, action: str = "list", value: str = "") -> Reply:
+        """Кнопка ссылается на запись своего чата, а не на позицию в меняющемся списке."""
+        try:
+            if action == "confirm":
+                session = self.sessions.get(chat_id)
+                if (self.subs is None or session is None or session.dialog_id != value
+                        or session.clear_through_id is None):
+                    return Reply(answer="Подтверждение устарело. Откройте историю заново.")
+                self.subs.clear_searches(int(chat_id), session.clear_through_id)
+                session.clear_through_id = None
+            entries = self.subs.recent_searches(int(chat_id)) if self.subs else []
+        except sqlite3.Error:
+            log.exception("История поиска недоступна")
+            return Reply(text="История поиска временно недоступна. Попробуйте позже.",
+                         keyboard=[[HISTORY_BUTTON], [("В меню", "menu:menu")]])
+
+        if action == "open":
+            for index, entry in enumerate(entries):
+                if str(entry.id) == value:
+                    session = self._load_parameters(chat_id, entry.query, entry.baggage_mode, entry.criteria)
+                    session.history_page = index // RECENT_PAGE_SIZE
+                    if entry.query.depart < self.today():
+                        return self._new_departure(session)
+                    return self._baggage_reply(session, edit=True)
+            return Reply(text="Этого поиска уже нет в истории. Откройте обновлённый список.",
+                         keyboard=[[HISTORY_BUTTON]], edit=True)
+
+        page = int(value) if action in {"page", "clear"} and re.fullmatch(r"[0-9]", value) else 0
+        session = self.sessions[chat_id] = Session()
+        if action == "clear" and entries:
+            session.clear_through_id = entries[0].id
+            return Reply(
+                text="<b>Очистить историю поиска?</b>\nУдалю все запросы из списка. Подписки и история цен сохранятся.",
+                keyboard=[[("Да, очистить", f"recent:confirm:{session.dialog_id}")],
+                          [("Отмена", f"recent:page:{page}")]], edit=True,
+            )
+        return self._recent_list(entries, page, edit=action != "list", cleared=action == "confirm")
+
+    def _recent_list(self, entries: list[RecentSearch], page: int, *, edit: bool, cleared: bool) -> Reply:
+        if not entries:
+            title = "История поиска очищена" if cleared else "История поиска пока пуста"
+            return Reply(text=f"<b>{title}</b>\nЗдесь появятся маршруты, которые вы искали.",
+                         keyboard=[[("Найти билеты", "menu:go")], [("В меню", "menu:menu")]], edit=edit)
+
+        last_page = (len(entries) - 1) // RECENT_PAGE_SIZE
+        page = min(page, last_page)
+        start = page * RECENT_PAGE_SIZE
+        visible = entries[start:start + RECENT_PAGE_SIZE]
+        today = self.today()
+        title = "<b>История поиска</b>" + (f" · {page + 1} из {last_page + 1}" if last_page else "")
+        text = title + "\nВыберите поездку, чтобы проверить даты и изменить условия перед поиском."
+        if any(item.query.depart < today for item in visible):
+            text += "\n↻ Дата вылета прошла. Можно выбрать новую."
+        rows = [[(_recent_label(item.query, today), f"recent:open:{item.id}")] for item in visible]
+        nav = []
+        if page:
+            nav.append(("‹ Новее", f"recent:page:{page - 1}"))
+        if page < last_page:
+            nav.append(("Раньше ›", f"recent:page:{page + 1}"))
+        if nav:
+            rows.append(nav)
+        rows.append([("В меню", "menu:menu"), ("Очистить историю", f"recent:clear:{page}")])
+        return Reply(text=text, keyboard=rows, edit=edit)
+
+    def _new_departure(self, session: Session) -> Reply:
+        session.step = Step.DATE
+        return self._prompt(session, edit=True, error="Дата вылета уже прошла. Маршрут и условия сохранены.")
+
+    def _dates_valid(self, session: Session) -> bool:
+        return (session.depart is not None and session.depart >= self.today()
+                and (session.return_date is None or session.return_date >= session.depart))
 
     def _start_search(self, chat_id: int | str) -> Reply:
         session = Session(step=Step.ORIGIN, dialog_id=secrets.token_hex(6))
@@ -250,14 +347,19 @@ class Dialog:
             Step.RETURN_DATE: "<b>Когда обратно?</b>\nВведите дату, например 20.12.",
         }
         rows = [[item] for item in (suggestions or [])]
+        if session.step == Step.ORIGIN and not suggestions:
+            rows.append([HISTORY_BUTTON])
         if session.step == Step.TRIP:
             if session.return_date and session.depart and session.return_date >= session.depart:
                 rows.append([(f"Обратно {date_ru(session.return_date)}", f"trip:{sid}:keep")])
             rows.append([("Только туда", f"trip:{sid}:one"), ("Туда и обратно", f"trip:{sid}:rt")])
         nav = []
-        if session.step != Step.ORIGIN:
+        if session.history_page is not None and session.step == Step.DATE:
+            if self._dates_valid(session):
+                nav.append(("К параметрам", f"back:{sid}"))
+        elif session.step != Step.ORIGIN:
             nav.append(("Назад", f"back:{sid}"))
-        nav.append(("Отмена", f"cancel:{sid}"))
+        nav.append(("К истории" if session.history_page is not None else "Отмена", f"cancel:{sid}"))
         rows.append(nav)
         prompt = prompts[session.step]
         if session.step in {Step.DATE, Step.RETURN_DATE} and session.origin and session.destination:
@@ -269,13 +371,15 @@ class Dialog:
     def _baggage_reply(self, session: Session, *, edit: bool = False) -> Reply:
         sid = session.dialog_id
         count = len(session.criteria.describe())
+        nav = ([("К истории", f"cancel:{sid}"), ("В меню", "menu:menu")] if session.history_page is not None
+               else [("Назад", f"back:{sid}"), ("Отмена", f"cancel:{sid}")])
         return Reply(
             text=_baggage_text(session),
             keyboard=[
                 [("Найти билеты", f"search:{sid}")],
                 [("Изменить даты", f"editdate:{sid}"), (f"Пассажиры · {session.adults}", f"pax:{sid}:menu")],
                 [("Багаж", f"baggage:{sid}"), (f"Фильтры · {count}" if count else "Фильтры", f"adv:{sid}:menu")],
-                [("Назад", f"back:{sid}"), ("Отмена", f"cancel:{sid}")],
+                nav,
             ],
             edit=edit,
         )
@@ -300,20 +404,20 @@ class Dialog:
         return session
 
     def _adv_menu_reply(self, session: Session) -> Reply:
-        desc = session.criteria.describe()
-        body = "\n".join(f"• {d}" for d in desc) if desc else "Фильтры не заданы — показываю всё"
-        text = f"⚙️ <b>Расширенные настройки</b>\n\n{escape(body)}"
+        cancel = "К истории" if session.history_page is not None else "Отменить поиск"
+        if session.return_result_id:
+            cancel = "К результатам"
         return Reply(
-            text=text,
+            text="<b>Фильтры</b>\n" + _baggage_text(session),
             keyboard=[
-                [("🔀 Пересадки", f"adv:{session.dialog_id}:s_tr")],
+                [("Багаж", f"baggage:{session.dialog_id}"), ("🔀 Пересадки", f"adv:{session.dialog_id}:s_tr")],
                 [("⏱ Время в пути", f"adv:{session.dialog_id}:s_dur")],
                 [("🛫 Время вылета", f"adv:{session.dialog_id}:s_dp")],
                 [("🛬 Время прилёта", f"adv:{session.dialog_id}:s_ap")],
                 [("⚖️ Баланс цены и времени", f"adv:{session.dialog_id}:s_hc")],
-                [("🧹 Сбросить всё", f"adv:{session.dialog_id}:reset")],
+                [("🧹 Сбросить всё", f"adv:{session.dialog_id}:reset_all")],
                 [("✅ Готово", f"adv:{session.dialog_id}:done")],
-                [("✖ Отмена", f"cancel:{session.dialog_id}")],
+                [(cancel, f"cancel:{session.dialog_id}")],
             ],
             edit=True,
         )
@@ -406,8 +510,10 @@ class Dialog:
             return self._adv_arrive_reply(session)
         if value == "s_hc":
             return self._adv_balance_reply(session)
-        if value == "reset":
+        if value in {"reset", "reset_all"}:
             session.criteria = SearchCriteria()
+            if value == "reset_all":
+                session.baggage_mode = "any"
             return self._adv_menu_reply(session)
         if value == "done":
             return self._baggage_reply(session, edit=True)
@@ -499,11 +605,11 @@ class Dialog:
             return Reply(
                 text=f"Цены устарели. <b>{route}</b> · {dates}",
                 keyboard=[[("Проверить цены снова", f"repeat:{result_id}"),
-                           ("Изменить даты", f"dates:{result_id}")]],
+                           ("Изменить даты", f"dates:{result_id}")], [HISTORY_BUTTON]],
                 answer="Результаты устарели",
             )
-        return Reply(text="Результаты устарели. Начните новый поиск.",
-                     keyboard=[[("Найти билеты", "menu:go")]], answer="Результаты устарели")
+        return Reply(text="Результаты устарели. Выберите поездку из истории или начните новый поиск.",
+                     keyboard=[[HISTORY_BUTTON], [("Найти билеты", "menu:go")]], answer="Результаты устарели")
 
     def _result(self, chat_id: int | str, result_id: str) -> SearchSnapshot | None:
         snap = self.store.get(chat_id)
@@ -545,7 +651,9 @@ class Dialog:
         lines = [f"<b>{route}</b> · {dates}", f"{sub.adults} пасс."]
         if sub.flight_filter:
             lines.append("Только вылет в " + escape(sub.flight_filter[:5]))
-        filters = _format_filters(sub.baggage_mode, sub.criteria)
+        filters = sub.criteria.describe()
+        if sub.baggage_mode in BAGGAGE_LABELS:
+            filters.insert(0, BAGGAGE_LABELS[sub.baggage_mode])
         if filters:
             lines.append(escape(" · ".join(filters)))
         assert self.subs is not None
@@ -758,6 +866,8 @@ class Dialog:
     def on_callback(self, chat_id: int | str, data: str) -> list[Reply | SearchRequest | HistoryRequest]:
         if data == "menu:go":
             return [self._start_search(chat_id)]
+        if data == "menu:history":
+            return [self._recent_searches(chat_id)]
         if data == "menu:track":
             return self._my_subscriptions(chat_id)
         if data == "menu:help":
@@ -769,6 +879,9 @@ class Dialog:
         action = parts[0]
         sub_id_or_dialog_id = parts[1] if len(parts) > 1 else ""
         value = parts[2] if len(parts) > 2 else ""
+
+        if action == "recent" and len(parts) == 3 and parts[1] in {"open", "page", "clear", "confirm"}:
+            return [self._recent_searches(chat_id, parts[1], value)]
 
         if action in {"sub", "unsub", "restore", "thr", "clearbudget", "submodes", "submode"}:
             return self._subscription_action(chat_id, action, sub_id_or_dialog_id, value)
@@ -791,6 +904,15 @@ class Dialog:
                 return [replace(self._search_request(session), refresh=True)]
             if action == "deep" and params and params[0].depart >= self.today():
                 return [DeepSearchRequest(*params, snapshot=snap)]
+            if action == "filters" and params:
+                session = self._load_parameters(chat_id, *params)
+                if snap is not None:
+                    session.return_result_id = result_id
+                if not self._dates_valid(session):
+                    return [self._new_departure(session)]
+                if value == "edit":
+                    return [self._adv_menu_reply(session)]
+                return [self._baggage_reply(session, edit=True)]
             if snap is None:
                 return [self._expired_reply(result_id, params)]
             if action == "track":
@@ -800,11 +922,10 @@ class Dialog:
                 if action == "pin" and offer:
                     return self._on_track_callback(chat_id, snap, offer)
                 return [self._ticket_reply(snap, result_id, offer, edit=True)]
-            if action in {"filters", "relax"}:
+            if action == "relax":
                 session = self._load_parameters(chat_id, snap.query, snap.baggage_mode, snap.criteria)
-                if action == "filters":
-                    session.return_result_id = result_id
-                    return [self._baggage_reply(session, edit=True)]
+                if not self._dates_valid(session):
+                    return [self._new_departure(session)]
                 if value == "bag":
                     session.baggage_mode = "any"
                 elif session.criteria.max_transfers == 0:
@@ -821,16 +942,23 @@ class Dialog:
 
         if action == "cancel":
             self.sessions.pop(chat_id, None)
+            if session.history_page is not None:
+                return [self._recent_searches(chat_id, "page", str(session.history_page))]
             if session.threshold_sub_id is not None:
                 return self._subscription_action(chat_id, "sub", str(session.threshold_sub_id), "")
             if session.return_result_id is not None:
-                return self.on_callback(chat_id, f"list:{session.return_result_id}:compact")
+                return self.on_callback(chat_id, f"list:{session.return_result_id}")
             return [self.start_menu(chat_id)]
 
         if action == "sug" and session.step in (Step.ORIGIN, Step.DEST):
             return [self._set_city(session, value)]
 
         if action == "back":
+            if session.history_page is not None and session.step == Step.DATE:
+                if self._dates_valid(session):
+                    session.step = Step.BAGGAGE
+                    return [self._baggage_reply(session, edit=True)]
+                return [self._recent_searches(chat_id, "page", str(session.history_page))]
             steps = {
                 Step.DEST: Step.ORIGIN, Step.DATE: Step.DEST, Step.TRIP: Step.DATE,
                 Step.RETURN_DATE: Step.TRIP,
@@ -853,11 +981,26 @@ class Dialog:
                 session.step = Step.BAGGAGE
                 return [self._baggage_reply(session, edit=True)]
 
+        if session.history_page is not None and action in {"search", "bag", "go"}:
+            if session.step == Step.SEARCHING:
+                return [Reply(answer="Поиск уже идёт.")]
+            if session.step == Step.DONE:
+                # После отказа по лимиту или завершения поиска старая кнопка лишь открывает новую сводку.
+                session = self.sessions[chat_id] = replace(session, step=Step.BAGGAGE, dialog_id=secrets.token_hex(6))
+                return [self._baggage_reply(session, edit=True) if self._dates_valid(session)
+                        else self._new_departure(session)]
+            if session.step != Step.BAGGAGE:
+                return [Reply(answer="Сначала проверьте параметры поездки.")]
+            if not self._dates_valid(session):
+                return [self._new_departure(session)]
+
         if session.step == Step.BAGGAGE:
             if action == "editdate":
                 session.step = Step.DATE
                 return [self._prompt(session, edit=True)]
             if action == "search":
+                if not self._dates_valid(session):
+                    return [self._new_departure(session)]
                 if session.return_date and not ROUND_TRIP_SITES:
                     return [Reply(text="Обратные билеты скоро: пока ищу только в одну сторону",
                                   keyboard=[[("Искать только туда", f"go:{session.dialog_id}")],
@@ -982,7 +1125,7 @@ class Dialog:
             snap.flat = flat
             snap.shown = len(flat)
             snap.view = "full"
-            rows = full_keyboard(result_id)
+            rows = full_keyboard(result_id, edit_filters=not flat and any(r.ok for r in snap.results))
         else:
             chunks, flat, pool = build_compact_report(
                 snap.query, snap.results, snap.criteria, baggage_mode=snap.baggage_mode,
@@ -1031,6 +1174,9 @@ class Dialog:
 
         if text == "/tracking":
             return self._my_subscriptions(chat_id)
+
+        if text == "/history":
+            return [self._recent_searches(chat_id)]
 
         if text == "/cancel":
             self.sessions.pop(chat_id, None)

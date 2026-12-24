@@ -203,7 +203,8 @@ async def test_button_handler_without_snapshot(tmp_path):
     replies = bot.dialog.on_callback(123, "deep:none_dialog")
     assert len(replies) == 1
     assert isinstance(replies[0], Reply)
-    assert replies[0].text == "Результаты устарели. Начните новый поиск."
+    assert "Результаты устарели" in replies[0].text
+    assert ("История поиска", "menu:history") in replies[0].keyboard[0]
 
     # 2. Вызов через handle_callback бота
     cq = {
@@ -216,7 +217,7 @@ async def test_button_handler_without_snapshot(tmp_path):
 
     # Бот ответил пользователю сообщением
     send_calls = [p for m, p in bot.calls if m == "sendMessage"]
-    assert any("Результаты устарели. Начните новый поиск." in p.get("text", "") for p in send_calls)
+    assert any("Выберите поездку из истории" in p.get("text", "") for p in send_calls)
 
 
 @pytest.mark.asyncio
