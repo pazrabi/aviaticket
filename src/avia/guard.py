@@ -83,7 +83,7 @@ class SearchGuard:
         """Возвращает (найдено, значение) из кэша с проверкой TTL."""
         if cache_key in self._cache:
             ts, val = self._cache[cache_key]
-            if self.clock() - ts < self.cache_ttl:
+            if 0 <= self.clock() - ts < self.cache_ttl:
                 return True, val
             del self._cache[cache_key]
         return False, None
@@ -96,9 +96,13 @@ class SearchGuard:
         retry_delay: float | None = None,
         live: bool = False,
         cache_if: Callable[[Any], bool] | None = None,
+        reuse_completed: bool = True,
     ) -> tuple[T, bool]:
         """Выполняет поиск через factory с кэшированием, защитой сайта и повтором при сбое."""
         cache_key = (key_site, key_query)
+        if not reuse_completed:
+            # Внешний кэш уже проверил возраст. Общий текущий запрос, паузы и блокировки остаются.
+            self._cache.pop(cache_key, None)
 
         while True:
             # 1. Быстрая проверка кэша без ожидания блокировок

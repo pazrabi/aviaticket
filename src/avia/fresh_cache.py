@@ -3,8 +3,8 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import copy
-from datetime import date
 import logging
+import math
 import threading
 import time
 from typing import Callable
@@ -61,7 +61,7 @@ class FreshCache:
         now: float | None = None,
     ) -> tuple[SiteResult, float] | None:
         """Возвращает (SiteResult_копия, age_seconds) или None, если запись отсутствует или старше max_age/ttl."""
-        if max_age <= 0:
+        if not math.isfinite(max_age) or max_age <= 0 or self.ttl_seconds <= 0:
             return None
         current_time = self._clock() if now is None else float(now)
         key = self._make_key(query, site_name)
@@ -69,8 +69,8 @@ class FreshCache:
             if key not in self._cache:
                 return None
             cached_res, saved_at = self._cache[key]
-            age = max(0.0, current_time - saved_at)
-            if age > self.ttl_seconds:
+            age = current_time - saved_at
+            if not 0 <= age <= self.ttl_seconds:
                 del self._cache[key]
                 return None
             if age > max_age:
@@ -94,7 +94,9 @@ class FreshCache:
         ts: float | None = None,
     ) -> bool:
         """Сохраняет SiteResult в кеш, если результат успешен и без ошибок/пустых предложений."""
-        if not getattr(result, "ok", False):
+        if self.ttl_seconds <= 0 or not getattr(result, "ok", False):
+            return False
+        if result.cached or result.cached_age is not None:
             return False
         if result.partial and (result.device or "").startswith("chrome:"):
             return False
@@ -119,6 +121,10 @@ class FreshCache:
                 self._cache.popitem(last=False)
             self._cache[key] = (cached_res, current_time)
         return True
+
+    def discard(self, query: Query, site_name: str) -> None:
+        with self._lock:
+            self._cache.pop(self._make_key(query, site_name), None)
 
     def __len__(self) -> int:
         with self._lock:

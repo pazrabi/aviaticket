@@ -1130,6 +1130,7 @@ async def _run_site(
     search_started: float | None = None,
     deep: bool = False,
     hedge_tracker: Any | None = None,
+    reuse_completed: bool = True,
 ) -> SiteResult:
     if q.return_date and not site.url_template_rt:
         return SiteResult(
@@ -1429,6 +1430,7 @@ async def _run_site(
             key_query=(("deep", q) if deep else q),
             factory=_fetch,
             live=priority == 0,
+            reuse_completed=reuse_completed,
             # пустые и неполные ответы не кэшируем: иначе следующий поиск получит «ничего не нашлось из кэша»
             cache_if=lambda r: bool(r[0]) and not r[2],
         )
@@ -1520,7 +1522,7 @@ async def search(
     now: float | None = None,
     deep: bool = False,
     fresh_cache: FreshCache | None = None,
-    fresh_max_age: float = 0,
+    fresh_max_age: float | None = None,
 ) -> list[SiteResult]:
     if search_id is None:
         search_id = uuid.uuid4().hex[:8]
@@ -1547,6 +1549,10 @@ async def search(
     limit = settings.search_parallel_live if priority == 0 else settings.search_parallel_bg
     sem = asyncio.Semaphore(max(1, int(limit)))
     g = guard if guard is not None else globals()["guard"]
+    # При явной политике бота решение о возрасте принимает только внешний кэш.
+    # Общий запрос в процессе выполнения по-прежнему можно разделить с другим клиентом.
+    reuse_completed = priority != 0 or (fresh_cache is None and fresh_max_age is None)
+    max_age = fresh_max_age or 0.0
 
     device_assignments: dict[str, list[str]] = {}
     if priority == 0 and getattr(settings, "live_assignment", True):
@@ -1570,9 +1576,9 @@ async def search(
 
     async def guarded(s: SiteConfig) -> SiteResult:
         cached_item = None
-        if priority == 0 and not deep and fresh_cache is not None and fresh_max_age > 0:
+        if priority == 0 and not deep and fresh_cache is not None and max_age > 0:
             try:
-                cached_item = fresh_cache.get(q, s.name, fresh_max_age)
+                cached_item = fresh_cache.get(q, s.name, max_age)
             except Exception as e:
                 log.warning("Ошибка чтения fresh_cache для сайта %s: %s", s.name, e)
                 cached_item = None
@@ -1618,6 +1624,7 @@ async def search(
                         search_started=search_started,
                         deep=deep,
                         hedge_tracker=hedge_tracker,
+                        reuse_completed=reuse_completed,
                     )
                 except PreemptedError:
                     if priority >= 1:

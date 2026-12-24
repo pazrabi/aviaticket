@@ -271,6 +271,10 @@ def results_complete(snapshot: Snapshot | None) -> bool:
 
 _FLIGHT_NUMBER = re.compile(r"[A-Z0-9]{2,3}[- ]\d{1,5}[A-Z]?")
 _DESKTOP_TIME = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d")
+# У рейсов без минут сайт пишет «2 часа» вместо сокращённого «2 ч».
+_DESKTOP_DURATION = re.compile(
+    r"(?:\d{1,2} ч(?:ас(?:а|ов)?)?(?: [0-5]?\d мин(?:ут[аы]?)?)?|\d{1,3} мин(?:ут[аы]?)?)"
+)
 _LAYOVER = re.compile(r"[^,]+, \d+\s*(?:ч(?:ас(?:а|ов)?)?|м(?:ин(?:ут[аы]?)?)?)(?: \d+\s*м(?:ин)?)?")
 
 
@@ -308,7 +312,10 @@ def _desktop_leg(
             start += 1
         else:
             continue
-        if not re.fullmatch(r"(?:\d{1,2} ч(?: \d{1,2} мин)?|\d{1,3} мин)", duration):
+        if not _DESKTOP_DURATION.fullmatch(duration):
+            continue
+        minutes = parse_duration_minutes(duration)
+        if not minutes:
             continue
         end = _parse_date(end_day, day)
         if _parse_date(start_day, day) != day or not end or not 0 <= (end - day).days <= 2:
@@ -317,7 +324,7 @@ def _desktop_leg(
         if not all(_LAYOVER.fullmatch(text) for text in layovers):
             continue
         return Leg(
-            airline=airline, depart_time=dep, arrive_time=arr, duration=_parse_duration(duration),
+            airline=airline, depart_time=dep, arrive_time=arr, duration=format_duration(minutes),
             transfers=transfers, depart_at=f"{day}T{dep}", arrive_at=f"{end}T{arr}",
             flight_numbers=flights,
             layovers=layovers or None,

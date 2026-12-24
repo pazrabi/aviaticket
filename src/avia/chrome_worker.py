@@ -11,6 +11,9 @@ from dataclasses import replace
 from datetime import date
 from urllib.parse import parse_qs, urlsplit
 
+from playwright.async_api import Error as BrowserError
+from playwright.async_api import TimeoutError as BrowserTimeout
+
 from .collector import Snapshot, fetch_snapshot, is_blocked
 from .config import ChromeWorker, SiteConfig, load_sites
 from .models import Query
@@ -21,6 +24,13 @@ MAX_REQUEST = 2048
 MAX_REPLY = 12 * 1024 * 1024
 JOB_TIMEOUT = 55
 READY_TIMEOUT = 8
+_JOB_ERRORS = {
+    "job_timeout": "Истекло время выполнения задания Chromium",
+    "browser_timeout": "Истекло время ожидания страницы Chromium",
+    "browser_error": "Ошибка Chromium при загрузке страницы",
+    "snapshot_rejected": "Сборщик отклонил полученную страницу",
+    "reply_too_large": "Ответ сборщика превысил допустимый размер",
+}
 
 
 class Unavailable(Exception):
@@ -97,6 +107,23 @@ async def _collect(site: SiteConfig, url: str) -> Snapshot:
         fetch_snapshot(url, replace(site, replay_post=None), headless=True, desktop=True),
         timeout=JOB_TIMEOUT,
     )
+    return checked_snapshot(site, url, snap)
+
+
+def _payload_url(site: SiteConfig, url: str) -> str:
+    # У Ozon парсер узнаёт виджет по типу в query. Полный ID содержит данные сессии.
+    clean = url.partition("?")[0].partition("#")[0]
+    if site.parser == "ozon_travel":
+        src = urlsplit(url)
+        if src.scheme == "https" and src.netloc == "www.ozon.ru":
+            widgets = parse_qs(src.query, keep_blank_values=True).get("widgetStateId", [])
+            if len(widgets) == 1 and re.fullmatch(r"aviaSearchResult(?:-[a-zA-Z0-9_-]+)?", widgets[0]):
+                return clean + "?widgetStateId=aviaSearchResult"
+    return clean
+
+
+def checked_snapshot(site: SiteConfig, url: str, snap: Snapshot) -> Snapshot:
+    """Одинаковая проверка и очистка выдачи для рабочего и пробного сборщиков."""
     if snap.blocked or is_blocked(snap.text):
         return Snapshot(url, "", blocked=True, desktop=True)
     actual, wanted = urlsplit(snap.url), urlsplit(url)
@@ -106,7 +133,7 @@ async def _collect(site: SiteConfig, url: str) -> Snapshot:
     ):
         raise WorkerError("Сайт перенаправил сборщик на другую страницу")
     # Не передаём параметры сессии из адресов XHR. Ссылка строится заново на стороне бота.
-    payloads = [(u.partition("?")[0].partition("#")[0], body) for u, body in snap.json_payloads
+    payloads = [(_payload_url(site, u), body) for u, body in snap.json_payloads
                 if any(marker in u for marker in site.phone_capture_json)]
     return Snapshot(url, snap.text, payloads, desktop=True)
 
@@ -115,6 +142,12 @@ def _decode_reply(line: bytes, url: str) -> Snapshot:
     if not line or len(line) > MAX_REPLY:
         raise WorkerError("Пустой или слишком большой ответ сборщика")
     data = json.loads(line)
+    if isinstance(data, dict) and "error" in data:
+        # Никогда не включаем текст удалённой ошибки в логи или ответы бота.
+        code = data["error"]
+        if isinstance(code, str) and code in _JOB_ERRORS:
+            raise WorkerError(_JOB_ERRORS[code])
+        raise WorkerError("Сборщик не смог обработать запрос")
     if not isinstance(data, dict) or type(data.get("blocked")) is not bool:
         raise WorkerError("Сборщик не смог обработать запрос")
     if data["blocked"]:
@@ -209,6 +242,24 @@ async def collect(worker: ChromeWorker, site: SiteConfig, q: Query, extra: dict[
         raise WorkerError("Сбой серверного браузера") from exc
 
 
+def _job_reply(site: SiteConfig, url: str) -> bytes:
+    """По каналу сборщика передаём только известный код отказа без текста исключения."""
+    try:
+        snap = asyncio.run(_collect(site, url))
+        reply = _encode({"blocked": snap.blocked, "text": snap.text, "payloads": snap.json_payloads})
+        if len(reply) > MAX_REPLY:
+            return _encode({"error": "reply_too_large"})
+        return reply
+    except asyncio.TimeoutError:
+        return _encode({"error": "job_timeout"})
+    except BrowserTimeout:
+        return _encode({"error": "browser_timeout"})
+    except BrowserError:
+        return _encode({"error": "browser_error"})
+    except WorkerError:
+        return _encode({"error": "snapshot_rejected"})
+
+
 def main() -> None:
     allowed = {s.strip() for s in os.getenv("AVIA_WORKER_SITES", "").split(",") if s.strip()}
     if not allowed:
@@ -218,10 +269,7 @@ def main() -> None:
     sys.stdout.buffer.flush()
     try:
         site, url = _decode_request(sys.stdin.buffer.readline(MAX_REQUEST + 1), sites, allowed)
-        snap = asyncio.run(_collect(site, url))
-        reply = _encode({"blocked": snap.blocked, "text": snap.text, "payloads": snap.json_payloads})
-        if len(reply) > MAX_REPLY:
-            raise ValueError
+        reply = _job_reply(site, url)
     except Exception:  # noqa: BLE001 — по SSH не отправляем текст исключения и данные страницы
         reply = _encode({"error": "job_failed"})
     sys.stdout.buffer.write(reply)

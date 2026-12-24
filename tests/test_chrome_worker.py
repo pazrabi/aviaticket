@@ -22,6 +22,40 @@ URL = build_url(CITY, Q)
 REMOTE = ChromeWorker("bulgaria", "avia-bg", (CITY.name,))
 
 
+@pytest.mark.parametrize("kind,code", [
+    (asyncio.TimeoutError, "job_timeout"),
+    (worker.BrowserTimeout, "browser_timeout"),
+    (worker.BrowserError, "browser_error"),
+    (worker.WorkerError, "snapshot_rejected"),
+])
+def test_worker_failure_is_a_fixed_code_without_exception_data(monkeypatch, kind, code):
+    async def fail(*args):
+        raise kind("private page details")
+
+    monkeypatch.setattr(worker, "_collect", fail)
+    reply = worker._job_reply(CITY, URL)
+    assert json.loads(reply) == {"error": code}
+    with pytest.raises(worker.WorkerError) as err:
+        worker._decode_reply(reply, URL)
+    assert str(err.value) == worker._JOB_ERRORS[code]
+
+
+def test_worker_does_not_send_oversized_results(monkeypatch):
+    async def fetch(*args):
+        return Snapshot(URL, "x" * 250)
+
+    monkeypatch.setattr(worker, "_collect", fetch)
+    monkeypatch.setattr(worker, "MAX_REPLY", 100)
+    assert json.loads(worker._job_reply(CITY, URL)) == {"error": "reply_too_large"}
+
+
+@pytest.mark.parametrize("code", ["job_failed", "private text", ["job_timeout"]])
+def test_unrecognized_error_never_becomes_a_ticket_or_a_log_message(code):
+    reply = worker._encode({"error": code, "blocked": False, "text": "OK", "payloads": []})
+    with pytest.raises(worker.WorkerError, match="^Сборщик не смог обработать запрос$"):
+        worker._decode_reply(reply, URL)
+
+
 def test_job_no_url_or_secrets_and_rebuilt_from_worker_config():
     request = worker._request(CITY, Q, None)
     assert set(json.loads(request)) == {

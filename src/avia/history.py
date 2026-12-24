@@ -277,7 +277,7 @@ class PriceHistory:
         to_record_ids: set[int] = set()
         by_site: dict[str, list[Offer]] = {}
         for r in res_list:
-            if not r.ok or getattr(r, "cached_age", None) is not None:
+            if not r.ok or getattr(r, "cached", False) or getattr(r, "cached_age", None) is not None:
                 continue
             site_offers = [o for o in r.offers if o.offer_id]
             if site_offers:

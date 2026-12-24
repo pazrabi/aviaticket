@@ -1,5 +1,8 @@
 """Предварительные цены из кэша Aviasales в сообщении ожидания живого поиска (П32, флаг TP_PREVIEW).
 
+В режиме TP_PREVIEW_FRESH_ONLY используется только get_latest_prices с известным found_at.
+Цена не переносится в живую выдачу. Если возраст нельзя установить, подсказку пропускаем.
+
 Вместе со стартом живого поиска — отдельная задача: запрос prices_for_dates (Travelpayouts Data API,
 fetch_travelpayouts владельца) по тому же маршруту, дате, взрослым и валюте. Цены пришли не позже
 TP_PREVIEW_TIMEOUT — под шапкой сообщения ожидания одна строка: минимум кэша после фильтров человека, авиакомпания,
@@ -16,11 +19,13 @@ import logging
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from html import escape
 from typing import Any, Protocol
 
 import httpx
 
+from . import tp_recent
 from .criteria import SearchCriteria
 from .filters import apply_criteria
 from .formatting import money
@@ -39,7 +44,7 @@ STOP_WAIT_SECONDS = 2.0
 class PreviewTarget(Protocol):
     """Сообщение ожидания (bot.WaitMessageUpdater): показывает строку под шапкой."""
 
-    async def show_preview(self, line: str) -> bool: ...
+    async def show_preview(self, line: str, *, valid_until: float | None = None) -> bool: ...
 
 
 @dataclass(frozen=True)
@@ -94,6 +99,41 @@ async def run_preview(
 ) -> Preview | None:
     """Задача предпросмотра: кэш → строка в сообщении ожидания. Ошибки — в лог, наружу не идут."""
     timeout = float(getattr(settings, "tp_preview_timeout", 3.0))
+    if getattr(settings, "tp_preview_fresh_only", False):
+        # Один код на одну попытку. Для подсчёта доли показов не нужны маршрут, цена и chat_id.
+        outcome = "error"
+        try:
+            # В этом методе нет достоверных данных для фильтров и тарифа на группу.
+            if (not tp_recent.supported(q) or not criteria.is_default()
+                    or getattr(target, "baggage_mode", "any") != "any"):
+                outcome = "unsupported"
+                return None
+            items = await asyncio.wait_for(tp_recent.fetch(q, settings.tp_token), timeout=timeout)
+            hint = tp_recent.freshest_price(items, datetime.now(timezone.utc))
+            if hint is None:
+                outcome = "not_fresh" if items else "no_match"
+                return None
+            stamp = hint.found_at.astimezone(timezone(timedelta(hours=3))).strftime("%H:%M:%S")
+            line = (f"⚡ Ориентир от {money(hint.price, 'RUB')} · найдено в {stamp} МСК "
+                    "<i>(кэш Авиасейлс, цена может измениться)</i>")
+            if not await target.show_preview(line, valid_until=hint.deadline(tp_recent.PREVIEW_AGE).timestamp()):
+                outcome = "not_shown"
+                return None
+            outcome = "shown"
+            return Preview(seconds=time.monotonic() - t_search0, min_price=float(hint.price))
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except (asyncio.TimeoutError, httpx.TimeoutException):
+            outcome = "timeout"
+            return None
+        except httpx.HTTPStatusError as exc:
+            outcome = f"http_{exc.response.status_code}"
+            return None
+        except (httpx.HTTPError, RuntimeError, ValueError, OSError):
+            return None
+        finally:
+            log.info("tp_preview mode=fresh outcome=%s", outcome)
     try:
         offers = await asyncio.wait_for(
             travelpayouts.fetch_travelpayouts(q, settings.tp_token, settings.tp_marker, limit=PREVIEW_LIMIT),

@@ -126,6 +126,29 @@ def test_desktop_does_not_invent_offers(a, b):
     assert not parse_city_travel(desktop(TEXT.replace(a, b)), Q)
 
 
+def test_desktop_whole_hour_flight_from_moscow_to_samara():
+    q = Query("MOW", "KUF", date(2027, 2, 16))
+    text = ("RU\nRUB\nВсе 1 вариант\nРоссия\nSU-6391\n13:50\n16 фев\nМосква\nSVO\n"
+            "2 часа\nпрямой\nKUF\n16:50\n16 фев\nСамара\n6 442 ₽\n1 пассажир\nКупить")
+    snap = Snapshot(build_url(CITY, q), text, desktop=True)
+    fares = parse_city_travel(snap, q)
+    assert results_complete(snap) and fares.total == len(fares) == 1 and fares.skipped == 0
+    assert fares[0].duration == "2ч 00м" and fares[0].price == 6442 and fares[0].flight_numbers == ["SU6391"]
+
+
+@pytest.mark.parametrize(("duration", "expected"), [
+    ("1 час", "1ч 00м"), ("5 часов", "5ч 00м"), ("1 час 05 минут", "1ч 05м"),
+    ("1 минута", "0ч 01м"), ("24 минуты", "0ч 24м"), ("45 мин", "0ч 45м"),
+    ("2 ч 60 мин", None), ("0 часов", None), ("2 часа в пути?", None), ("2 часовых", None),
+])
+def test_desktop_duration_variants(duration, expected):
+    results = parse_city_travel(desktop(TEXT.replace("1 ч 45 мин", duration)), Q)
+    if expected is None:
+        assert not results
+    else:
+        assert results[0].duration == expected
+
+
 def test_same_search_checks_everything_except_generated_id():
     end = "facade00" * 4
     actual = URL[:-32] + end

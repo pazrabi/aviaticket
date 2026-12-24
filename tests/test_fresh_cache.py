@@ -22,12 +22,15 @@ from unittest.mock import AsyncMock
 import pytest
 
 from avia.config import Settings, SiteConfig
+from avia.dialog import SearchRequest, Session, Step
 from avia.fresh_cache import FreshCache
+from avia.guard import SearchGuard
 from avia.formatting import build_compact_report, format_cached_age_note, offer_card
 from avia.history import PriceHistory
 from avia.metrics import MetricsStore
 from avia.models import Offer, Query, SiteResult
 from avia.pipeline import search
+from tests.test_bot_flow import RecordingBot
 
 
 def _dummy_query(**kwargs) -> Query:
@@ -57,6 +60,25 @@ def _dummy_offer(site: str = "aviasales", price: int = 5000, offer_id: str = "of
         url="https://example.com/ticket",
         offer_id=offer_id,
     )
+
+
+def test_fresh_cache_discards_prices_with_uncertain_age():
+    q = _dummy_query()
+    res = SiteResult("aviasales", True, [_dummy_offer()])
+    cache = FreshCache()
+    assert cache.put(q, "aviasales", res, ts=1000)
+    assert cache.get(q, "aviasales", max_age=300, now=999) is None
+    assert cache.get(q, "aviasales", max_age=300, now=1001) is None
+    assert cache.put(q, "aviasales", res, ts=1000)
+    assert cache.get(q, "aviasales", max_age=float("nan"), now=1001) is None
+
+
+def test_fresh_cache_zero_ttl_disables_reuse_even_with_a_frozen_clock():
+    cache = FreshCache(ttl_seconds=0)
+    q = _dummy_query()
+    assert not cache.put(q, "aviasales", SiteResult("aviasales", True, [_dummy_offer()]), ts=1000)
+    assert cache.get(q, "aviasales", max_age=300, now=1000) is None
+    assert len(cache) == 0
 
 
 def test_fresh_cache_put_get_with_max_age():
@@ -166,6 +188,111 @@ def test_fresh_cache_age_over_10_minutes_not_used():
     # 901 секунда (> TTL 15 минут) -> удаляется из кеша
     assert cache.get(q, "aviasales", max_age=1200.0, now=now + 901.0) is None
     assert len(cache) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deep,max_age", [(False, 0), (False, 30), (True, 0)])
+async def test_expired_or_disabled_result_does_not_return_via_guard(monkeypatch, deep, max_age):
+    q = _dummy_query()
+    site = SiteConfig("aviasales", "https://example.com/{origin}")
+    settings = Settings(sites=[site], live_assignment=False, hedge=False)
+    now = 1000.0
+    cache = FreshCache(clock=lambda: now)
+    guard = SearchGuard(clock=lambda: now, min_interval=0)
+    prices = iter((5000, 6200))
+
+    async def fetch(*args, **kwargs):
+        return [_dummy_offer(price=next(prices))], None, False
+
+    monkeypatch.setattr("avia.pipeline._from_browser", fetch)
+    for expected in (5000, 6200):
+        result, = await search(q, settings, guard=guard, deep=deep, fresh_cache=cache, fresh_max_age=max_age)
+        assert result.ok and result.offers[0].price == expected
+        assert not result.cached and result.cached_age is None
+        now += 45
+    saved, age = cache.get(q, site.name, 60)
+    assert saved.offers[0].price == 6200 and age == 45
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True])
+async def test_bot_refresh_replaces_the_old_price_and_skips_api(tmp_path, monkeypatch, fails):
+    q = _dummy_query()
+    site = SiteConfig("aviasales", "https://example.com/{origin}")
+    settings = Settings(sites=[site], live_assignment=False, hedge=False, tg_token="test",
+                        tg_allowed_ids={123}, storage_dir=tmp_path, tp_preview=True, tp_token="test")
+    bot = RecordingBot(settings)
+    bot.dialog.sessions[123] = Session(step=Step.SEARCHING, dialog_id="refresh")
+    guard = SearchGuard(min_interval=0)
+    monkeypatch.setattr("avia.pipeline.guard", guard)
+    preview = AsyncMock(return_value=None)
+    monkeypatch.setattr("avia.bot.run_preview", preview)
+    calls = []
+
+    async def fetch(site, query, *args, **kwargs):
+        calls.append(query)
+        if fails and len(calls) > 1:
+            raise RuntimeError("no response")
+        return [_dummy_offer(price=5000 if len(calls) == 1 else 6200)], None, False
+
+    monkeypatch.setattr("avia.pipeline._from_browser", fetch)
+    first = await search(q, settings, fresh_cache=bot.fresh_cache, fresh_max_age=600)
+    bot.deep_cache.put(q, first)
+    assert first[0].offers[0].price == 5000
+    await bot._run_search(123, SearchRequest(query=q, baggage_mode="any", refresh=True))
+    assert calls == [q, q]
+    preview.assert_not_awaited()
+    assert bot.deep_cache.get(q) is None
+    hit = bot.fresh_cache.get(q, site.name, 600)
+    if fails:
+        assert hit is None
+    else:
+        assert hit[0].offers[0].price == 6200
+        assert bot.store.get(123).results[0].offers[0].price == 6200
+
+
+@pytest.mark.asyncio
+async def test_two_simultaneous_refreshes_share_the_new_request(monkeypatch):
+    q = _dummy_query()
+    site = SiteConfig("aviasales", "https://example.com/{origin}")
+    settings = Settings(sites=[site], live_assignment=False, hedge=False)
+    guard = SearchGuard(min_interval=0)
+    cache = FreshCache()
+    prices = []
+
+    async def fetch(*args, **kwargs):
+        price = 5000 + 100 * len(prices)
+        prices.append(price)
+        await asyncio.sleep(0.05)
+        return [_dummy_offer(price=price)], None, False
+
+    async def refresh():
+        return await search(q, settings, guard=guard, fresh_cache=cache, fresh_max_age=0)
+
+    monkeypatch.setattr("avia.pipeline._from_browser", fetch)
+    assert (await refresh())[0].offers[0].price == 5000
+    a, b = await asyncio.gather(refresh(), refresh())
+    assert prices == [5000, 5100]
+    assert a[0].offers[0].price == b[0].offers[0].price == 5100
+    assert a[0].cached != b[0].cached
+
+
+def test_guard_cache_hit_does_not_reset_time_or_become_a_new_observation(tmp_path):
+    q = _dummy_query()
+    cache = FreshCache()
+    res = SiteResult("aviasales", True, [_dummy_offer()])
+    assert cache.put(q, res.site, res, ts=1000)
+    res.cached = True
+    assert not cache.put(q, res.site, res, ts=1299)
+    assert cache.get(q, res.site, 300, now=1301) is None
+    history = PriceHistory(tmp_path / "history.sqlite")
+    history.annotate(q, [res], now=1299)
+    metrics = MetricsStore(tmp_path / "metrics.sqlite")
+    metrics.record_results("user", [res])
+    with history._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM price_history").fetchone()[0] == 0
+    with metrics._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM site_runs").fetchone()[0] == 0
 
 
 @pytest.mark.asyncio

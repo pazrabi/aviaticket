@@ -296,6 +296,7 @@ class Settings:
     # П32: предварительные цены из кэша Aviasales в сообщении ожидания (TP_PREVIEW=1 и TP_TOKEN; по умолчанию выключено)
     tp_preview: bool = False
     tp_preview_timeout: float = 3.0  # ответ кэша позже — строки нет
+    tp_preview_fresh_only: bool = False  # только находки моложе 5 минут с известным found_at
     # КТ4, работа 2: предфильтр подписок по кэшу Aviasales (SUB_PREFILTER=1 и TP_TOKEN; по умолчанию выключено)
     sub_prefilter: bool = False
     sub_prefilter_pct: float = 5.0  # кэш отличается от последней собранной цены на столько % — собираем
@@ -693,6 +694,7 @@ def load_settings(path: Path | None = None) -> Settings:
         card_early_sites=card_early_sites,
         tp_preview=tp_preview,
         tp_preview_timeout=tp_preview_timeout,
+        tp_preview_fresh_only=os.getenv("TP_PREVIEW_FRESH_ONLY", "0").strip() == "1",
         sub_prefilter=sub_prefilter,
         sub_prefilter_pct=sub_prefilter_pct,
         sub_prefilter_full_hours=sub_prefilter_full_hours,

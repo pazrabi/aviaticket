@@ -56,6 +56,34 @@ def test_deep_cache_put_get():
     assert cached_tuple[1] == 150.0
 
 
+def test_deep_cache_keeps_currency_separate_and_treats_legacy_keys_as_rubles():
+    cache = DeepCache()
+    key = ("MOW", "LED", date(2027, 2, 19), None, 1)
+    rub = Query("MOW", "LED", key[2])
+    usd = Query("MOW", "LED", key[2], currency="USD")
+    cache.put(key, [SiteResult("tutu", True, [Offer("tutu", 5000)])], now=1000)
+    assert cache.get(usd, now=1001) is None
+    cache.put(usd, [SiteResult("tutu", True, [Offer("tutu", 65, currency="USD")])], now=1002)
+    assert cache.get(rub, now=1003)[0][0].offers[0].price == 5000
+    assert cache.get((*key, "USD"), now=1003)[0][0].offers[0].price == 65
+
+
+def test_deep_cache_discards_results_dated_in_the_future():
+    q = Query("MOW", "LED", date(2027, 2, 19))
+    cache = DeepCache()
+    cache.put(q, [SiteResult("tutu", True, [Offer("tutu", 5000)])], now=1000)
+    assert cache.get(q, now=999) is None
+    assert cache.get(q, now=1001) is None
+
+
+def test_deep_cache_zero_ttl_disables_reuse_even_with_a_frozen_clock():
+    q = Query("MOW", "LED", date(2027, 2, 19))
+    cache = DeepCache(ttl_seconds=0)
+    cache.put(q, [SiteResult("tutu", True, [Offer("tutu", 5000)])], now=1000)
+    assert cache.get(q, now=1000) is None
+    assert len(cache) == 0
+
+
 def test_deep_cache_ttl():
     """DeepCache возвращает None, если запись старше ttl_seconds."""
     cache = DeepCache(ttl_seconds=900)
