@@ -165,8 +165,8 @@ SKU_CATALOG: dict[str, SkuSpec] = {
         title="Aviaticket Plus · 7 дней",
         label="Plus на 7 дней",
         description=(
-            "Plus на 7 дней без автосписаний: до 50 быстрых и 15 глубоких поисков/день, "
-            "до 5 отслеживаний, закрепление одного рейса, проверки 30–60 мин, аналитика 30 дн. и до 3 отслеживаний в беседе."
+            "Plus на 7 дней без автосписаний: быстрый поиск без ограничений, до 15 глубоких поисков в день, "
+            "до 5 отслеживаний, закрепление одного рейса, проверки 30–60 мин, до 3 отслеживаний в беседе, история цен за 30 дней и прогноз при наличии данных."
         ),
         subscription_period=None,
         max_days=7,
@@ -182,8 +182,8 @@ SKU_CATALOG: dict[str, SkuSpec] = {
         title="Aviaticket Plus · 30 дней",
         label="Plus на 30 дней",
         description=(
-            "Plus на 30 дней без автосписаний: до 50 быстрых и 15 глубоких поисков/день, "
-            "до 5 отслеживаний, закрепление одного рейса, проверки 30–60 мин, аналитика 30 дн. и до 3 отслеживаний в беседе."
+            "Plus на 30 дней без автосписаний: быстрый поиск без ограничений, до 15 глубоких поисков в день, "
+            "до 5 отслеживаний, закрепление одного рейса, проверки 30–60 мин, до 3 отслеживаний в беседе, история цен за 30 дней и прогноз при наличии данных."
         ),
         subscription_period=None,
         max_days=30,
@@ -199,8 +199,8 @@ SKU_CATALOG: dict[str, SkuSpec] = {
         title="Aviaticket Plus · 90 дней",
         label="Plus на 90 дней",
         description=(
-            "Plus на 90 дней без автосписаний: до 50 быстрых и 15 глубоких поисков/день, "
-            "до 5 отслеживаний, закрепление одного рейса, проверки 30–60 мин, аналитика 30 дн. и до 3 отслеживаний в беседе."
+            "Plus на 90 дней без автосписаний: быстрый поиск без ограничений, до 15 глубоких поисков в день, "
+            "до 5 отслеживаний, закрепление одного рейса, проверки 30–60 мин, до 3 отслеживаний в беседе, история цен за 30 дней и прогноз при наличии данных."
         ),
         subscription_period=None,
         max_days=90,
@@ -553,7 +553,7 @@ def tier_for_plan(plan: str, *, settings: Any = None, branding_text: str | None 
             allow_price_changes_mode=True,
             allow_buyer_reminders=False,
             allow_anomaly_alerts=False,
-            daily_search_limit=50,
+            daily_search_limit=0,  # Быстрый поиск без лимита, глубокий учитывается отдельно.
             daily_deep_limit=15,
             poll_intervals=STANDARD_POLL_INTERVALS,
             branding_text=branding_text,
@@ -2102,9 +2102,9 @@ def terms_text() -> str:
         "а не финансовая рекомендация.\n\n"
         "<b>3. Тарифы и оплата в Telegram Stars</b>\n"
         "• <b>Aviaticket Plus (7 / 30 / 90 дней)</b> — разовый платный доступ на выбранный срок без автопродления. "
-        "При повторной покупке срок суммируется. Открывает подбор без счётчика (до 50 быстрых и 15 глубоких поисков в день), "
+        "При повторной покупке срок суммируется. Включает быстрый поиск без ограничений, до 15 глубоких поисков в день, "
         "до 5 отслеживаний с закреплением конкретного рейса и приоритетными проверками (30–60 мин), "
-        "полную аналитику за 30 дней с прогнозом «брать/ждать», а также до 3 общих отслеживаний в беседе и выбор порога 3 / 5 / 10%.\n"
+        "историю цен за 30 дней и прогноз снижения цены при наличии данных, а также до 3 общих отслеживаний в беседе и выбор порога 3 / 5 / 10%.\n"
         "• <b>B2B Старт / Про</b> — подписка на 30 дней с автоматическим продлением через Telegram Stars "
         "до отмены пользователем в /b2b.\n\n"
         "<b>4. Возвраты</b>\n"
@@ -2121,7 +2121,7 @@ def trip_paywall_text(active_route: str | None = None) -> str:
     if active_route:
         header += (
             f"Сейчас вы уже следите за <b>{escape(active_route)}</b>. "
-            "Можно отключить его или подключить <b>Aviaticket Plus</b> (до 5 маршрутов одновременно).\n\n"
+            "Можно отключить его или подключить <b>Aviaticket Plus</b> (до 5 отслеживаний одновременно).\n\n"
         )
     return header + (
         "<b>✨ Aviaticket Plus</b> — разово, без автосписаний:\n"
@@ -2149,7 +2149,7 @@ def deep_search_paywall_text() -> str:
         "В обычном быстром поиске бот опрашивает все сайты, но завершает сбор раньше, чтобы ответить за полминуты. "
         "<b>Глубокий поиск</b> ждёт полной загрузки каждого сайта (включая дополнительные страницы выдачи) и доступен в <b>Aviaticket Plus</b>.\n\n"
         "Вместе с ним откроются:\n"
-        "• до <b>15 глубоких поисков</b> и до 50 быстрых в день\n"
+        "• быстрый поиск без ограничений и до <b>15 глубоких поисков</b> в день\n"
         "• до <b>5 отслеживаний</b> + закрепление конкретного рейса (проверки каждые 30–60 мин)\n"
         "• история за <b>30 дней</b>, лучший сайт и прогноз <b>«брать или ждать»</b>"
     )
@@ -2619,8 +2619,8 @@ class BillingService:
             await self.bot.send(
                 uid,
                 f"✅ <b>Aviaticket Plus активирован до {until}!</b>\n\n"
-                "• <b>Поиск:</b> до 50 быстрых и 15 глубоких поисков в день\n"
-                "• <b>Отслеживания:</b> до 5 маршрутов, закрепление одного рейса, проверки каждые 30–60 мин\n"
+                "• <b>Поиск:</b> быстрый без ограничений, до 15 глубоких поисков в день\n"
+                "• <b>Отслеживания:</b> до 5 сразу, закрепление одного рейса, проверки каждые 30–60 мин\n"
                 "• <b>Аналитика:</b> история за 30 дней, лучший сайт и прогноз «брать или ждать»\n"
                 "• <b>В беседе:</b> до 3 общих отслеживаний и выбор порога 3 / 5 / 10%\n\n"
                 f"ID оплаты (для /paysupport): <code>{escape(short)}</code>",
@@ -3033,6 +3033,7 @@ class BillingService:
         *,
         subtitle: str = "",
         edit_mid: int | None = None,
+        photo: bool = False,
     ) -> None:
         link = await self.create_invoice(order.id)
         spec = SKU_CATALOG[order.sku]
@@ -3045,80 +3046,62 @@ class BillingService:
         rows: list[list[dict[str, str]]] = [
             [{"text": f"💳 Оплатить {order.stars_amount} ⭐", "url": link, "style": "success"}],
         ]
+        if chat_id > 0 and spec.plan == "plus" and photo:
+            from .clouds.plus import card
+
+            rows[0][0]["text"] = f"Оплатить {order.stars_amount} ⭐"
+            rows.append([_btn("Условия", "pay:terms"), _btn("‹ Назад", "pay:menu")])
+            images = self.bot.s.cloud_cards and (await self.bot.cloud.prefs(chat_id)).images
+            page = card("header", body, rows, images=images)
+            await self.bot.cloud.delivery.publish(chat_id, page, edit_mid, photo=True)
+            return
         if chat_id > 0:
             rows.append([_btn("ℹ️ Условия", "pay:terms"), _btn("‹ К подпискам", "pay:menu")])
         else:
             rows.append([_btn("Условия и возвраты", "pay:terms")])
         await self._reply(chat_id, body, reply_markup={"inline_keyboard": rows}, edit_mid=edit_mid)
 
-    async def _show_subscriptions_menu(self, chat_id: int, uid: int, *, edit_mid: int | None = None) -> None:
-        now = time.time()
-        b2b = self.store.active_b2b_for_user(uid, now)
-        plus = self.store.active_plus_for_user(uid, now)
-        is_admin = uid in (getattr(self.bot.s, "tg_allowed_ids", set()) or set())
+    async def _show_subscriptions_menu(
+        self, chat_id: int, uid: int, *, edit_mid: int | None = None,
+        photo: bool = False, screen: str = "pay:menu",
+    ) -> None:
+        from .clouds import plus
 
-        free_subs = max(1, int(getattr(self.bot.s, "billing_free_subs", 1) or 1))
-        free_group = max(1, int(getattr(self.bot.s, "billing_free_group_trips", 1) or 1))
-        free_daily = int(getattr(self.bot.s, "billing_free_daily_searches", 5))
-        free_deep = int(getattr(self.bot.s, "billing_free_daily_deep", 0))
-        deep_free_line = (
-            f"{free_deep} в день <i>(полная загрузка всех вариантов без ранней остановки)</i>"
-            if free_deep > 0
-            else "недоступен <i>(полная загрузка всех вариантов без ранней остановки)</i>"
-        )
+        private = chat_id > 0
+        images = self.bot.s.cloud_cards and (not private or (await self.bot.cloud.prefs(chat_id)).images)
+        free = tier_for_plan("free", settings=self.bot.s)
+        if screen.startswith("pay:feature:"):
+            page = plus.feature(screen.split(":", 2)[2], free, images=images)
+        else:
+            # В общем чате не выдаём личные даты подписки и права администратора.
+            now = time.time()
+            b2b = self.store.active_b2b_for_user(uid, now) if private else None
+            active = self.store.active_plus_for_user(uid, now) if private else None
+            admin = private and uid in (self.bot.s.tg_allowed_ids or set())
+            status = ""
+            if b2b:
+                name = escape(PLAN_TITLES.get(b2b.plan, b2b.plan))
+                ending = " · продление отменено" if b2b.canceled_at else ""
+                status = f"<b>{name}</b> до {_fmt_date(b2b.valid_until)}{ending}"
+            elif active:
+                status = f"<b>Plus активен до {_fmt_date(active.valid_until)}</b>"
+            if admin:
+                status = (status + "\n" if status else "") + "<i>Админ-доступ · лимиты сняты</i>"
 
-        lines = ["<b>Подписки · Aviaticket Plus</b>", ""]
-
-        if b2b is not None:
-            status = "отменено (доступ до конца срока)" if b2b.canceled_at else "активно"
-            lines.append(
-                f"Ваш тариф: <b>{escape(PLAN_TITLES.get(b2b.plan, b2b.plan))}</b> "
-                f"({status}, до <b>{_fmt_date(b2b.valid_until)}</b>)"
-            )
-        elif plus is not None:
-            lines.append(
-                f"Ваш тариф: <b>✨ Aviaticket Plus</b> · активен до <b>{_fmt_date(plus.valid_until)}</b>\n"
-                "<i>При продлении дни добавятся к текущему сроку.</i>"
-            )
-
-        if is_admin:
-            lines.append("<i>Админ-доступ активен (лимиты сняты). Витрина ниже работает для покупки и проверки.</i>")
-
-        if b2b is not None or plus is not None or is_admin:
-            lines.append("")
-
-        free_tag = " <i>(ваш текущий тариф)</i>" if (b2b is None and plus is None) else ""
-        lines.extend([
-            f"<b>Бесплатный</b>{free_tag}",
-            f"• <b>Поиск:</b> {free_daily} быстрых поисков в день",
-            f"• <b>Глубокий поиск:</b> {deep_free_line}",
-            f"• <b>Отслеживания:</b> {free_subs} маршрут — бот следит за лучшей ценой среди всех рейсов на выбранную дату; проверка раз в 45–120 мин",
-            "• <b>Аналитика:</b> график за 7 дней без прогноза",
-            f"• <b>В беседе:</b> {free_group} общее отслеживание, базовые уведомления",
-            "",
-            "<b>✨ Aviaticket Plus</b> <i>(разовый доступ, без автосписаний)</i>",
-            "• <b>Поиск:</b> без ограничений для подбора дат <i>(до 50 в день)</i>",
-            "• <b>Глубокий поиск:</b> до <b>15 в день</b> — бот ждёт полной загрузки каждого сайта, чтобы найти максимум вариантов",
-            "• <b>Отслеживания:</b> до <b>5 маршрутов</b> сразу; можно закрепить <b>один конкретный рейс</b> (по точному времени вылета); проверки в 2× чаще — <b>каждые 30–60 мин</b> в приоритете",
-            "• <b>Аналитика:</b> история за <b>30 дней</b>, прогноз <b>«брать сейчас или подождать»</b> и сайт, где маршрут обычно дешевле",
-            "• <b>В беседе:</b> до <b>3 общих отслеживаний</b> и выбор порога уведомлений (<b>3 / 5 / 10%</b>)",
-            "",
-            "<i>Один вовремя купленный билет экономит 2 000–5 000 ₽ — Plus окупается с первого перелёта.</i>",
-        ])
-
-        rows: list[list[dict[str, str]]] = [
-            [_btn("🎫 Plus · 30 дней — 150 ⭐", "pay:buy:plus_30d", "success")],
-            [
-                _btn("🎫 7 дней — 75 ⭐", "pay:buy:plus_7d", "primary"),
-                _btn("🎫 90 дней — 350 ⭐", "pay:buy:plus_90d", "primary"),
-            ],
-        ]
-        if self.store.b2b_enabled() or b2b is not None or is_admin:
-            label = "🏢 Кабинет B2B" if b2b is not None else "🏢 B2B для туров и каналов"
-            rows.append([_btn(label, "pay:b2b:info", "primary")])
-        rows.append([_btn("ℹ️ Условия", "pay:terms"), _btn("✉️ Поддержка", "pay:support")])
-        rows.append([_btn("‹ В меню", "menu:menu")])
-        await self._reply(chat_id, "\n".join(lines), reply_markup={"inline_keyboard": rows}, edit_mid=edit_mid)
+            if screen == "pay:compare":
+                if private and not status:
+                    status = "Сейчас у вас <b>бесплатный тариф</b>."
+                page = plus.comparison(free, status, images=images)
+            else:
+                business = ""
+                if private and (self.store.b2b_enabled() or b2b or admin):
+                    business = "Кабинет B2B" if b2b else "B2B для туров и каналов"
+                page = plus.overview(
+                    status=status, renew=bool(active), business=business,
+                    prices={d: SKU_CATALOG[f"plus_{d}d"].stars for d in (7, 30, 90)},
+                    images=images,
+                )
+        await self.bot.cloud.delivery.publish(chat_id, page, edit_mid, photo)
 
     async def _show_pick_solo(self, chat_id: int, uid: int, *, edit_mid: int | None = None) -> None:
         subs = getattr(self.bot, "subs", None)
@@ -3326,13 +3309,18 @@ class BillingService:
 
         try:
             edit_mid = msg.get("message_id") if (chat_id > 0 and not msg.get("photo")) else None
-            if data == "pay:menu":
+            if data in ("pay:menu", "pay:plus:grp", "pay:compare") or data.startswith("pay:feature:"):
+                from .clouds.plus import TOPICS
+
+                if data.startswith("pay:feature:") and data.split(":", 2)[2] not in TOPICS:
+                    await _ack("Эта кнопка устарела.", alert=True)
+                    return
                 await _ack()
-                await self._show_subscriptions_menu(chat_id, uid, edit_mid=edit_mid)
-                return
-            if data == "pay:plus:grp":
-                await _ack()
-                await self._show_subscriptions_menu(chat_id, uid, edit_mid=None)
+                # Не заменяем общую карточку поездки или сообщение другого участника.
+                menu_mid = msg.get("message_id") if chat_id > 0 and data != "pay:plus:grp" else None
+                await self._show_subscriptions_menu(
+                    chat_id, uid, edit_mid=menu_mid, photo=bool(msg.get("photo")), screen=data,
+                )
                 return
             if data == "pay:support":
                 await _ack()
@@ -3530,7 +3518,11 @@ class BillingService:
                 sku = data.split(":", 2)[2]
                 order = self.store.create_order(uid, sku, capacity_full=self._capacity_full())
                 await _ack()
-                await self._send_invoice_card(chat_id, order, edit_mid=edit_mid)
+                from_photo = chat_id > 0 and bool(msg.get("photo")) and SKU_CATALOG[sku].plan == "plus"
+                await self._send_invoice_card(
+                    chat_id, order, edit_mid=msg.get("message_id") if from_photo else edit_mid,
+                    photo=from_photo,
+                )
                 return
             if data.startswith(("pay:sub:", "pay:up:", "pay:ext:")):
                 _, kind, sid_raw = data.split(":", 2)

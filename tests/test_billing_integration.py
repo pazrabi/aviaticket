@@ -142,7 +142,7 @@ async def test_dialog_free_limit_grandfathering_and_draft_checkout(tmp_path):
     pcq_calls = [p for m, p in fb.calls if m == "answerPreCheckoutQuery"]
     assert pcq_calls[-1]["ok"] is True
 
-    # successful_payment активирует Plus на аккаунт (до 5 отслеживаний, 50 поисков, 15 глубоких, полная история)!
+    # successful_payment активирует Plus на аккаунт (до 5 отслеживаний, быстрые без лимита, 15 глубоких, полная история)!
     await fb.handle({
         "chat": {"id": 10, "type": "private"},
         "from": {"id": 10, "first_name": "Иван"},
@@ -539,3 +539,122 @@ async def test_admin_grant_and_revoke_by_id_username_and_admin_ui(tmp_path):
         "data": "adm:revoke_do:@future_vip",
     })
     assert fb.billing.get_pending_grant("future_vip") is None
+
+
+def test_plus_limits_keep_deep_quota_and_free_cap(tmp_path):
+    fb = FakeBot(_make_settings(tmp_path, billing_enabled=True))
+    fb.users.register(10)
+    fb.users.register(11)
+    assert all(fb._try_charge_search(11)[0] for _ in range(5))
+    assert not fb._try_charge_search(11)[0]
+    fb.billing.grant_manual(999, 10, "plus_7d")
+    tier = fb.billing.effective_for_user(10)
+    assert (tier.daily_search_limit, tier.daily_deep_limit) == (0, 15)
+    assert all(fb._try_charge_search(10)[0] for _ in range(55))
+    assert fb.users.get(10).total_searches == 55
+    assert all(fb.billing.consume_deep_search(10, tier.daily_deep_limit) for _ in range(15))
+    assert not fb.billing.consume_deep_search(10, tier.daily_deep_limit)
+    assert fb._try_charge_search(10)[0]
+    assert not fb._try_charge_search(11)[0]
+    assert "50 быстрых" not in billing.terms_text() + billing.deep_search_paywall_text()
+
+
+def _plus_callback(data, chat=10):
+    return {
+        "id": "test_menu", "from": {"id": 10}, "data": data,
+        "message": {"chat": {"id": chat, "type": "private" if chat > 0 else "supergroup"},
+                    "message_id": 45, "photo": [{"file_id": "cover"}]},
+    }
+
+
+@pytest.mark.asyncio
+async def test_plus_photos_navigation_checkout_and_renewal(tmp_path):
+    from avia.clouds.canvas import ASSETS
+
+    settings = _make_settings(tmp_path, billing_enabled=True)
+    settings.cloud_cards = True
+    fb = FakeBot(settings)
+    uploaded = []
+    original = fb.call
+
+    async def record(method, *, files=None, **params):
+        if files:
+            uploaded.append(files["photo"][1])
+        return await original(method, files=files, **params)
+
+    fb.call = record
+
+    async def open_page(data, asset):
+        await fb.handle_callback(_plus_callback(data))
+        method, payload = fb.calls[-1]
+        assert method == "editMessageMedia" and payload["message_id"] == 45
+        assert payload["media"]["type"] == "photo"
+        assert uploaded[-1] == (ASSETS / f"plus-{asset}.jpg").read_bytes()
+        assert uploaded[-1].startswith(b"\xff\xd8")
+        caption = payload["media"]["caption"]
+        assert 0 < len(caption) < 1024
+        return caption, payload["reply_markup"]["inline_keyboard"]
+
+    caption, rows = await open_page("pay:menu", "overview")
+    assert "проще поймать низкую цену" in caption and "с первого перелёта" in caption
+    assert "Брать или ждать" not in caption
+    assert [[b["text"] for b in row] for row in rows] == [
+        ["30 дней · 150 ⭐"], ["7 дн. · 75 ⭐", "90 дн. · 350 ⭐"],
+        ["Сравнить", "Условия"], ["‹ В меню", "Поддержка"],
+    ]
+    text, details = await open_page(rows[2][0]["callback_data"], "compare")
+    assert "бесплатный тариф" in text
+    for button in details[0] + details[1]:
+        feature, back = await open_page(button["callback_data"], "header")
+        if button["text"] == "Прогноз":
+            assert "5% или больше" in feature and "Когда данных достаточно" in feature
+        assert back[0][0]["callback_data"] == "pay:compare"
+        await open_page(back[0][0]["callback_data"], "compare")
+    await open_page(details[2][0]["callback_data"], "overview")
+
+    for days, amount in [(7, 75), (30, 150), (90, 350)]:
+        body, buttons = await open_page(f"pay:buy:plus_{days}d", "header")
+        invoice = [p for m, p in fb.calls if m == "createInvoiceLink"][-1]
+        assert invoice["prices"][0]["amount"] == amount and invoice["currency"] == "XTR"
+        assert "быстрый поиск без ограничений" in invoice["description"]
+        assert "15 глубоких" in body and "50 быстрых" not in body
+        assert buttons[0][0]["url"].startswith("https://t.me/$inv_")
+        await open_page(buttons[1][1]["callback_data"], "overview")
+
+    fb.billing.grant_manual(999, 10, "plus_30d")
+    status, buttons = await open_page("pay:menu", "header")
+    assert "Plus активен до" in status and "Продлить" in buttons[0][0]["text"]
+    await fb.handle_callback(_plus_callback("pay:plus:grp", -100567))
+    method, payload = fb.calls[-1]
+    assert method == "sendPhoto" and "активен до" not in payload["caption"]
+
+
+@pytest.mark.asyncio
+async def test_plus_fallback_and_custom_free_limits(tmp_path):
+    from avia.clouds.preferences import View
+
+    settings = _make_settings(tmp_path, billing_enabled=True)
+    settings.cloud_cards = True
+    settings.billing_free_subs = 2
+    fb = FakeBot(settings)
+    fb.users.set_display_settings(10, View(images=False).dumps())
+    await fb.handle_callback(_plus_callback("pay:menu"))
+    method, payload = fb.calls[-1]
+    assert method == "sendMessage" and "Прогноз снижения цены" in payload["text"]
+    fb.users.set_display_settings(10, View(images=True).dumps())
+    await fb.handle_callback(_plus_callback("pay:compare"))
+    method, payload = fb.calls[-1]
+    assert method == "sendMessage" and "2 → 5" in payload["text"]
+
+    original = fb.call
+
+    async def reject_photo(method, **params):
+        if method == "editMessageMedia":
+            raise RuntimeError("400 cannot edit media")
+        return await original(method, **params)
+
+    fb.call = reject_photo
+    await fb.handle_callback(_plus_callback("pay:menu"))
+    method, payload = fb.calls[-1]
+    assert method == "sendMessage" and "15 глубоких" in payload["text"]
+    assert "pay:compare" in str(payload["reply_markup"])
