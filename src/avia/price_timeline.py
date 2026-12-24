@@ -55,8 +55,14 @@ def _compute_timeline(
         accumulated = accumulated + grp_payloads
         prefixes.append((t_val, accumulated))
 
-    # Не больше 40 точек (если ответов больше, брать последние 40 префиксов, но всегда включать последнюю)
-    if len(prefixes) > 40:
+    # Для тяжёлых многомегабайтных ответов (Яндекс 1000+ офферов) равномерно прореживаем до 12 точек,
+    # чтобы не делать 40 квадратичных переразборов и не упираться в таймаут 5 с; для лёгких — до 40.
+    total_bytes = sum(len(body) for _, _, body in valid_items)
+    if total_bytes > 250_000 and len(prefixes) > 12:
+        last_idx = len(prefixes) - 1
+        indices = sorted({round(i * last_idx / 11) for i in range(12)})
+        prefixes = [prefixes[i] for i in indices]
+    elif len(prefixes) > 40:
         prefixes = prefixes[-40:]
 
     parser = PARSERS.get(site.parser) if site and site.parser else None

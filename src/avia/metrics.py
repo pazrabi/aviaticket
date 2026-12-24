@@ -283,7 +283,8 @@ class MetricsStore:
 
     def _connect(self) -> sqlite3.Connection:
         self._ensure_schema()
-        conn = sqlite3.connect(self.path, timeout=10)
+        conn = sqlite3.connect(self.path, timeout=20)
+        conn.execute("PRAGMA busy_timeout = 20000")
         conn.row_factory = sqlite3.Row
         return conn
 

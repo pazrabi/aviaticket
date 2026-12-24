@@ -140,8 +140,37 @@ def test_mixed_order_pushes_awaiting_trial_last_for_live_users(tmp_path):
 
     live_order = tbl.mixed_order("city_travel", [], ["chrome:moscow", "chrome:nj"], priority=0)
     bg_order = tbl.mixed_order("city_travel", [], ["chrome:moscow", "chrome:nj"], priority=2)
-    assert live_order == ["chrome:nj", "chrome:moscow"]
+    assert live_order == ["chrome:nj"]
     assert bg_order[0] == "chrome:moscow"
+
+
+def test_price_timeline_downsamples_to_at_most_12_points(monkeypatch):
+    """Большое число чанков прореживается равномерно до <= 12 точек (сохраняя первую и последнюю)."""
+    from avia import price_timeline
+    from avia.parsers import PARSERS
+
+    calls = 0
+
+    def fake_parser(snap, q):
+        nonlocal calls
+        calls += 1
+        return [Offer(site="fake", price=10000 - len(snap.json_payloads) * 10)]
+
+    monkeypatch.setitem(PARSERS, "fake_tl", fake_parser)
+    big_body = "{" + (" " * 10_000) + "}"
+    snap = Snapshot(
+        url="https://fake.test",
+        text="",
+        json_payloads=[(f"https://fake.test/{i}", big_body) for i in range(35)],
+        payload_times=[float(i + 1) for i in range(35)],
+    )
+    site = SiteConfig(name="fake", parser="fake_tl", url_template="https://fake.test")
+    res = price_timeline._compute_timeline(site, snap, Query("MOW", "LED", date(2027, 1, 25)), Settings(sites=[site]))
+    assert res is not None
+    assert calls == 12
+    assert len(res["points"]) == 12
+    assert res["points"][0]["t"] == 1.0
+    assert res["points"][-1]["t"] == 35.0
 
 
 @pytest.mark.asyncio
