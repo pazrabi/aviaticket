@@ -58,13 +58,13 @@ def settings_page(view: View) -> Page:
         f"• Уведомления: <b>{notify_kind}</b> · {preset_label}\n"
         f"• Табло и билеты: <b>{board_kind}</b>\n"
         f"• Оформление: {' · '.join(design_parts)}\n"
-        f"• Небо: <b>{escape(sky_label)}</b>\n\n"
+        f"• Фон: <b>{escape(sky_label)}</b>\n\n"
         "Выберите раздел:"
     )
     rows = [
         [
             btn(icon(view, "mail", "Вид сообщений"), "view:open", BLUE),
-            btn(icon(view, sky_icon, "Небо"), "sky:open", BLUE),
+            btn(icon(view, sky_icon, "Фон"), "sky:open", BLUE),
         ],
         [btn("‹ В меню", "menu:menu")],
     ]
@@ -151,7 +151,7 @@ def sky_page(view: View) -> Page:
     label = f"{escape(zone_name(view.zone))} · {now:%H:%M} · {SKIES[scene].lower()}" if now else SKIES[scene]
     text = (
         f"<b>{label}</b>\nПриветствие и табло могут меняться по часам вашего города."
-        "\n\nНа билете и в уведомлении небо зависит от местного времени вылета."
+        "\n\nНа билете и в уведомлении фон зависит от местного времени вылета."
     )
     if not view.cover:
         text += "\nОбложка скрыта. Включите её в /view."

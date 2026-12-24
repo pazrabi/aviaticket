@@ -587,9 +587,9 @@ async def test_compact_home_and_preview_other_real_offers(tg):
     assert all(tg.button(label) for label in ("Найти билеты", "История поиска", "Отслеживания", "Настройки", "Помощь"))
     await tg.press("Помощь")
     assert tg.button("Настройки")
-    assert not any(label in b["text"] for b in tg.buttons for label in ("Небо", "Вид сообщений"))
+    assert not any(label in b["text"] for b in tg.buttons for label in ("Фон", "Небо", "Вид сообщений"))
     await tg.press("Настройки")
-    assert tg.button("Небо") and tg.button("Вид сообщений")
+    assert tg.button("Фон") and tg.button("Вид сообщений")
     await tg.press("Вид сообщений")
     assert "После поиска" in tg.body["text"]
     assert not any("Другой пример" in b["text"] for b in tg.buttons)
@@ -609,7 +609,7 @@ async def test_compact_home_and_preview_other_real_offers(tg):
     assert not prefs.cards and prefs.images and prefs.previous
     assert not tg.bot.subs.list_active(11) and tg.bot.store.get(11) is snap
     await tg.say("/settings")
-    assert "Настройки" in tg.body["text"] and tg.button("Вид сообщений") and tg.button("Небо")
+    assert "Настройки" in tg.body["text"] and tg.button("Вид сообщений") and tg.button("Фон")
 
 
 @pytest.mark.asyncio
