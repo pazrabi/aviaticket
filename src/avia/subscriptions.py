@@ -517,6 +517,18 @@ class SubscriptionStore:
             ).fetchall()
         return [self._row_to_sub(row) for row in rows]
 
+    def group_owner(self, sub_id: int) -> int | None:
+        """Возвращает owner_id для совместной поездки (если есть таблица group_trips)."""
+        with self._connect() as db:
+            try:
+                row = db.execute(
+                    "SELECT owner_id FROM group_trips WHERE sub_id = ?",
+                    (int(sub_id),),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                return None
+        return int(row[0]) if row else None
+
     def due(
         self,
         now: float,

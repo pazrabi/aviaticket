@@ -588,18 +588,33 @@ class Bot:
                     lines.append(escape(" · ".join(conditions)))
             else:
                 lines.append("Минимальные цены по маршруту без фильтров")
-            lines.append("Последние 30 дней")
+            allow_full_history = True
+            billing_store = getattr(self, "billing", None)
+            if billing_store is not None:
+                allow_full_history = billing_store.effective_for_user(chat_id).allow_full_history
+            history_days = 30 if allow_full_history else 7
+            lines.append(f"Последние {history_days} дней")
             show_chart = self.s.cloud_cards and (await self.cloud.prefs(chat_id)).images
 
             def load_history():
                 if subscription and self.subs:
-                    observations = self.subs.price_series(subscription.id, time.time() - 30 * 86400)
+                    observations = self.subs.price_series(subscription.id, time.time() - history_days * 86400)
                 elif self.history:
-                    observations = self.history.route_series(q)
+                    observations = (
+                        self.history.route_series(q)
+                        if history_days == 30
+                        else self.history.route_series(q, days=history_days)
+                    )
                 else:
                     observations = []
+                site_stats = None
+                if allow_full_history and self.history and req.subscription_id is None:
+                    try:
+                        site_stats = self.history.cheapest_site_stats(q, days=history_days)
+                    except Exception:
+                        site_stats = None
                 if not observations:
-                    return observations, None, None
+                    return observations, None, None, site_stats
                 median = round(statistics.median(price for _, price in observations))
                 chart = None
                 if show_chart and _history_is_enough(observations):
@@ -608,9 +623,9 @@ class Bot:
                         chart = charts.render_price_chart(observations, median, title, now_price=observations[-1][1])
                     except Exception:
                         log.exception("График недоступен, показываю последние замеры")
-                return observations, median, chart
+                return observations, median, chart, site_stats
 
-            observations, median, chart = await asyncio.to_thread(load_history)
+            observations, median, chart, site_stats = await asyncio.to_thread(load_history)
             lines.append("")
             if observations:
                 prices = [price for _, price in observations]
@@ -628,33 +643,57 @@ class Bot:
                         lines.append("График появится, когда накопятся замеры.")
             else:
                 lines.append("Пока нет замеров за этот период.")
-            prediction = None
-            if (len(observations) >= 10 and req.subscription_id is None and self.history
-                    and self.s.forecast_enabled):
-                from .history_forecast import forecast_line
+            history_markup = None
+            if allow_full_history:
+                best_site = analytics.best_site_line(site_stats)
+                if best_site:
+                    lines.extend(["", best_site])
+                prediction = None
+                if (len(observations) >= 10 and req.subscription_id is None and self.history
+                        and self.s.forecast_enabled):
+                    from .history_forecast import forecast_line
 
-                prediction = await asyncio.to_thread(
-                    forecast_line, self.history, self.s, q, observations[-1], time.time()
-                )
-            if prediction:
-                lines.extend(["", prediction])
-            elif len(observations) >= 10:
-                values = [price for _, price in observations]
-                percentile = 100 * sum(price >= values[-1] for price in values) / len(values)
-                report = advice.build_advice(
-                    {"samples": len(values), "percentile_of_last": percentile},
-                    (q.depart - date.today()).days,
-                )
-                if report and report.verdict != "neutral":
-                    lines.extend(["", *advice.format_advice(report)[:2]])
+                    prediction = await asyncio.to_thread(
+                        forecast_line, self.history, self.s, q, observations[-1], time.time()
+                    )
+                if prediction:
+                    lines.extend(["", prediction])
+                elif len(observations) >= 10:
+                    values = [price for _, price in observations]
+                    percentile = 100 * sum(price >= values[-1] for price in values) / len(values)
+                    report = advice.build_advice(
+                        {"samples": len(values), "percentile_of_last": percentile},
+                        (q.depart - date.today()).days,
+                    )
+                    if report and report.verdict != "neutral":
+                        lines.extend(["", *advice.format_advice(report)[:2]])
+            else:
+                from .billing import history_teaser_text
+
+                lines.extend(["", history_teaser_text()])
+                history_markup = {
+                    "inline_keyboard": [
+                        [{"text": "🎫 Открыть в Plus · от 75 ⭐", "callback_data": "pay:menu", "style": "success"}]
+                    ]
+                }
             caption = "\n".join(lines)
             if chart is not None and len(caption) <= 1024:
                 try:
-                    await self.send_photo(chat_id, chart, caption=caption)
+                    if history_markup is not None:
+                        await self.call(
+                            "sendPhoto",
+                            chat_id=chat_id,
+                            caption=caption,
+                            parse_mode="HTML",
+                            reply_markup=history_markup,
+                            files={"photo": ("chart.png", chart, "image/png")},
+                        )
+                    else:
+                        await self.send_photo(chat_id, chart, caption=caption)
                     return
                 except Exception:
                     log.warning("Не удалось отправить график, показываю сводку")
-            await self.send(chat_id, caption)
+            await self.send(chat_id, caption, reply_markup=history_markup)
         except Exception:
             log.exception("history chart failed")
             await self.send(chat_id, "Не удалось открыть историю цен. Попробуйте позже.")
@@ -760,10 +799,20 @@ class Bot:
             return
         if not within_limit:
             self._leave_searching(chat_id)
+            limit_kb = (
+                {
+                    "inline_keyboard": [
+                        [{"text": "🎫 Подключить Plus · от 75 ⭐", "callback_data": "pay:menu", "style": "success"}]
+                    ]
+                }
+                if self.billing is not None
+                else None
+            )
             await self.send(
                 chat_id,
                 f"😴 На сегодня лимит поисков исчерпан ({self._daily_search_limit(chat_id)}). Завтра можно снова, "
                 "отслеживания продолжают работать.",
+                reply_markup=limit_kb,
             )
             return
         self.busy.add(chat_id)
@@ -1223,33 +1272,43 @@ class Bot:
             return
 
         # 4. Проверяем и списываем дневной лимит поиска (и глубокого поиска при биллинге)
+        deep_charged = False
         if self.billing is not None:
+            from .billing import deep_search_paywall_text
+
             tier = self.billing.effective_for_user(chat_id)
             if not self.billing.consume_deep_search(chat_id, tier.daily_deep_limit):
-                rows = []
-                if self.subs is not None:
-                    active_subs = self.subs.list_active(chat_id)
-                    if active_subs:
-                        rows.append([{"text": "✨ Trip Pass · 100 ⭐", "callback_data": f"pay:sub:{active_subs[0].id}", "style": "success"}])
-                if self.billing.b2b_enabled():
-                    rows.append([{"text": "🏢 Тарифы B2B", "callback_data": "pay:b2b:info"}])
+                rows = [
+                    [{"text": "🎫 Plus · 30 дней — 150 ⭐", "callback_data": "pay:buy:plus_30d", "style": "success"}],
+                    [{"text": "🎫 7 дней — 75 ⭐", "callback_data": "pay:buy:plus_7d", "style": "primary"},
+                     {"text": "Подробнее о Plus", "callback_data": "pay:menu"}],
+                ]
                 await self.send(
                     chat_id,
-                    "<b>Глубокий поиск на сегодня уже использован</b>\n\n"
-                    "Бесплатно доступен 1 полный прогон в сутки (остальные поиски работают "
-                    "в обычном быстром режиме).\n\n"
-                    "Чтобы получить <b>+5 глубоких поисков</b> и приоритет проверок — "
-                    "подключите Trip Pass на отслеживаемую поездку.",
-                    reply_markup={"inline_keyboard": rows} if rows else None,
+                    deep_search_paywall_text(),
+                    reply_markup={"inline_keyboard": rows},
                 )
                 return
+            deep_charged = True
 
         within_limit, charged_at = self._try_charge_search(chat_id)
         if not within_limit:
+            if deep_charged and self.billing is not None:
+                self.billing.refund_daily_deep(chat_id)
+            limit_kb = (
+                {
+                    "inline_keyboard": [
+                        [{"text": "🎫 Подключить Plus · от 75 ⭐", "callback_data": "pay:menu", "style": "success"}]
+                    ]
+                }
+                if self.billing is not None
+                else None
+            )
             await self.send(
                 chat_id,
                 f"😴 На сегодня лимит поисков исчерпан ({self._daily_search_limit(chat_id)}). Завтра можно снова, "
                 "отслеживания продолжают работать.",
+                reply_markup=limit_kb,
             )
             return
 
@@ -1420,6 +1479,8 @@ class Bot:
         finally:
             if charged_at is not None and not keep_charge:
                 self._refund_search(chat_id, charged_at)
+            if deep_charged and not keep_charge and self.billing is not None:
+                self.billing.refund_daily_deep(chat_id)
             # Пока шёл глубокий поиск, человек мог нажать «Искать»: отказ «занят» оставил SEARCHING
             self.busy.discard(chat_id)
             self._leave_searching(chat_id)

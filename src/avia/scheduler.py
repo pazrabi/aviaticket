@@ -136,9 +136,12 @@ class Scheduler:
         if self.billing is not None:
             from .billing import poll_interval_for_tier
 
+            def _tier_for(sub: Subscription):
+                owner_id = self.store.group_owner(sub.id) if sub.chat_id < 0 and hasattr(self.store, "group_owner") else None
+                return self.billing.effective_for_sub(sub.id, sub.chat_id, owner_id=owner_id, now=now_val)
+
             def interval_fn(sub: Subscription, d: date) -> int:
-                tier = self.billing.effective_for_sub(sub.id, sub.chat_id, now=now_val)
-                return poll_interval_for_tier(sub.depart, d, tier.poll_intervals)
+                return poll_interval_for_tier(sub.depart, d, _tier_for(sub).poll_intervals)
 
         due = self.store.due(now_val, today_val, interval_fn=interval_fn)
         if not due:
@@ -186,7 +189,7 @@ class Scheduler:
                 return 0
             best_rank = 2
             for s in subs:
-                tier = self.billing.effective_for_sub(s.id, s.chat_id, now=now_val)
+                tier = _tier_for(s)
                 rank = tier.rank
                 # Анти-голодание: Free-подписка, просроченная в 2+ раза, временно поднимается к tier 1.
                 if rank == 2 and s.last_checked_at is not None:

@@ -368,7 +368,7 @@ class GroupRouter(GroupDelivery):
             # Собираем также активные поездки в других темах беседы.
             if target[1]:
                 active_in_chat = list({*active_in_chat, *(t.sub.id for t in self.store.list_active(target[0], 0))})
-            limit_kw["limit"] = billing.group_limit_for_chat(target[0], active_in_chat)
+            limit_kw["limit"] = billing.group_limit_for_chat(target[0], active_in_chat, owner_id=uid)
         trip = self.store.create(
             *target,
             uid,
@@ -424,7 +424,9 @@ class GroupRouter(GroupDelivery):
                 billing = getattr(self.bot, "billing", None)
                 if billing is None or value not in ("3", "5", "10"):
                     raise ValueError("Выберите порог: 3%, 5% или 10%.")
-                billing.set_alert_min_pct(sub.id, int(value))
+                billing.set_alert_min_pct(
+                    sub.id, int(value), chat_id=trip.sub.chat_id, owner_id=trip.owner_id
+                )
             elif action == "change":
                 self.store.update_filters(sub.id, *changed_filters(trip, value))
             else:

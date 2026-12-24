@@ -156,7 +156,7 @@ class GroupStore:
             word = "поездка" if limit % 10 == 1 and limit % 100 != 11 else (
                 "поездки" if limit % 10 in (2, 3, 4) and limit % 100 not in (12, 13, 14) else "поездок"
             )
-            raise ValueError(f"В беседе уже есть {limit} {word}. Завершите одну или включите Trip Pass.")
+            raise ValueError(f"В беседе уже есть {limit} {word}. Завершите одну или подключите Aviaticket Plus.")
 
     def create(
         self,

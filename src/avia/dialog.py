@@ -716,22 +716,25 @@ class Dialog:
         sid = sub.id
         lines = self._subscription_lines(sub)
         lines.append(f"Уведомления · {NOTIFICATION_MODES[sub.notification_mode]}")
-        show_trip_pass_btn = False
+        show_plus_btn = False
         if self.billing is not None:
             from .billing import _fmt_date
 
-            ent = self.billing.active_entitlement_for_sub(sid)
-            if ent is not None:
-                credits = f" · глубоких поисков: {ent.deep_credits}" if ent.deep_credits > 0 else ""
-                lines.append(f"✨ Trip Pass активен до {_fmt_date(ent.valid_until)}{credits}")
-            elif self.billing.active_b2b_for_user(sub.chat_id) is None:
-                show_trip_pass_btn = True
+            user_tier = self.billing.effective_for_user(sub.chat_id)
+            if user_tier.name == "plus" and user_tier.valid_until is not None:
+                lines.append(f"✨ Plus активен до {_fmt_date(user_tier.valid_until)} (проверки каждые 30–60 мин)")
+            elif user_tier.name == "free":
+                ent = self.billing.active_entitlement_for_sub(sid)
+                if ent is not None:
+                    lines.append(f"✨ Про-режим активен до {_fmt_date(ent.valid_until)}")
+                else:
+                    show_plus_btn = True
         rows = [[("Изменить бюджет" if sub.threshold is not None else "Задать бюджет", f"thr:{sid}")]]
         if sub.threshold is not None:
             rows[0].append(("Убрать бюджет", f"clearbudget:{sid}"))
         rows.append([("Режим уведомлений", f"submodes:{sid}"), ("История цен", f"hist:sub:{sid}")])
-        if show_trip_pass_btn:
-            rows.append([("✨ Trip Pass · 100 ⭐", f"pay:sub:{sid}")])
+        if show_plus_btn:
+            rows.append([("🎫 Проверять в 2× чаще · Plus", "pay:menu")])
         rows.extend([
             [("Отключить отслеживание", f"unsub:{sid}")],
             [("Мои отслеживания", "menu:track")],
@@ -755,12 +758,15 @@ class Dialog:
                     sub_tier = self.billing.effective_for_sub(sub.id, int(chat_id))
                     if not sub_tier.allow_flight_filter:
                         return [Reply(
-                            text="Слежение за конкретным рейсом доступно в Trip Pass (100 ⭐).",
-                            keyboard=[[("✨ Trip Pass · 100 ⭐", f"pay:sub:{sid}")],
-                                      [("Мои отслеживания", "menu:track")]],
+                            text="Отслеживание одного нужного вылета доступно в Aviaticket Plus (от 75 ⭐).",
+                            keyboard=[
+                                [("🎫 Plus · 30 дней — 150 ⭐", "pay:buy:plus_30d")],
+                                [("🎫 7 дней — 75 ⭐", "pay:buy:plus_7d"), ("Подробнее", "pay:menu")],
+                                [("Мои отслеживания", "menu:track")],
+                            ],
                         )]
                 free_cap = tier_for_plan("free", settings=self.billing.s).trip_cap
-                restore_limit = free_cap + self.billing.paid_personal_slots(int(chat_id))
+                restore_limit = max(user_tier.trip_cap, free_cap + self.billing.paid_personal_slots(int(chat_id)))
             if self.subs.restore(sub.id, int(chat_id), self.today(), restore_limit):
                 return [self._subscription_reply(sub, answer="Отслеживание восстановлено", edit=True)]
             return [Reply(text="Не удалось вернуть отслеживание. Проверьте свободное место и даты.",
@@ -828,50 +834,28 @@ class Dialog:
             None,
         )
         if existing is None and self.billing is not None:
-            import json as _json
-
             from .billing import (
                 flight_filter_paywall_text,
                 tier_for_plan,
                 trip_paywall_text,
             )
-            from .subscriptions import criteria_to_json
 
             uid = int(chat_id)
             user_tier = self.billing.effective_for_user(uid)
-            draft_json = _json.dumps(
-                {
-                    "origin": snap.query.origin,
-                    "destination": snap.query.destination,
-                    "depart": snap.query.depart.isoformat(),
-                    "return_date": snap.query.return_date.isoformat() if snap.query.return_date else None,
-                    "adults": snap.query.adults,
-                    "currency": snap.query.currency,
-                    "baggage_mode": snap.baggage_mode,
-                    "criteria": criteria_to_json(snap.criteria),
-                    "flight_filter": pin,
-                },
-                ensure_ascii=False,
-            )
+            plus_rows: list[list[tuple[str, str]]] = [
+                [("🎫 Plus · 30 дней — 150 ⭐", "pay:buy:plus_30d")],
+                [("🎫 7 дней — 75 ⭐", "pay:buy:plus_7d"), ("Подробнее", "pay:menu")],
+                [("🔔 Мои отслеживания", "menu:track")],
+            ]
             if pin and not user_tier.allow_flight_filter:
-                order = self.billing.create_order(uid, "trip_solo", draft_json=draft_json)
                 label = f"{city_name(snap.query.origin)} → {city_name(snap.query.destination)}, {date_ru(snap.query.depart)}"
-                rows = [[("✨ Trip Pass · 100 ⭐", f"pay:ord:{order.id}")]]
-                if self.billing.b2b_enabled():
-                    rows.append([("🏢 Для туров и каналов", "pay:b2b:info")])
-                rows.append([("🔔 Мои отслеживания", "menu:track")])
-                return [Reply(text=flight_filter_paywall_text(label), keyboard=rows)]
+                return [Reply(text=flight_filter_paywall_text(label), keyboard=plus_rows)]
             free_cap = tier_for_plan("free", settings=self.billing.s).trip_cap
-            allowed_cap = free_cap + self.billing.paid_personal_slots(uid)
+            allowed_cap = max(user_tier.trip_cap, free_cap + self.billing.paid_personal_slots(uid))
             if len(active_subs) >= allowed_cap:
-                order = self.billing.create_order(uid, "trip_solo", draft_json=draft_json)
                 first = active_subs[0]
                 active_route = f"{city_name(first.origin)} → {city_name(first.destination)}"
-                rows = [[("✨ Trip Pass · 100 ⭐", f"pay:ord:{order.id}")]]
-                if self.billing.b2b_enabled():
-                    rows.append([("🏢 Для туров и каналов", "pay:b2b:info")])
-                rows.append([("🔔 Мои отслеживания", "menu:track")])
-                return [Reply(text=trip_paywall_text(active_route), keyboard=rows)]
+                return [Reply(text=trip_paywall_text(active_route), keyboard=plus_rows)]
         elif existing is None and len(active_subs) >= MAX_SUBSCRIPTIONS:
             return [
                 Reply(

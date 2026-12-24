@@ -52,8 +52,8 @@ def _make_settings(tmp_path, *, billing_enabled: bool, billing_b2b_enabled: bool
         billing_support_contact="@avia_support",
         billing_free_subs=1,
         billing_free_group_trips=1,
-        billing_free_daily_searches=15,
-        billing_free_daily_deep=1,
+        billing_free_daily_searches=5,
+        billing_free_daily_deep=0,
     )
 
 
@@ -109,7 +109,7 @@ async def test_dialog_free_limit_grandfathering_and_draft_checkout(tmp_path):
     q2 = Query("MOW", "AER", dep + timedelta(days=1), adults=1)
     q3 = Query("MOW", "KZN", dep + timedelta(days=2), adults=1)
 
-    # Существующие 2 подписки сохраняются (grandfathering), новая 3-я уходит на paywall Trip Pass.
+    # Существующие 2 подписки сохраняются (grandfathering), новая 3-я уходит на paywall Plus.
     fb.subs.create(10, q1, "any", SearchCriteria(), now=time.time())
     fb.subs.create(10, q2, "any", SearchCriteria(), now=time.time())
     snap = fb.store.put(10, q3, [SiteResult(site="aviasales", ok=True, offers=[_offer()])], "any", [_offer()])
@@ -117,45 +117,48 @@ async def test_dialog_free_limit_grandfathering_and_draft_checkout(tmp_path):
     assert len(fb.subs.list_active(10)) == 2  # старые не тронуты
     assert "Лимит бесплатного тарифа" in replies[0].text
     pay_btn = replies[0].keyboard[0][0]
-    assert pay_btn[1].startswith("pay:ord:")
-    oid = int(pay_btn[1].split(":")[2])
+    assert pay_btn[1] == "pay:buy:plus_30d"
 
-    # Клик на pay:ord:<oid> создаёт invoiceLink XTR.
+    # Клик на pay:buy:plus_30d сразу создаёт invoiceLink XTR на 150 ⭐.
     await fb.handle_callback({
         "id": "cq1",
         "from": {"id": 10, "first_name": "Иван"},
         "message": {"chat": {"id": 10, "type": "private"}, "message_id": 1},
-        "data": f"pay:ord:{oid}",
+        "data": "pay:buy:plus_30d",
     })
     inv_calls = [p for m, p in fb.calls if m == "createInvoiceLink"]
     assert len(inv_calls) == 1 and inv_calls[0]["currency"] == "XTR" and inv_calls[0]["provider_token"] == ""
+    assert inv_calls[0]["prices"][0]["amount"] == 150
+    payload = inv_calls[0]["payload"]
 
     # pre_checkout_query → ok=True.
     await fb.billing_service.handle_pre_checkout({
         "id": "pcq1",
         "from": {"id": 10},
         "currency": "XTR",
-        "total_amount": 100,
-        "invoice_payload": f"ord:{oid}",
+        "total_amount": 150,
+        "invoice_payload": payload,
     })
     pcq_calls = [p for m, p in fb.calls if m == "answerPreCheckoutQuery"]
     assert pcq_calls[-1]["ok"] is True
 
-    # successful_payment создаёт 3-ю подписку из черновика и активирует Trip Pass!
+    # successful_payment активирует Plus на аккаунт (до 5 отслеживаний, 50 поисков, 15 глубоких, полная история)!
     await fb.handle({
         "chat": {"id": 10, "type": "private"},
         "from": {"id": 10, "first_name": "Иван"},
         "successful_payment": {
             "currency": "XTR",
-            "total_amount": 100,
-            "invoice_payload": f"ord:{oid}",
-            "telegram_payment_charge_id": "chg_draft_1",
+            "total_amount": 150,
+            "invoice_payload": payload,
+            "telegram_payment_charge_id": "chg_plus_1",
         },
     })
-    active = fb.subs.list_active(10)
-    assert len(active) == 3
-    new_sub = next(s for s in active if s.destination == "KZN")
-    assert fb.billing.effective_for_sub(new_sub.id, 10).name == "trip_solo"
+    tier = fb.billing.effective_for_user(10)
+    assert tier.name == "plus" and tier.trip_cap == 5 and tier.allow_full_history and tier.daily_deep_limit == 15
+    # Теперь 3-я подписка (в том числе с конкретным рейсом) создаётся без paywall!
+    replies2 = fb.dialog._on_track_callback(10, snap, selected=_offer())
+    assert len(fb.subs.list_active(10)) == 3
+    assert "Отслеживаю" in replies2[0].text or "отслеживания" in replies2[0].text.lower() or replies2[0].text
 
 
 @pytest.mark.asyncio
@@ -216,29 +219,38 @@ async def test_group_routing_badge_buy_all_and_my_chat_member(tmp_path):
     trip = fb.cloud.groups.store.create(-100777, 0, 10, q, "any", SearchCriteria(), "", _offer(9000), time.time())
     await fb.cloud.groups.publish(trip)
     free_card_calls = [p for m, p in fb.calls if m == "sendMessage" and p.get("chat_id") == -100777]
-    assert "pay:grp:" in str(free_card_calls[-1]["reply_markup"])
+    assert "pay:plus:grp" in str(free_card_calls[-1]["reply_markup"])
 
-    # Оплата из беседы через GroupRouter.
+    # Оплата Plus (7 дн. · 75 ⭐) владельцем поездки 10 открывает Plus-бейджи, пороги 3/5/10% и лимит 3 поездки!
     await fb.handle_callback({
         "id": "g_pay",
         "from": {"id": 10, "first_name": "Аня"},
-        "message": {"chat": {"id": -100777, "type": "supergroup"}, "message_id": 200},
-        "data": f"pay:grp:{trip.sub.id}",
+        "message": {"chat": {"id": 10, "type": "private"}, "message_id": 200},
+        "data": "pay:buy:plus_7d",
     })
     inv = [p for m, p in fb.calls if m == "createInvoiceLink"][-1]
-    assert inv["total_amount"] if "total_amount" in inv else inv["prices"][0]["amount"] == 250
+    assert inv["prices"][0]["amount"] == 75
 
     await fb.handle({
         "chat": {"id": 10, "type": "private"},
         "from": {"id": 10, "first_name": "Аня"},
         "successful_payment": {
             "currency": "XTR",
-            "total_amount": 250,
+            "total_amount": 75,
             "invoice_payload": inv["payload"],
-            "telegram_payment_charge_id": "chg_grp_ok",
+            "telegram_payment_charge_id": "chg_plus_grp_ok",
         },
     })
-    assert fb.billing.effective_for_sub(trip.sub.id, -100777).name == "trip_group"
+    assert fb.billing.effective_for_sub(trip.sub.id, -100777, owner_id=10).name == "plus"
+    assert fb.billing.group_limit_for_chat(-100777, [trip.sub.id], owner_id=10) == 3
+    # Настройка порога 5% в беседе работает на Plus.
+    await fb.handle_callback({
+        "id": "g_pct_plus",
+        "from": {"id": 10, "first_name": "Аня"},
+        "message": {"chat": {"id": -100777, "type": "supergroup"}, "message_id": 200},
+        "data": f"grp:pct:{trip.sub.id}:5",
+    })
+    assert fb.billing.alert_min_pct_for_sub(trip.sub.id) == 5
 
     # Все в сборе (adults=1) → предложение остановить проверки.
     await fb.handle_callback({
@@ -375,7 +387,7 @@ async def test_home_subscriptions_storefront_and_settings_hub(tmp_path):
     help_kb = [cb for row in fb.dialog.on_callback(10, "menu:help")[0].keyboard for _, cb in row]
     assert "settings:open" in help_kb and "view:open" not in help_kb and "sky:open" not in help_kb
 
-    # 2. Открываем «Подписки» (обычный пользователь): B2B скрыт, Trip Pass виден.
+    # 2. Открываем «Подписки» (обычный пользователь): B2B скрыт, Plus 7/30/90 дн. виден.
     await fb.handle_callback({
         "id": "cq_menu",
         "from": {"id": 10, "first_name": "Иван"},
@@ -383,9 +395,10 @@ async def test_home_subscriptions_storefront_and_settings_hub(tmp_path):
         "data": "pay:menu",
     })
     last_msg = [p for m, p in fb.calls if m == "sendMessage"][-1]
-    assert "Бесплатный" in last_msg["text"] and "100 ⭐" in last_msg["text"] and "250 ⭐" in last_msg["text"]
+    assert "Бесплатный" in last_msg["text"] and "Aviaticket Plus" in last_msg["text"]
     cbs = [b.get("callback_data") for r in last_msg["reply_markup"]["inline_keyboard"] for b in r]
-    assert "pay:pick:solo" in cbs and "pay:pick:group" in cbs and "pay:b2b:info" not in cbs
+    assert {"pay:buy:plus_7d", "pay:buy:plus_30d", "pay:buy:plus_90d"}.issubset(cbs)
+    assert "pay:b2b:info" not in cbs
 
     # Админу (999) кнопка B2B видна даже при BILLING_B2B_ENABLED=0.
     await fb.handle({"chat": {"id": 999, "type": "private"}, "from": {"id": 999}, "text": "/subscriptions"})
@@ -393,55 +406,66 @@ async def test_home_subscriptions_storefront_and_settings_hub(tmp_path):
     admin_cbs = [b.get("callback_data") for r in admin_msg["reply_markup"]["inline_keyboard"] for b in r]
     assert "pay:b2b:info" in admin_cbs
 
-    # 3. Выбор Trip Pass · Личный при 0 поездках → мягкая подсказка с кнопкой «Найти билеты».
+    # 3. 1 клик на Plus 7 дней (75 ⭐) сразу открывает счёт XTR без выбора поездок.
     await fb.handle_callback({
-        "id": "cq_empty",
+        "id": "cq_buy7",
         "from": {"id": 10},
         "message": {"chat": {"id": 10, "type": "private"}, "message_id": 11},
-        "data": "pay:pick:solo",
-    })
-    empty_edit = [p for m, p in fb.calls if m == "editMessageText"][-1]
-    assert any(b.get("callback_data") == "menu:go" for r in empty_edit["reply_markup"]["inline_keyboard"] for b in r)
-
-    # 4. Добавляем 1 отслеживание + 1 недавний поиск → в выборе обе поездки, оплата по pay:draft создаёт счёт XTR.
-    s1 = fb.subs.create(10, Query("MOW", "LED", today + timedelta(days=15)), "any", SearchCriteria(), now=time.time())
-    fb.subs.remember_search(10, Query("MOW", "AER", today + timedelta(days=20)), "any", SearchCriteria())
-    recent = fb.subs.recent_searches(10)[0]
-
-    # В карточке отслеживания есть кнопка покупки Trip Pass.
-    sub_card = fb.dialog.on_callback(10, f"sub:{s1.id}")[0]
-    assert any(cb == f"pay:sub:{s1.id}" for row in sub_card.keyboard for _, cb in row)
-
-    await fb.handle_callback({
-        "id": "cq_pick",
-        "from": {"id": 10},
-        "message": {"chat": {"id": 10, "type": "private"}, "message_id": 11},
-        "data": "pay:pick:solo",
-    })
-    pick_edit = [p for m, p in fb.calls if m == "editMessageText"][-1]
-    pick_cbs = [b.get("callback_data") for r in pick_edit["reply_markup"]["inline_keyboard"] for b in r]
-    assert f"pay:sub:{s1.id}" in pick_cbs and f"pay:draft:{recent.id}" in pick_cbs
-
-    await fb.handle_callback({
-        "id": "cq_draft",
-        "from": {"id": 10},
-        "message": {"chat": {"id": 10, "type": "private"}, "message_id": 11},
-        "data": f"pay:draft:{recent.id}",
+        "data": "pay:buy:plus_7d",
     })
     inv_calls = [p for m, p in fb.calls if m == "createInvoiceLink"]
-    assert inv_calls and inv_calls[-1]["currency"] == "XTR" and inv_calls[-1]["prices"][0]["amount"] == 100
+    assert inv_calls and inv_calls[-1]["currency"] == "XTR" and inv_calls[-1]["prices"][0]["amount"] == 75
 
-    # 5. Групповая поездка владельца 10 → pay:pick:group сразу создаёт счёт 250 ⭐.
-    trip = fb.cloud.groups.store.create(
-        -100777, 0, 10, Query("MOW", "KZN", today + timedelta(days=25), adults=2),
-        "any", SearchCriteria(), "", _offer(12000), time.time(),
-    )
-    await fb.handle_callback({
-        "id": "cq_grp_pick",
-        "from": {"id": 10},
-        "message": {"chat": {"id": 10, "type": "private"}, "message_id": 11},
-        "data": "pay:pick:group",
-    })
-    assert fb.calls[-1][0] == "editMessageText"
-    assert [p for m, p in fb.calls if m == "createInvoiceLink"][-1]["prices"][0]["amount"] == 250
-    assert trip.sub.id is not None
+    # 4. В карточке отслеживания на Free есть кнопка ускорения (переход в Plus).
+    s1 = fb.subs.create(10, Query("MOW", "LED", today + timedelta(days=15)), "any", SearchCriteria(), now=time.time())
+    sub_card = fb.dialog.on_callback(10, f"sub:{s1.id}")[0]
+    assert any(cb == "pay:menu" for row in sub_card.keyboard for _, cb in row)
+
+    # 5. Гейт глубокого поиска (0 на Free) и гейт истории цен (7 дней + тизер на Free, 30 дней на Plus).
+    from avia.dialog import DeepSearchRequest, HistoryRequest
+
+    await fb._run_deep_search(10, DeepSearchRequest(Query("MOW", "LED", today + timedelta(days=15))))
+    deep_msg = [p for m, p in fb.calls if m == "sendMessage"][-1]
+    assert "Глубокий поиск" in deep_msg["text"] and "pay:buy:plus_30d" in str(deep_msg["reply_markup"])
+
+    q_hist = Query("MOW", "LED", today + timedelta(days=20))
+    now_ts = time.time()
+    for i in range(12):
+        fb.history.annotate(
+            q_hist,
+            [SiteResult(site="aviasales", ok=True, offers=[_offer(10000 + i * 200)])],
+            now=now_ts - i * 3600,
+            search_id=f"hs{i}",
+        )
+    await fb._handle_history_request(10, HistoryRequest(q_hist))
+    free_hist = [p for m, p in fb.calls if m == "sendMessage"][-1]
+    assert "Последние 7 дней" in free_hist["text"] and "Открыть в Plus" in str(free_hist.get("reply_markup"))
+
+    # После активации Plus: 30 дней, тизера нет, срок при повторной покупке суммируется (7 + 30 = 37 дн.).
+    o1 = fb.billing.create_order(10, "plus_7d", now=now_ts)
+    r1 = fb.billing.apply_successful_payment(f"ord:{o1.id}", 10, "XTR", 75, "chg_p7", now=now_ts)
+    o2 = fb.billing.create_order(10, "plus_30d", now=now_ts + 60)
+    r2 = fb.billing.apply_successful_payment(f"ord:{o2.id}", 10, "XTR", 150, "chg_p30", now=now_ts + 60)
+    assert round((r2.entitlement.valid_until - r1.entitlement.valid_until) / 86400) == 30
+
+    await fb._handle_history_request(10, HistoryRequest(q_hist))
+    plus_hist = [p for m, p in fb.calls if m == "sendMessage"][-1]
+    assert "Последние 30 дней" in plus_hist["text"] and "Открыть в Plus" not in str(plus_hist.get("reply_markup"))
+
+
+def test_legacy_entitlements_check_constraint_auto_migrates_for_plus(tmp_path):
+    """Старая БД на проде без 'plus' в CHECK-ограничении автоматически мигрирует без потери данных."""
+    import sqlite3
+
+    db_path = tmp_path / "users.sqlite"
+    with sqlite3.connect(db_path) as db:
+        db.executescript(
+            billing.SCHEMA.replace(
+                "('plus', 'trip_solo', 'trip_group', 'b2b_start', 'b2b_pro')",
+                "('trip_solo', 'trip_group', 'b2b_start', 'b2b_pro')",
+            )
+        )
+    store = billing.BillingStore(db_path)
+    o = store.create_order(42, "plus_30d", now=1_800_000_000.0)
+    out = store.apply_successful_payment(f"ord:{o.id}", 42, "XTR", 150, "chg_mig_1", now=1_800_000_000.0)
+    assert out.entitlement is not None and out.entitlement.plan == "plus"

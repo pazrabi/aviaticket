@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS entitlements (
     id                   INTEGER PRIMARY KEY AUTOINCREMENT,
     scope                TEXT NOT NULL CHECK (scope IN ('user', 'sub', 'chat')),
     scope_id             INTEGER NOT NULL,
-    plan                 TEXT NOT NULL CHECK (plan IN ('trip_solo', 'trip_group', 'b2b_start', 'b2b_pro')),
+    plan                 TEXT NOT NULL CHECK (plan IN ('plus', 'trip_solo', 'trip_group', 'b2b_start', 'b2b_pro')),
     payer_id             INTEGER NOT NULL,
     order_id             INTEGER REFERENCES payment_orders(id),
     locked_route_key     TEXT,
@@ -94,9 +94,15 @@ CREATE TABLE IF NOT EXISTS entitlements (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_entitlements_active_scope
     ON entitlements (scope, scope_id)
-    WHERE active = 1 AND plan IN ('trip_solo', 'trip_group', 'b2b_start', 'b2b_pro');
+    WHERE active = 1 AND plan IN ('plus', 'trip_solo', 'trip_group', 'b2b_start', 'b2b_pro');
 CREATE INDEX IF NOT EXISTS ix_entitlements_payer ON entitlements (payer_id, active);
 CREATE INDEX IF NOT EXISTS ix_entitlements_valid ON entitlements (active, valid_until);
+
+CREATE TABLE IF NOT EXISTS sub_alert_settings (
+    sub_id     INTEGER PRIMARY KEY,
+    min_pct    INTEGER NOT NULL DEFAULT 3,
+    updated_at REAL NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS daily_quotas (
     tg_id       INTEGER NOT NULL,
@@ -144,6 +150,57 @@ class SkuSpec:
 
 
 SKU_CATALOG: dict[str, SkuSpec] = {
+    "plus_7d": SkuSpec(
+        sku="plus_7d",
+        plan="plus",
+        stars=75,
+        title="Aviaticket Plus · 7 дней",
+        label="Plus на 7 дней",
+        description=(
+            "Доступ Plus на 7 дней без автопродления: до 50 поисков и 15 глубоких/сут, "
+            "до 5 отслеживаний и выбор рейса, проверки 30–60 мин, аналитика 30 дн. и прогноз «брать/ждать»."
+        ),
+        subscription_period=None,
+        max_days=7,
+        deep_credits=0,
+        trip_cap=5,
+        unique_route_cap=5,
+        chat_cap=3,
+    ),
+    "plus_30d": SkuSpec(
+        sku="plus_30d",
+        plan="plus",
+        stars=150,
+        title="Aviaticket Plus · 30 дней",
+        label="Plus на 30 дней",
+        description=(
+            "Доступ Plus на 30 дней без автопродления: до 50 поисков и 15 глубоких/сут, "
+            "до 5 отслеживаний и выбор рейса, проверки 30–60 мин, аналитика 30 дн. и прогноз «брать/ждать»."
+        ),
+        subscription_period=None,
+        max_days=30,
+        deep_credits=0,
+        trip_cap=5,
+        unique_route_cap=5,
+        chat_cap=3,
+    ),
+    "plus_90d": SkuSpec(
+        sku="plus_90d",
+        plan="plus",
+        stars=350,
+        title="Aviaticket Plus · 90 дней",
+        label="Plus на 90 дней",
+        description=(
+            "Доступ Plus на 90 дней без автопродления: до 50 поисков и 15 глубоких/сут, "
+            "до 5 отслеживаний и выбор рейса, проверки 30–60 мин, аналитика 30 дн. и прогноз «брать/ждать»."
+        ),
+        subscription_period=None,
+        max_days=90,
+        deep_credits=0,
+        trip_cap=5,
+        unique_route_cap=5,
+        chat_cap=3,
+    ),
     "trip_solo": SkuSpec(
         sku="trip_solo",
         plan="trip_solo",
@@ -264,6 +321,7 @@ SKU_CATALOG: dict[str, SkuSpec] = {
 PLAN_RANK = {
     "b2b_pro": 0,
     "b2b_start": 0,
+    "plus": 1,
     "trip_group": 1,
     "trip_solo": 1,
     "free": 2,
@@ -271,6 +329,7 @@ PLAN_RANK = {
 
 PLAN_TITLES = {
     "free": "Бесплатный",
+    "plus": "Aviaticket Plus",
     "trip_solo": "Trip Pass · Личный",
     "trip_group": "Trip Pass · Беседа",
     "b2b_start": "B2B Старт",
@@ -422,8 +481,9 @@ def tier_for_plan(plan: str, *, settings: Any = None, branding_text: str | None 
                   trip_cap: int | None = None, unique_route_cap: int | None = None,
                   chat_cap: int | None = None) -> EffectiveTier:
     free_subs = max(1, int(getattr(settings, "billing_free_subs", 1) or 1))
-    free_daily = max(0, int(getattr(settings, "billing_free_daily_searches", 15) or 0))
-    free_deep = max(0, int(getattr(settings, "billing_free_daily_deep", 1) or 0))
+    free_daily = max(0, int(getattr(settings, "billing_free_daily_searches", 5)))
+    free_deep = max(0, int(getattr(settings, "billing_free_daily_deep", 0)))
+    free_group = max(1, int(getattr(settings, "billing_free_group_trips", 1) or 1))
     if plan == "b2b_pro":
         return EffectiveTier(
             name="b2b_pro",
@@ -461,6 +521,25 @@ def tier_for_plan(plan: str, *, settings: Any = None, branding_text: str | None 
             trip_cap=10 if trip_cap is None else trip_cap,
             unique_route_cap=10 if unique_route_cap is None else unique_route_cap,
             chat_cap=1 if chat_cap is None else chat_cap,
+        )
+    if plan == "plus":
+        return EffectiveTier(
+            name="plus",
+            rank=1,
+            allow_flight_filter=True,
+            allow_full_history=True,
+            allow_price_changes_mode=True,
+            allow_buyer_reminders=False,
+            allow_anomaly_alerts=False,
+            daily_search_limit=50,
+            daily_deep_limit=15,
+            poll_intervals=STANDARD_POLL_INTERVALS,
+            branding_text=branding_text,
+            payer_id=payer_id,
+            valid_until=valid_until,
+            trip_cap=5 if trip_cap is None else trip_cap,
+            unique_route_cap=5 if unique_route_cap is None else unique_route_cap,
+            chat_cap=3 if chat_cap is None else chat_cap,
         )
     if plan == "trip_group":
         return EffectiveTier(
@@ -513,7 +592,7 @@ def tier_for_plan(plan: str, *, settings: Any = None, branding_text: str | None 
         poll_intervals=FREE_POLL_INTERVALS,
         trip_cap=free_subs,
         unique_route_cap=free_subs,
-        chat_cap=0,
+        chat_cap=free_group,
     )
 
 
@@ -529,6 +608,71 @@ class BillingStore:
                 db.execute("ALTER TABLE entitlements ADD COLUMN alert_min_pct INTEGER NOT NULL DEFAULT 3")
             if "last_buyer_reminder_at" not in cols:
                 db.execute("ALTER TABLE entitlements ADD COLUMN last_buyer_reminder_at REAL")
+            self._ensure_plus_plan_constraint(db)
+
+    @staticmethod
+    def _ensure_plus_plan_constraint(db: sqlite3.Connection) -> None:
+        """Безопасная миграция CHECK-ограничения entitlements на добавление тарифа 'plus'."""
+        row = db.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'entitlements'"
+        ).fetchone()
+        if row is None or "'plus'" in (row[0] or ""):
+            return
+        db.execute("ALTER TABLE entitlements RENAME TO _entitlements_old")
+        db.execute(
+            """CREATE TABLE entitlements (
+                id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+                scope                TEXT NOT NULL CHECK (scope IN ('user', 'sub', 'chat')),
+                scope_id             INTEGER NOT NULL,
+                plan                 TEXT NOT NULL CHECK (plan IN ('plus', 'trip_solo', 'trip_group', 'b2b_start', 'b2b_pro')),
+                payer_id             INTEGER NOT NULL,
+                order_id             INTEGER REFERENCES payment_orders(id),
+                locked_route_key     TEXT,
+                valid_from           REAL NOT NULL,
+                valid_until          REAL NOT NULL,
+                active               INTEGER NOT NULL DEFAULT 1,
+                trip_cap             INTEGER NOT NULL DEFAULT 1,
+                unique_route_cap     INTEGER NOT NULL DEFAULT 1,
+                chat_cap             INTEGER NOT NULL DEFAULT 0,
+                deep_credits         INTEGER NOT NULL DEFAULT 0,
+                branding_text        TEXT,
+                branding_logo_path   TEXT,
+                auto_renew_charge_id TEXT,
+                canceled_at          REAL,
+                first_ok_check_at    REAL,
+                refund_offered_at    REAL,
+                expiry_warned_at     REAL,
+                alert_min_pct        INTEGER NOT NULL DEFAULT 3,
+                last_buyer_reminder_at REAL,
+                created_at           REAL NOT NULL,
+                updated_at           REAL NOT NULL
+            )"""
+        )
+        db.execute(
+            """INSERT INTO entitlements (
+                   id, scope, scope_id, plan, payer_id, order_id, locked_route_key,
+                   valid_from, valid_until, active, trip_cap, unique_route_cap,
+                   chat_cap, deep_credits, branding_text, branding_logo_path,
+                   auto_renew_charge_id, canceled_at, first_ok_check_at,
+                   refund_offered_at, expiry_warned_at, alert_min_pct,
+                   last_buyer_reminder_at, created_at, updated_at
+               )
+               SELECT id, scope, scope_id, plan, payer_id, order_id, locked_route_key,
+                      valid_from, valid_until, active, trip_cap, unique_route_cap,
+                      chat_cap, deep_credits, branding_text, branding_logo_path,
+                      auto_renew_charge_id, canceled_at, first_ok_check_at,
+                      refund_offered_at, expiry_warned_at, alert_min_pct,
+                      last_buyer_reminder_at, created_at, updated_at
+               FROM _entitlements_old"""
+        )
+        db.execute("DROP TABLE _entitlements_old")
+        db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_entitlements_active_scope "
+            "ON entitlements (scope, scope_id) "
+            "WHERE active = 1 AND plan IN ('plus', 'trip_solo', 'trip_group', 'b2b_start', 'b2b_pro')"
+        )
+        db.execute("CREATE INDEX IF NOT EXISTS ix_entitlements_payer ON entitlements (payer_id, active)")
+        db.execute("CREATE INDEX IF NOT EXISTS ix_entitlements_valid ON entitlements (active, valid_until)")
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=10)
@@ -640,10 +784,17 @@ class BillingStore:
         with self._tx(write=False) as db:
             return self._active_ent_in(db, "sub", sub_id, ts)
 
+    def active_plus_for_user(self, tg_id: int, now: float | None = None) -> Entitlement | None:
+        ts = time.time() if now is None else float(now)
+        with self._tx(write=False) as db:
+            ent = self._active_ent_in(db, "user", tg_id, ts)
+            return ent if (ent is not None and ent.plan == "plus") else None
+
     def active_b2b_for_user(self, tg_id: int, now: float | None = None) -> Entitlement | None:
         ts = time.time() if now is None else float(now)
         with self._tx(write=False) as db:
-            return self._active_ent_in(db, "user", tg_id, ts)
+            ent = self._active_ent_in(db, "user", tg_id, ts)
+            return ent if (ent is not None and ent.plan in ("b2b_start", "b2b_pro")) else None
 
     def active_b2b_for_chat(self, chat_id: int, now: float | None = None) -> Entitlement | None:
         ts = time.time() if now is None else float(now)
@@ -721,6 +872,10 @@ class BillingStore:
                 expected = "trip_solo" if sku == "trip_solo_ext30" else "trip_group"
                 if ent is None or ent.plan != expected:
                     raise ValueError("Нет активного Trip Pass для продления.")
+            if sku in ("plus_7d", "plus_30d", "plus_90d"):
+                existing = self._active_ent_in(db, "user", tg_id, ts)
+                if existing is not None and existing.plan in ("b2b_start", "b2b_pro"):
+                    raise ValueError("У вас уже активен тариф B2B — все возможности Plus уже включены.")
             if sku in ("b2b_start", "b2b_pro"):
                 existing = self._active_ent_in(db, "user", tg_id, ts)
                 is_same_renewal = existing is not None and existing.plan == spec.plan
@@ -809,6 +964,10 @@ class BillingStore:
                 ent = self._active_ent_in(db, "sub", order.target_sub_id, ts)
                 if ent is None or ent.plan != "trip_solo":
                     return False, "Апгрейд уже выполнен или личный Trip Pass истёк — звёзды не списаны."
+            if order.sku in ("plus_7d", "plus_30d", "plus_90d"):
+                existing = self._active_ent_in(db, "user", tg_id, ts)
+                if existing is not None and existing.plan in ("b2b_start", "b2b_pro"):
+                    return False, "У вас уже активен тариф B2B — все возможности Plus уже включены."
             if order.sku in ("b2b_start", "b2b_pro"):
                 existing = self._active_ent_in(db, "user", tg_id, ts)
                 is_same = existing is not None and existing.plan == spec.plan
@@ -894,6 +1053,40 @@ class BillingStore:
                 (new_until, now, row["id"]),
             )
             ent_id = int(row["id"])
+        elif order.sku in ("plus_7d", "plus_30d", "plus_90d"):
+            existing = db.execute(
+                "SELECT * FROM entitlements WHERE scope = 'user' AND scope_id = ? AND active = 1",
+                (order.tg_id,),
+            ).fetchone()
+            if existing is not None and existing["plan"] == "plus":
+                base = max(float(existing["valid_until"]), now)
+                new_until = base + spec.max_days * DAY_SECONDS
+                db.execute(
+                    """UPDATE entitlements
+                       SET payer_id = ?, order_id = ?, valid_until = ?,
+                           trip_cap = ?, unique_route_cap = ?, chat_cap = ?,
+                           expiry_warned_at = NULL, updated_at = ?
+                       WHERE id = ?""",
+                    (order.tg_id, order.id, new_until,
+                     spec.trip_cap, spec.unique_route_cap, spec.chat_cap,
+                     now, existing["id"]),
+                )
+                ent_id = int(existing["id"])
+            else:
+                if existing is not None:
+                    db.execute("UPDATE entitlements SET active = 0, updated_at = ? WHERE id = ?", (now, existing["id"]))
+                new_until = now + spec.max_days * DAY_SECONDS
+                cur = db.execute(
+                    """INSERT INTO entitlements (
+                           scope, scope_id, plan, payer_id, order_id,
+                           valid_from, valid_until, active, trip_cap, unique_route_cap,
+                           chat_cap, deep_credits, created_at, updated_at
+                       ) VALUES ('user', ?, 'plus', ?, ?, ?, ?, 1, ?, ?, ?, 0, ?, ?)""",
+                    (order.tg_id, order.tg_id, order.id,
+                     now, new_until, spec.trip_cap, spec.unique_route_cap,
+                     spec.chat_cap, now, now),
+                )
+                ent_id = int(cur.lastrowid)
         elif order.sku in ("b2b_start", "b2b_pro"):
             existing = db.execute(
                 "SELECT * FROM entitlements WHERE scope = 'user' AND scope_id = ? AND active = 1",
@@ -1093,6 +1286,23 @@ class BillingStore:
                        WHERE scope = 'sub' AND scope_id = ? AND active = 1""",
                     (30 * DAY_SECONDS, ts, order.target_sub_id),
                 )
+            elif order.sku in ("plus_7d", "plus_30d", "plus_90d"):
+                spec = SKU_CATALOG.get(order.sku)
+                ent_row = db.execute(
+                    "SELECT * FROM entitlements WHERE scope = 'user' AND scope_id = ? AND plan = 'plus' AND active = 1",
+                    (order.tg_id,),
+                ).fetchone()
+                if ent_row is not None:
+                    cut = (spec.max_days if spec else 30) * DAY_SECONDS
+                    new_until = float(ent_row["valid_until"]) - cut
+                    if ent_row["order_id"] == order.id and new_until <= ts:
+                        db.execute("UPDATE entitlements SET active = 0, updated_at = ? WHERE id = ?", (ts, ent_row["id"]))
+                    elif new_until <= ts:
+                        db.execute("UPDATE entitlements SET active = 0, valid_until = ?, updated_at = ? WHERE id = ?",
+                                   (ts, ts, ent_row["id"]))
+                    else:
+                        db.execute("UPDATE entitlements SET valid_until = ?, updated_at = ? WHERE id = ?",
+                                   (new_until, ts, ent_row["id"]))
             elif order.sku in ("b2b_start", "b2b_pro"):
                 db.execute(
                     "UPDATE entitlements SET active = 0, updated_at = ? WHERE scope = 'user' AND scope_id = ? AND order_id = ?",
@@ -1121,9 +1331,11 @@ class BillingStore:
         days: int | None = None,
         now: float | None = None,
     ) -> Entitlement:
+        if sku == "plus":
+            sku = "plus_30d"
         spec = SKU_CATALOG.get(sku)
         if spec is None or sku in ("trip_upgrade", "trip_solo_ext30", "trip_group_ext30"):
-            raise ValueError("Для ручной выдачи доступны: trip_solo, trip_group, b2b_start, b2b_pro.")
+            raise ValueError("Для ручной выдачи доступны: plus (plus_7d/plus_30d/plus_90d), b2b_start, b2b_pro.")
         ts = time.time() if now is None else float(now)
         dur_days = days if (days is not None and days > 0) else spec.max_days
         valid_until = ts + dur_days * DAY_SECONDS
@@ -1225,7 +1437,7 @@ class BillingStore:
         ts = time.time() if now is None else float(now)
         with self._tx() as db:
             b2b = self._active_ent_in(db, "user", owner_id, ts)
-            if b2b is None:
+            if b2b is None or b2b.plan not in ("b2b_start", "b2b_pro"):
                 raise ValueError("Подпись бренда доступна на тарифах B2B.")
             db.execute(
                 "UPDATE entitlements SET branding_text = ?, updated_at = ? "
@@ -1239,7 +1451,7 @@ class BillingStore:
         ts = time.time() if now is None else float(now)
         with self._tx() as db:
             b2b = self._active_ent_in(db, "user", owner_id, ts)
-            if b2b is None:
+            if b2b is None or b2b.plan not in ("b2b_start", "b2b_pro"):
                 return None
             db.execute(
                 "UPDATE entitlements SET canceled_at = ?, updated_at = ? WHERE id = ?",
@@ -1304,10 +1516,19 @@ class BillingStore:
 
     def paid_personal_slots(self, tg_id: int, now: float | None = None) -> int:
         ts = time.time() if now is None else float(now)
+        admins = getattr(self.s, "tg_allowed_ids", set()) or set()
+        if int(tg_id) in admins:
+            return 10
         with self._tx(write=False) as db:
-            b2b = self._active_ent_in(db, "user", tg_id, ts)
-            if b2b is not None:
-                return 5 if b2b.plan == "b2b_start" else 10
+            user_ent = self._active_ent_in(db, "user", tg_id, ts)
+            if user_ent is not None:
+                if user_ent.plan == "b2b_pro":
+                    return 10
+                if user_ent.plan == "b2b_start":
+                    return 5
+                if user_ent.plan == "plus":
+                    free_subs = max(1, int(getattr(self.s, "billing_free_subs", 1) or 1))
+                    return max(0, user_ent.trip_cap - free_subs)
             row = db.execute(
                 "SELECT COUNT(*) FROM entitlements WHERE scope = 'sub' AND payer_id = ? "
                 "AND plan = 'trip_solo' AND active = 1 AND valid_until > ?",
@@ -1315,14 +1536,31 @@ class BillingStore:
             ).fetchone()
             return int(row[0]) if row else 0
 
-    def group_limit_for_chat(self, chat_id: int, active_sub_ids: list[int], now: float | None = None) -> int:
-        """Лимит активных поездок в беседе: free + оплаченные Trip Pass (до 4) либо B2B trip_cap."""
+    def group_limit_for_chat(
+        self,
+        chat_id: int,
+        active_sub_ids: list[int],
+        now: float | None = None,
+        *,
+        owner_id: int | None = None,
+    ) -> int:
+        """Лимит активных поездок в беседе: 1 на Free, до 3 с Plus, либо B2B trip_cap."""
         ts = time.time() if now is None else float(now)
         free_grp = max(1, int(getattr(self.s, "billing_free_group_trips", 1) or 1))
+        admins = getattr(self.s, "tg_allowed_ids", set()) or set()
         with self._tx(write=False) as db:
             chat_ent = self._active_ent_in(db, "chat", chat_id, ts)
             if chat_ent is not None:
                 return chat_ent.trip_cap
+            if owner_id is not None:
+                if int(owner_id) in admins:
+                    return 25
+                owner_ent = self._active_ent_in(db, "user", owner_id, ts)
+                if owner_ent is not None:
+                    if owner_ent.plan in ("b2b_start", "b2b_pro"):
+                        return owner_ent.trip_cap
+                    if owner_ent.plan == "plus":
+                        return max(free_grp, owner_ent.chat_cap)
             paid = 0
             if active_sub_ids:
                 placeholders = ",".join("?" for _ in active_sub_ids)
@@ -1413,22 +1651,46 @@ class BillingStore:
     def alert_min_pct_for_sub(self, sub_id: int, now: float | None = None) -> int:
         ts = time.time() if now is None else float(now)
         with self._tx(write=False) as db:
+            row = db.execute(
+                "SELECT min_pct FROM sub_alert_settings WHERE sub_id = ?",
+                (int(sub_id),),
+            ).fetchone()
+            if row is not None and int(row["min_pct"]) in (3, 5, 10):
+                return int(row["min_pct"])
             ent = self._active_ent_in(db, "sub", sub_id, ts)
             if ent is None or ent.alert_min_pct not in (3, 5, 10):
                 return 3
             return ent.alert_min_pct
 
-    def set_alert_min_pct(self, sub_id: int, pct: int, now: float | None = None) -> int:
+    def set_alert_min_pct(
+        self,
+        sub_id: int,
+        pct: int,
+        now: float | None = None,
+        *,
+        chat_id: int | None = None,
+        owner_id: int | None = None,
+    ) -> int:
         if pct not in (3, 5, 10):
             raise ValueError("Выберите порог: 3%, 5% или 10%.")
         ts = time.time() if now is None else float(now)
+        if chat_id is not None or owner_id is not None:
+            tier = self.effective_for_sub(sub_id, chat_id or 0, owner_id=owner_id, now=ts)
+            if not tier.allow_price_changes_mode:
+                raise ValueError("Настройка порога 3 / 5 / 10% доступна в Aviaticket Plus.")
         with self._tx() as db:
             ent = self._active_ent_in(db, "sub", sub_id, ts)
-            if ent is None:
-                raise ValueError("Настройка порога 3/5/10% доступна в Trip Pass · Беседа.")
+            if chat_id is None and owner_id is None and ent is None:
+                raise ValueError("Настройка порога 3 / 5 / 10% доступна в Aviaticket Plus.")
+            if ent is not None:
+                db.execute(
+                    "UPDATE entitlements SET alert_min_pct = ?, updated_at = ? WHERE id = ?",
+                    (int(pct), ts, ent.id),
+                )
             db.execute(
-                "UPDATE entitlements SET alert_min_pct = ?, updated_at = ? WHERE id = ?",
-                (int(pct), ts, ent.id),
+                "INSERT INTO sub_alert_settings (sub_id, min_pct, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(sub_id) DO UPDATE SET min_pct = excluded.min_pct, updated_at = excluded.updated_at",
+                (int(sub_id), int(pct), ts),
             )
             return int(pct)
 
@@ -1618,6 +1880,7 @@ class BillingStore:
                 "WHERE status = 'paid' AND paid_at > ?",
                 (ts - HOLD_SECONDS,),
             ).fetchone()[0])
+            plus_active = self._count_active_b2b_in(db, "plus", ts)
             b2bs_active = self._count_active_b2b_in(db, "b2b_start", ts)
             b2bp_active = self._count_active_b2b_in(db, "b2b_pro", ts)
             wl_cnt = int(db.execute("SELECT COUNT(*) FROM b2b_waitlist").fetchone()[0])
@@ -1631,6 +1894,9 @@ class BillingStore:
         ff_pct = (ff_count / sub_count * 100.0) if sub_count > 0 else 0.0
         gate_closed = (pro_cap > 0 and b2bp_active >= pro_cap) or load_pct >= stop_pct
 
+        plus_7_cnt, plus_7_stars = by_sku.get("plus_7d", (0, 0))
+        plus_30_cnt, plus_30_stars = by_sku.get("plus_30d", (0, 0))
+        plus_90_cnt, plus_90_stars = by_sku.get("plus_90d", (0, 0))
         solo_cnt, solo_stars = by_sku.get("trip_solo", (0, 0))
         grp_cnt, grp_stars = by_sku.get("trip_group", (0, 0))
         ext_cnt = sum(by_sku.get(k, (0, 0))[0] for k in ("trip_upgrade", "trip_solo_ext30", "trip_group_ext30"))
@@ -1641,6 +1907,10 @@ class BillingStore:
             "rev_7d": rev_7d, "usd_7d": round(rev_7d * star_usd, 2), "cnt_7d": cnt_7d,
             "rev_30d": rev_30d, "usd_30d": round(rev_30d * star_usd, 2), "cnt_30d": cnt_30d,
             "ref_30d": ref_30d, "ref_stars": ref_stars,
+            "plus_active": plus_active,
+            "plus_7_cnt": plus_7_cnt, "plus_7_stars": plus_7_stars,
+            "plus_30_cnt": plus_30_cnt, "plus_30_stars": plus_30_stars,
+            "plus_90_cnt": plus_90_cnt, "plus_90_stars": plus_90_stars,
             "solo_cnt": solo_cnt, "solo_stars": solo_stars,
             "grp_cnt": grp_cnt, "grp_stars": grp_stars,
             "ext_cnt": ext_cnt, "ext_stars": ext_stars,
@@ -1668,9 +1938,8 @@ def paysupport_text(user_id: int, support_contact: str = "") -> str:
         f"2. Напишите {contact} — укажите ваш Telegram ID (<code>{int(user_id)}</code>), "
         "ID оплаты и суть вопроса.\n\n"
         "<b>Коротко о возвратах:</b>\n"
-        "• Если в течение <b>24 часов</b> после оплаты Trip Pass бот не смог сделать ни одной успешной "
-        "проверки — возвращаем 100% звёзд кнопкой прямо в боте.\n"
-        "• Если проверки уже выполнялись — решение о возврате принимается вручную после разбора ситуации.\n"
+        "• <b>Aviaticket Plus</b> — разовый доступ на 7 / 30 / 90 дней без автосписаний.\n"
+        "• Если произошёл технический сбой или доступ не активировался — напишите в поддержку с ID оплаты, разберём вручную.\n"
         "• Подписку <b>B2B</b> можно отменить в любой момент в /b2b — следующее списание не произойдёт, "
         "доступ сохранится до конца оплаченного периода.\n\n"
         "Условия сервиса: /terms"
@@ -1691,24 +1960,17 @@ def terms_text() -> str:
         "Советы «брать или ждать» и графики — это справочная аналитика по прошлым наблюдениям, "
         "а не финансовая рекомендация.\n\n"
         "<b>3. Тарифы и оплата в Telegram Stars</b>\n"
-        "• <b>Trip Pass (личный / беседа)</b> — разовая оплата за расширенное отслеживание <b>одной</b> "
-        "поездки (маршрут, даты и число пассажиров фиксируются при покупке). Действует до даты вылета, "
-        "но не более 90 дней (доступно платное продление по 30 дней). Фильтры багажа, пересадок и времени "
-        "суток можно менять в рамках той же поездки.\n"
+        "• <b>Aviaticket Plus (7 / 30 / 90 дней)</b> — разовый платный доступ на выбранный срок без автопродления. "
+        "При повторной покупке срок суммируется. Открывает подбор без счётчика (до 50 поисков и 15 глубоких в день), "
+        "до 5 отслеживаний с выбором конкретного вылета и приоритетными проверками (30–60 мин), "
+        "полную аналитику за 30 дней с прогнозом «брать/ждать», а также до 3 поездок в беседе и выбор порога 3 / 5 / 10%.\n"
         "• <b>B2B Старт / Про</b> — подписка на 30 дней с автоматическим продлением через Telegram Stars "
-        "до отмены пользователем в /b2b. Действуют лимиты активных поездок, уникальных маршрутов и "
-        "подключённых бесед.\n\n"
-        "<b>4. Беседы и передача прав</b>\n"
-        "Оплаченный групповой Trip Pass закрепляется за поездкой, а не за конкретным участником. "
-        "Если оплативший покинул беседу, доступ сохраняется для остальных участников. При удалении бота "
-        "из беседы или удалении темы проверки останавливаются.\n\n"
-        "<b>5. Возвраты</b>\n"
-        "• Автоматический полный возврат доступен, если за первые 24 часа после оплаты Trip Pass не "
-        "удалось выполнить ни одной успешной проверки.\n"
-        "• В остальных случаях обращения по возвратам рассматриваются индивидуально через /paysupport.\n\n"
-        "<b>6. Изменения условий и лимитов</b>\n"
+        "до отмены пользователем в /b2b.\n\n"
+        "<b>4. Возвраты</b>\n"
+        "Обращения по возвратам рассматриваются индивидуально через /paysupport.\n\n"
+        "<b>5. Изменения условий и лимитов</b>\n"
         "Мы можем обновлять тарифы и технические ограничения для поддержания стабильности сервиса; "
-        "изменения не отменяют уже оплаченные Trip Pass и текущие оплаченные периоды B2B.\n\n"
+        "изменения не отменяют уже оплаченные периоды доступа.\n\n"
         "Поддержка оплат: /paysupport"
     )
 
@@ -1718,14 +1980,14 @@ def trip_paywall_text(active_route: str | None = None) -> str:
     if active_route:
         header += (
             f"Сейчас вы уже следите за <b>{escape(active_route)}</b>. "
-            "Можно отключить его или включить <b>Trip Pass</b> для новой поездки.\n\n"
+            "Можно отключить его или подключить <b>Aviaticket Plus</b> (до 5 маршрутов одновременно).\n\n"
         )
     return header + (
-        "<b>Trip Pass · Личный — 100 ⭐</b> <i>(разово, до вылета, макс. 90 дн.)</i>\n"
-        "• <b>Поиск:</b> <b>30</b> в сутки (вместо 15)\n"
-        "• <b>Глубокий поиск:</b> 1 в сутки + <b>5 доп.</b> (полный обход всех сайтов)\n"
-        "• <b>Отслеживание:</b> <b>+1 поездка</b> без отключения текущей; можно выбрать <b>один нужный вылет</b> "
-        "(например, только прямой в 09:00, а не любой билет на день); проверки в 2× чаще — <b>каждые 30–60 мин</b> в приоритете"
+        "<b>✨ Aviaticket Plus</b> — разово, без автосписаний:\n"
+        "• <b>7 дней — 75 ⭐</b> · <b>30 дней — 150 ⭐</b> · <b>90 дней — 350 ⭐</b>\n\n"
+        "• до <b>5 отслеживаний</b> сразу + выбор <b>одного нужного вылета</b>\n"
+        "• проверки в 2× чаще — <b>каждые 30–60 мин</b> в приоритете\n"
+        "• <b>глубокий поиск</b> по всем 7 сайтам + аналитика 30 дн. и прогноз <b>«брать / ждать»</b>"
     )
 
 
@@ -1733,25 +1995,41 @@ def flight_filter_paywall_text(route_label: str) -> str:
     return (
         f"<b>Отслеживание одного нужного вылета</b>\n{escape(route_label)}\n\n"
         "На бесплатном тарифе бот следит только за <b>самой дешёвой ценой на день</b> (любой рейс и время вылета).\n\n"
-        "Чтобы бот проверял цену именно <b>этого выбранного вылета</b> — подключите <b>Trip Pass</b> "
-        "(разово до вылета, макс. 90 дн., без автопродления).\n\n"
-        "• <b>Поиск:</b> 30 в сутки (вместо 15)\n"
-        "• <b>Глубокий поиск:</b> +5 доп. прогонов по всем сайтам\n"
-        "• <b>Отслеживание:</b> именно этот вылет, проверки в 2× чаще (каждые 30–60 мин)"
+        "В <b>Aviaticket Plus</b> можно закрепить именно этот вылет, следить за 5 маршрутами сразу, "
+        "получать проверки в 2× чаще (30–60 мин), глубокий поиск и прогноз «брать / ждать».\n\n"
+        "<i>Разовый доступ без автосписаний: 7 дней — 75 ⭐ · 30 дней — 150 ⭐.</i>"
+    )
+
+
+def deep_search_paywall_text() -> str:
+    return (
+        "<b>Глубокий поиск — полный обход всех 7 сайтов</b>\n\n"
+        "В обычном быстром поиске бот останавливается, как только цена стабилизировалась. "
+        "<b>Глубокий поиск</b> дожидается полной выдачи со всех продавцов и доступен в <b>Aviaticket Plus</b>.\n\n"
+        "Вместе с ним откроются:\n"
+        "• до <b>15 глубоких поисков</b> и до 50 обычных в день\n"
+        "• до <b>5 отслеживаний</b> + выбор конкретного рейса (проверки каждые 30–60 мин)\n"
+        "• история за <b>30 дней</b>, лучший сайт и прогноз <b>«брать или ждать»</b>"
+    )
+
+
+def history_teaser_text() -> str:
+    return (
+        "🔒 <i>На бесплатном тарифе показаны последние 7 дней.\n"
+        "В <b>Plus</b>: история за 30 дней, прогноз «брать или ждать» и сайт, где маршрут обычно дешевле.</i>"
     )
 
 
 def group_paywall_text(active_route: str, adults: int, *, include_b2b: bool = False) -> str:
-    per = max(1, (250 + max(1, adults) - 1) // max(1, adults))
     text = (
         "<b>В беседе уже идёт 1 бесплатное отслеживание</b>\n"
         f"Сейчас: <b>{escape(active_route)}</b>\n\n"
-        "Чтобы добавить ещё одну поездку для всей компании — включите <b>Trip Pass · Беседа</b>. "
-        "Оплачивает любой участник, доступно всем до вылета (макс. 90 дн.).\n\n"
-        f"<b>250 ⭐ за всю компанию</b> (~{per} ⭐ на человека, если вас {adults})."
+        "С <b>Aviaticket Plus</b> можно вести до <b>3 поездок</b> в беседе одновременно, "
+        "выбирать порог уведомлений <b>3 / 5 / 10%</b> и получать проверки в 2× чаще.\n\n"
+        "<i>Разовый доступ без автосписаний: 7 дней — 75 ⭐ · 30 дней — 150 ⭐.</i>"
     )
     if include_b2b:
-        text += "\n\nДля организаторов туров и каналов с несколькими чатами — тарифы <b>B2B</b> от 1 000 ⭐ / 30 дн."
+        text += "\n\nДля организаторов туров и каналов — тарифы <b>B2B</b> от 1 000 ⭐ / 30 дн."
     return text
 
 
@@ -1831,9 +2109,10 @@ def format_stars_admin(s: dict[str, Any]) -> str:
         f"• 30 дн.: <b>{s['rev_30d']} ⭐</b> (${s['usd_30d']:.2f}) · "
         f"возвратов: {s['ref_30d']} ({s['ref_stars']} ⭐)\n\n"
         "По тарифам (30 дн.):\n"
-        f"• Trip Pass личный: {s['solo_cnt']} ({s['solo_stars']} ⭐)\n"
-        f"• Trip Pass беседа: {s['grp_cnt']} ({s['grp_stars']} ⭐)\n"
-        f"• Апгрейды / продления: {s['ext_cnt']} ({s['ext_stars']} ⭐)\n"
+        f"• Plus активных: <b>{s.get('plus_active', 0)}</b>\n"
+        f"  — 7 дн.: {s.get('plus_7_cnt', 0)} ({s.get('plus_7_stars', 0)} ⭐)\n"
+        f"  — 30 дн.: {s.get('plus_30_cnt', 0)} ({s.get('plus_30_stars', 0)} ⭐)\n"
+        f"  — 90 дн.: {s.get('plus_90_cnt', 0)} ({s.get('plus_90_stars', 0)} ⭐)\n"
         f"• B2B Старт: {s['b2bs_active']} акт. ({s['b2bs_stars']} ⭐)\n"
         f"• B2B Про: {s['b2bp_active']} / {s['b2bp_cap']} акт. ({s['b2bp_stars']} ⭐)\n\n"
         "Баланс (оценка по $0.013/⭐):\n"
@@ -2156,7 +2435,17 @@ class BillingService:
         paid_order = outcome.order
         until = _fmt_date(ent.valid_until)
         short = _short_charge(paid_order.telegram_payment_charge_id)
-        if paid_order.sku in ("trip_solo", "trip_solo_ext30"):
+        if paid_order.sku in ("plus_7d", "plus_30d", "plus_90d"):
+            await self.bot.send(
+                uid,
+                f"✅ <b>Aviaticket Plus активирован до {until}!</b>\n\n"
+                "• <b>Поиск:</b> до 50 быстрых и 15 глубоких поисков в день\n"
+                "• <b>Отслеживания:</b> до 5 маршрутов, выбор одного нужного вылета, проверки каждые 30–60 мин\n"
+                "• <b>Аналитика:</b> история за 30 дней, лучший сайт и прогноз «брать или ждать»\n"
+                "• <b>В беседе:</b> до 3 поездок и выбор порога 3 / 5 / 10%\n\n"
+                f"ID оплаты (для /paysupport): <code>{escape(short)}</code>",
+            )
+        elif paid_order.sku in ("trip_solo", "trip_solo_ext30"):
             await self.bot.send(
                 uid,
                 f"✅ <b>Trip Pass активирован!</b>\nДействует до <b>{until}</b>\n\n"
@@ -2265,7 +2554,7 @@ class BillingService:
             if len(parts) < 3:
                 await self.bot.send(
                     chat_id,
-                    "Формат: <code>/grant &lt;tg_id&gt; &lt;trip_solo|trip_group|b2b_start|b2b_pro&gt; [days] [sub_id]</code>",
+                    "Формат: <code>/grant &lt;tg_id&gt; &lt;plus|plus_7d|plus_30d|plus_90d|b2b_start|b2b_pro&gt; [days]</code>",
                 )
                 return
             try:
@@ -2360,18 +2649,20 @@ class BillingService:
     async def _show_subscriptions_menu(self, chat_id: int, uid: int, *, edit_mid: int | None = None) -> None:
         now = time.time()
         b2b = self.store.active_b2b_for_user(uid, now)
-        trip_ents = self.store.active_sub_entitlements_for_payer(uid, now)
-        subs = getattr(self.bot, "subs", None)
-        today = self.bot.dialog.today() if getattr(self.bot, "dialog", None) is not None else date.today()
+        plus = self.store.active_plus_for_user(uid, now)
         is_admin = uid in (getattr(self.bot.s, "tg_allowed_ids", set()) or set())
 
         free_subs = max(1, int(getattr(self.bot.s, "billing_free_subs", 1) or 1))
         free_group = max(1, int(getattr(self.bot.s, "billing_free_group_trips", 1) or 1))
-        free_daily = int(getattr(self.bot.s, "billing_free_daily_searches", 15) or 15)
-        free_deep = int(getattr(self.bot.s, "billing_free_daily_deep", 1) or 1)
+        free_daily = int(getattr(self.bot.s, "billing_free_daily_searches", 5))
+        free_deep = int(getattr(self.bot.s, "billing_free_daily_deep", 0))
+        deep_free_line = (
+            f"{free_deep} в день <i>(полный обход всех 7 сайтов)</i>"
+            if free_deep > 0
+            else "недоступен <i>(полный обход всех 7 сайтов)</i>"
+        )
 
-        lines = ["<b>Подписки · Telegram Stars</b>", ""]
-        extendable: list[tuple[Entitlement, Any]] = []
+        lines = ["<b>Подписки · Aviaticket Plus</b>", ""]
 
         if b2b is not None:
             status = "отменено (доступ до конца срока)" if b2b.canceled_at else "активно"
@@ -2379,57 +2670,44 @@ class BillingService:
                 f"Ваш тариф: <b>{escape(PLAN_TITLES.get(b2b.plan, b2b.plan))}</b> "
                 f"({status}, до <b>{_fmt_date(b2b.valid_until)}</b>)"
             )
-        elif trip_ents:
-            lines.append("<b>Активные Trip Pass:</b>")
-            for ent in trip_ents:
-                sub = subs.get(ent.scope_id) if subs is not None else None
-                label = self._sub_route_label(sub) if sub is not None else f"Поездка #{ent.scope_id}"
-                credits = f" · глуб. поисков: {ent.deep_credits}" if ent.deep_credits > 0 else ""
-                lines.append(f"• {escape(label)} — до <b>{_fmt_date(ent.valid_until)}</b>{credits}")
-                if sub is not None and sub.active and sub.depart > today:
-                    if depart_end_ts(sub.depart) - ent.valid_until > DAY_SECONDS:
-                        extendable.append((ent, sub))
+        elif plus is not None:
+            lines.append(
+                f"Ваш тариф: <b>✨ Aviaticket Plus</b> · активен до <b>{_fmt_date(plus.valid_until)}</b>\n"
+                "<i>При продлении дни добавятся к текущему сроку.</i>"
+            )
 
         if is_admin:
             lines.append("<i>Админ-доступ активен (лимиты сняты). Витрина ниже работает для покупки и проверки.</i>")
 
-        if b2b is not None or trip_ents or is_admin:
+        if b2b is not None or plus is not None or is_admin:
             lines.append("")
 
-        free_tag = " <i>(ваш текущий тариф)</i>" if (b2b is None and not trip_ents) else ""
+        free_tag = " <i>(ваш текущий тариф)</i>" if (b2b is None and plus is None) else ""
         lines.extend([
             f"<b>Бесплатный</b>{free_tag}",
-            f"• <b>Поиск:</b> {free_daily} в сутки",
-            f"• <b>Глубокий поиск:</b> {free_deep} в сутки <i>(полный обход всех сайтов)</i>",
-            f"• <b>Отслеживание:</b> {free_subs} поездка — только самая дешёвая цена на день (любой вылет), проверка раз в 45–120 мин",
+            f"• <b>Поиск:</b> {free_daily} быстрых поисков в день",
+            f"• <b>Глубокий поиск:</b> {deep_free_line}",
+            f"• <b>Отслеживания:</b> {free_subs} маршрут — только самая дешёвая цена на день (любой вылет), проверка раз в 45–120 мин",
+            "• <b>Аналитика:</b> график за 7 дней без прогноза",
             f"• <b>В беседе:</b> {free_group} поездка, базовые уведомления",
             "",
-            "<b>Trip Pass · Личный — 100 ⭐</b>",
-            "<i>Разово на 1 поездку · до вылета (макс. 90 дн.)</i>",
-            f"• <b>Поиск:</b> <b>30</b> в сутки <i>(вместо {free_daily})</i>",
-            f"• <b>Глубокий поиск:</b> {free_deep} в сутки + <b>5 доп.</b>",
-            "• <b>Отслеживание:</b> <b>+1 поездка</b>; можно выбрать <b>один нужный вылет</b> (например, только прямой в 09:00, а не любой билет на день); проверки в 2× чаще — <b>каждые 30–60 мин</b> в приоритете",
-            "• <b>В беседе:</b> без изменений",
+            "<b>✨ Aviaticket Plus</b> <i>(разовый доступ, без автосписаний)</i>",
+            "• <b>Поиск:</b> без ограничений для подбора дат <i>(до 50 в день)</i>",
+            "• <b>Глубокий поиск:</b> до <b>15 в день</b> — полный обход всех 7 сайтов",
+            "• <b>Отслеживания:</b> до <b>5 маршрутов</b> сразу, выбор <b>одного нужного вылета</b> (а не любого на день), проверки в 2× чаще — <b>каждые 30–60 мин</b> в приоритете",
+            "• <b>Аналитика:</b> история за <b>30 дней</b>, прогноз <b>«брать сейчас или подождать»</b> и сайт, где маршрут обычно дешевле",
+            "• <b>В беседе:</b> до <b>3 поездок</b> и выбор порога <b>3 / 5 / 10%</b>",
             "",
-            "<b>Trip Pass · Беседа — 250 ⭐</b>",
-            "<i>Разово на 1 поездку · для всех участников до вылета (макс. 90 дн.)</i>",
-            "• <b>Поиск:</b> <b>30</b> в сутки для оплатившего",
-            "• <b>Глубокий поиск:</b> <b>+10 доп.</b> на поездку",
-            "• <b>Отслеживание:</b> проверки в 2× чаще — <b>каждые 30–60 мин</b> в приоритете; можно выбрать <b>один нужный вылет</b>",
-            "• <b>В беседе:</b> <b>+1 поездка</b> сверх бесплатной и выбор порога уведомлений (<b>3 / 5 / 10%</b>)",
+            "<i>Один вовремя купленный билет экономит 2 000–5 000 ₽ — Plus окупается с первого перелёта.</i>",
         ])
 
         rows: list[list[dict[str, str]]] = [
-            [_btn("🎫 Trip Pass · Личный — 100 ⭐", "pay:pick:solo", "success")],
-            [_btn("👥 Trip Pass · Беседа — 250 ⭐", "pay:pick:group", "primary")],
+            [_btn("🎫 Plus · 30 дней — 150 ⭐", "pay:buy:plus_30d", "success")],
+            [
+                _btn("🎫 7 дней — 75 ⭐", "pay:buy:plus_7d", "primary"),
+                _btn("🎫 90 дней — 350 ⭐", "pay:buy:plus_90d", "primary"),
+            ],
         ]
-        if extendable:
-            if len(extendable) == 1:
-                ent, sub = extendable[0]
-                ext_price = 100 if ent.plan == "trip_group" else 50
-                rows.append([_btn(f"🕒 Продлить Trip Pass · {ext_price} ⭐", f"pay:ext:{sub.id}")])
-            else:
-                rows.append([_btn("🕒 Продлить Trip Pass (+30 дн.)", "pay:pick:ext")])
         if self.store.b2b_enabled() or b2b is not None or is_admin:
             label = "🏢 Кабинет B2B" if b2b is not None else "🏢 B2B для туров и каналов"
             rows.append([_btn(label, "pay:b2b:info", "primary")])
@@ -2592,7 +2870,7 @@ class BillingService:
             await self.bot.send(
                 chat_id,
                 "Тарифы для организаторов туров и каналов сейчас в закрытом доступе.\n"
-                "Для личных поездок и бесед доступен <b>Trip Pass</b> (100 ⭐ / 250 ⭐).\n"
+                "Для личных поездок и бесед доступен <b>Aviaticket Plus</b> (от 75 ⭐).\n"
                 "Если нужен корпоративный доступ — напишите в /paysupport.",
             )
             return
@@ -2646,6 +2924,10 @@ class BillingService:
             if data == "pay:menu":
                 await _ack()
                 await self._show_subscriptions_menu(chat_id, uid, edit_mid=edit_mid)
+                return
+            if data == "pay:plus:grp":
+                await _ack()
+                await self._show_subscriptions_menu(chat_id, uid, edit_mid=None)
                 return
             if data == "pay:support":
                 await _ack()

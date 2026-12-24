@@ -90,6 +90,8 @@ class GroupDelivery:
             tier = billing.effective_for_sub(trip.sub.id, trip.sub.chat_id, owner_id=trip.owner_id)
             if tier.name in ("b2b_start", "b2b_pro"):
                 badge = f"🏷 {tier.branding_text}" if tier.branding_text else "🏷 B2B"
+            elif tier.name == "plus":
+                badge = "✨ Aviaticket Plus"
             elif tier.name == "trip_group":
                 badge = "✨ Про-режим · Trip Pass"
             else:
