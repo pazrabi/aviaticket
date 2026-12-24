@@ -521,7 +521,12 @@ async def test_admin_grant_and_revoke_by_id_username_and_admin_ui(tmp_path):
     await fb.handle({"chat": {"id": 999, "type": "private"}, "from": {"id": 999}, "text": "@future_vip"})
     assert 999 not in fb.billing_service._awaiting_grant
     target_msg = [p for m, p in fb.calls if m == "sendMessage" and p.get("chat_id") == 999][-1]
-    assert "adm:grant_do:90:@future_vip" in str(target_msg["reply_markup"])
+    kb_str = str(target_msg["reply_markup"])
+    assert "adm:grant_do:7:@future_vip" in kb_str
+    assert "adm:grant_do:30:@future_vip" in kb_str
+    assert "adm:grant_do:90:@future_vip" in kb_str
+    assert "adm:grant_do:0:@future_vip" in kb_str
+    assert "Навсегда" in kb_str
 
     await fb.handle_callback({
         "id": "ag2",
@@ -539,3 +544,19 @@ async def test_admin_grant_and_revoke_by_id_username_and_admin_ui(tmp_path):
         "data": "adm:revoke_do:@future_vip",
     })
     assert fb.billing.get_pending_grant("future_vip") is None
+
+    # 6. Выдача Plus навсегда кнопкой (adm:grant_do:0) → в подписке отображается ∞.
+    await fb.handle_callback({
+        "id": "ag4",
+        "from": {"id": 999},
+        "message": {"chat": {"id": 999, "type": "private"}, "message_id": 52},
+        "data": "adm:grant_do:0:222",
+    })
+    ent_inf = fb.billing.active_plus_for_user(222)
+    assert ent_inf is not None and billing.is_forever_ts(ent_inf.valid_until)
+    user_notifs = [p["text"] for m, p in fb.calls if m == "sendMessage" and p.get("chat_id") == 222]
+    assert any("до <b>∞</b>" in t for t in user_notifs)
+
+    await fb.handle({"chat": {"id": 222, "type": "private"}, "from": {"id": 222}, "text": "/subscriptions"})
+    sub_msgs = [p["text"] for m, p in fb.calls if m == "sendMessage" and p.get("chat_id") == 222]
+    assert any("до <b>∞</b>" in t for t in sub_msgs[-2:])

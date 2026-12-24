@@ -246,3 +246,49 @@ def test_stats_summary_hold_and_goals(tmp_path):
     assert billing.route_key("MOW", "AER", date.today() + timedelta(days=10), None, 2) == (
         f"MOW|AER|{(date.today() + timedelta(days=10)).isoformat()}||2|RUB"
     )
+
+
+def test_admin_has_no_limits(tmp_path):
+    store = billing.BillingStore(tmp_path / "b.sqlite", settings=_settings())
+    admin_id = 999
+    # Даже если админу вручную выдали Plus на 7 дней, его лимиты остаются безлимитными
+    store.grant_manual(admin_id, admin_id, "plus_30d", days=7)
+
+    tier_u = store.effective_for_user(admin_id)
+    assert tier_u.daily_search_limit == 0
+    assert tier_u.daily_deep_limit >= billing.ADMIN_UNLIMITED
+    assert tier_u.trip_cap >= billing.ADMIN_UNLIMITED
+    assert tier_u.unique_route_cap >= billing.ADMIN_UNLIMITED
+    assert tier_u.chat_cap >= billing.ADMIN_UNLIMITED
+    assert tier_u.allow_flight_filter and tier_u.allow_full_history
+
+    tier_s = store.effective_for_sub(1, admin_id, owner_id=admin_id)
+    assert tier_s.trip_cap >= billing.ADMIN_UNLIMITED
+    assert store.paid_personal_slots(admin_id) >= billing.ADMIN_UNLIMITED
+    assert store.group_limit_for_chat(-100500, [], owner_id=admin_id) >= billing.ADMIN_UNLIMITED
+    assert store.consume_deep_search(admin_id, 0) is True
+
+
+def test_forever_plus_grant_and_pending_claim_shows_infinity(tmp_path):
+    store = billing.BillingStore(tmp_path / "b.sqlite", settings=_settings())
+    now = time.time()
+
+    # 1. Прямая выдача Plus навсегда (days=0)
+    ent = store.grant_manual(999, 555, "plus_30d", days=0, now=now)
+    assert billing.is_forever_ts(ent.valid_until)
+    assert billing._fmt_date(ent.valid_until) == "∞"
+    assert billing._fmt_grant_days(0) == "∞ (навсегда)"
+
+    # Повторное продление на 30 дней не сбрасывает и не переполняет вечный срок
+    ent2 = store.grant_manual(999, 555, "plus_30d", days=30, now=now + 10)
+    assert billing.is_forever_ts(ent2.valid_until)
+    assert billing._fmt_date(ent2.valid_until) == "∞"
+
+    # 2. Отложенная выдача навсегда по @username -> после /start активируется до ∞
+    pend = store.save_pending_grant(999, "@vip_forever", sku="plus_30d", days=0, now=now)
+    assert pend["days"] == 0
+    claimed = store.claim_pending_grant(777, "vip_forever", now=now + 60)
+    assert claimed is not None
+    assert billing.is_forever_ts(claimed.valid_until)
+    assert billing._fmt_date(claimed.valid_until) == "∞"
+
