@@ -1,24 +1,32 @@
 """Модель прогнозирования: упадёт ли минимальная цена маршрута на 5% и больше до вылета."""
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import date, datetime, time as dt_time
+from dataclasses import dataclass, replace
+from datetime import date, datetime, time as dt_time, timezone
 import json
 import logging
+import os
 from pathlib import Path
 import pickle
+import sqlite3
 import statistics
+import tempfile
 import time
 from typing import Any
 
+from . import tp_recent
 from .history import PriceHistory, _normalize_date
 from .models import Query
+from .tp_research import ObservationArchive, read_features
 
 log = logging.getLogger(__name__)
 
 MIN_TRAIN_ROWS = 500
 MIN_TRAIN_ROUTES = 20
 MIN_TEST_ROWS = 100
+MIN_API_TRAIN = 50
+MIN_API_TEST = 30
+MIN_API_FLIGHTS = 10
 PRICE_DROP_THRESHOLD = 0.05  # 5% и более
 
 FEATURE_NAMES = [
@@ -60,21 +68,22 @@ class Observation:
         ret_str = self.return_date.isoformat() if self.return_date else ""
         return (self.origin, self.destination, self.depart.isoformat(), ret_str, self.adults)
 
+    @property
+    def as_of(self) -> datetime:
+        # route_daily использует местные календарные сутки процесса.
+        return datetime.combine(self.obs_date, dt_time.max).astimezone(timezone.utc)
+
+    @property
+    def query(self) -> Query:
+        return Query(self.origin, self.destination, self.depart, adults=self.adults, return_date=self.return_date)
+
 
 def _query_route_stats(history: PriceHistory | None, obs: Observation) -> dict | None:
     """Запрашивает срез статистики маршрута на момент замера obs без утечки будущего."""
     if history is None:
         return None
-    q = Query(
-        origin=obs.origin,
-        destination=obs.destination,
-        depart=obs.depart,
-        return_date=obs.return_date,
-        adults=obs.adults,
-    )
-    obs_ts = datetime.combine(obs.obs_date, dt_time(23, 59, 59)).timestamp()
     try:
-        return history.route_stats(q, now=obs_ts)
+        return history.route_stats(obs.query, now=obs.as_of.timestamp())
     except Exception:
         return None
 
@@ -221,8 +230,9 @@ def prepare_dataset(
                 drop_ratio = (p_obs - sub_min) / float(p_obs) if p_obs > 0 else 0.0
                 label = 1 if drop_ratio >= PRICE_DROP_THRESHOLD else 0
             else:
-                sub_min = p_obs
-                sub_last = p_obs
+                # Последний замер нужен для ответа на предыдущие. Его собственный исход неизвестен.
+                sub_min = None
+                sub_last = None
                 label = 0
 
             observations.append(
@@ -269,6 +279,51 @@ def split_train_val(
     train_obs = [obs for obs in observations if obs.flight_key in train_flights]
     val_obs = [obs for obs in observations if obs.flight_key in val_flights]
     return train_obs, val_obs
+
+
+def _forward_split(rows: list[Observation]) -> tuple[list[Observation], list[Observation]]:
+    """К началу проверки уже известны все исходы обучения, даже на длинных горизонтах."""
+    ordered = sorted(rows, key=lambda x: x.obs_date, reverse=True)
+    if not ordered:
+        return [], []
+    flights = set()
+    for i, row in enumerate(ordered, 1):
+        flights.add(row.flight_key)
+        if i >= MIN_TEST_ROWS and len(flights) >= MIN_API_FLIGHTS:
+            break
+    cutoff = row.obs_date
+    return ([o for o in rows if o.depart < cutoff], [o for o in rows if o.obs_date >= cutoff])
+
+
+def _latest_price(obs: Observation, stats: dict | None) -> Observation:
+    """В истории человек видит минимум последней проверки, а не минимум всего дня."""
+    price = (stats or {}).get("last_price")
+    if not price or price <= 0 or obs.subsequent_min is None:
+        return obs
+    return replace(obs, min_price=price, label=int((price - obs.subsequent_min) / price >= PRICE_DROP_THRESHOLD))
+
+
+def _price_features(obs: Observation, stats: dict | None) -> list[float]:
+    """Короткая история не даёт оценить сезонность. Используем динамику внутри маршрута."""
+    full = extract_features(obs, precomputed_stats=stats)
+    stats = stats or {}
+    low = stats.get("min")
+    volatility = stats.get("volatility_pct")
+    return [
+        full[0], *full[7:],  # срок до вылета, уровень, динамика, разброс, замеры, тип поездки
+        obs.min_price / low if low and low > 0 else float("nan"),
+        float(volatility) if volatility is not None else float("nan"),
+    ]
+
+
+def _api_features(db: sqlite3.Connection, q: Query, as_of: datetime, price: int) -> list[float] | None:
+    if price <= 0 or not tp_recent.supported(q):
+        return None
+    data = read_features(db, q, as_of)
+    if not data:
+        return None
+    return [data["tp_last_rub"] / price, data["tp_min_rub"] / price,
+            data["tp_age_seconds"] / 3600, float(data["tp_samples"])]
 
 
 def compute_metrics(
@@ -348,10 +403,64 @@ def is_model_better(
     return beats_b1 and beats_b2
 
 
+def _compare_api(
+    directory: Path, base: Any, train: list[Observation], test: list[Observation],
+    x_train: list[list[float]], x_test: list[list[float]], rules: list[int],
+) -> tuple[dict, Any]:
+    """Парное сравнение. Билет из кэша никогда не является ответом для обучения."""
+    summary = {"active": False, "status": "накопление", "train_rows": 0, "test_rows": 0}
+    if not (directory / ObservationArchive.FILENAME).is_file():
+        return summary, None
+    with ObservationArchive.reader(directory) as db:
+        def features(row: Observation):
+            return _api_features(db, row.query, row.as_of, row.min_price)
+
+        extra_train = [features(o) for o in train]
+        extra_test = [features(o) for o in test]
+    matched = [o for o, extra in zip(train, extra_train) if extra]
+    indices = [i for i, extra in enumerate(extra_test) if extra]
+    check = [test[i] for i in indices]
+    summary.update(train_rows=len(matched), test_rows=len(check),
+                   train_flights=len({o.flight_key for o in matched}),
+                   test_flights=len({o.flight_key for o in check}))
+    if (len(matched) < MIN_API_TRAIN or len(check) < MIN_API_TEST
+            or min(summary["train_flights"], summary["test_flights"]) < MIN_API_FLIGHTS
+            or len({o.label for o in matched}) < 2 or len({o.label for o in check}) < 2):
+        return summary, None
+
+    from sklearn.base import clone
+
+    # HistGradientBoosting различает отсутствующие данные и настоящие числовые значения.
+    candidate = clone(base)
+    candidate.fit([x + (f or [float("nan")] * 4) for x, f in zip(x_train, extra_train)],
+                  [o.label for o in train])
+    api_probs = candidate.predict_proba([x_test[i] + extra_test[i] for i in indices])[:, 1]
+    base_probs = base.predict_proba([x_test[i] for i in indices])[:, 1]
+
+    def score(probs):
+        metrics = compute_metrics(
+            [o.label for o in check], [int(p > 0.5) for p in probs], [o.min_price for o in check],
+            [o.subsequent_min for o in check], [o.subsequent_last for o in check],
+        )
+        metrics["brier"] = round(statistics.mean((float(p) - o.label) ** 2 for p, o in zip(probs, check)), 6)
+        return metrics
+
+    current, proposed = score(base_probs), score(api_probs)
+    rule_metrics, buy_metrics = score([rules[i] for i in indices]), score([0] * len(check))
+    accepted = (is_model_better(proposed, current, rule_metrics)
+                and is_model_better(proposed, current, buy_metrics)
+                and proposed["brier"] <= current["brier"])
+    summary.update(metrics={"base": current, "with_api": proposed, "rules": rule_metrics, "buy": buy_metrics},
+                   active=accepted, status="в прогнозе" if accepted else "нет улучшения")
+    return summary, candidate if accepted else None
+
+
 def train_and_eval(
     history: PriceHistory,
     forecast_dir: Path | str,
     today: date | None = None,
+    *,
+    use_tp: bool = False,
 ) -> dict[str, Any]:
     """Обучает модель HistGradientBoostingClassifier и сравнивает с базовыми стратегиями."""
     f_dir = Path(forecast_dir)
@@ -359,8 +468,19 @@ def train_and_eval(
     today_d = _normalize_date(today) or date.today()
 
     # 1. Собираем учебную выборку
-    observations = prepare_dataset(history, today=today_d)
-    train_obs, val_obs = split_train_val(observations)
+    raw = prepare_dataset(history, today=today_d)
+    observations = [o for o in raw if o.subsequent_min is not None and o.min_price > 0]
+    if use_tp:
+        # У route_daily нет валюты, поэтому исключаем неоднозначные ключи целиком.
+        with history._connect() as db:
+            incompatible = set(db.execute(
+                "SELECT DISTINCT origin, destination, depart, COALESCE(return_date, ''), adults "
+                "FROM price_history WHERE currency != 'RUB' OR site = 'aviasales_cache'"
+            ))
+        observations = [o for o in observations if o.adults == 1 and o.flight_key not in incompatible]
+        train_obs, val_obs = _forward_split(observations)
+    else:
+        train_obs, val_obs = split_train_val(observations)
 
     train_rows = len(train_obs)
     val_rows = len(val_obs)
@@ -368,6 +488,19 @@ def train_and_eval(
     val_routes = len({obs.flight_key for obs in val_obs})
     routes_count = len({(obs.origin, obs.destination) for obs in observations})
     departed_cnt = history.count_departed_flights(today_d)
+    report = {
+        "trained_at": datetime.now().isoformat(timespec="seconds"),
+        "samples_total": len(observations),
+        "unconfirmed": sum(o.subsequent_min is None for o in raw),
+        "train_rows": train_rows, "test_rows": val_rows,
+        "train_routes": train_routes, "test_routes": val_routes,
+        "routes_count": routes_count, "departed_flights_count": departed_cnt,
+        "metrics": None,
+    }
+    if use_tp:
+        report["api"] = {"active": False, "status": "накопление"}
+        report["test_from"] = min((o.obs_date.isoformat() for o in val_obs), default=None)
+        report["train_last_depart"] = max((o.depart.isoformat() for o in train_obs), default=None)
 
     # 2. Проверка порогов достаточности данных
     if train_rows < MIN_TRAIN_ROWS or train_routes < MIN_TRAIN_ROUTES or val_rows < MIN_TEST_ROWS:
@@ -379,18 +512,7 @@ def train_and_eval(
             verdict = f"рано: нужно ещё {MIN_TEST_ROWS - val_rows} ответов в проверке"
         else:
             verdict = "рано: недостаточно данных"
-        report = {
-            "trained_at": datetime.now().isoformat(timespec="seconds"),
-            "samples_total": len(observations),
-            "train_rows": train_rows,
-            "test_rows": val_rows,
-            "train_routes": train_routes,
-            "test_routes": val_routes,
-            "routes_count": routes_count,
-            "departed_flights_count": departed_cnt,
-            "verdict": verdict,
-            "metrics": None,
-        }
+        report["verdict"] = verdict
         _save_report(report, f_dir)
         _remove_model(f_dir)
         return report
@@ -399,43 +521,36 @@ def train_and_eval(
     try:
         from sklearn.ensemble import HistGradientBoostingClassifier
     except ImportError:
-        report = {
-            "trained_at": datetime.now().isoformat(timespec="seconds"),
-            "samples_total": len(observations),
-            "train_rows": train_rows,
-            "test_rows": val_rows,
-            "train_routes": train_routes,
-            "test_routes": val_routes,
-            "routes_count": routes_count,
-            "departed_flights_count": departed_cnt,
-            "verdict": "sklearn не установлен",
-            "metrics": None,
-        }
+        report["verdict"] = "sklearn не установлен"
         _save_report(report, f_dir)
         _remove_model(f_dir)
         return report
 
     # 4. Извлекаем признаки (предварительный расчёт stats без дублирования запросов)
     train_stats = [_query_route_stats(history, obs) for obs in train_obs]
-    X_train = [
-        extract_features(obs, history=history, precomputed_stats=st)
-        for obs, st in zip(train_obs, train_stats)
-    ]
+    if use_tp:
+        train_obs = [_latest_price(o, st) for o, st in zip(train_obs, train_stats)]
+    def vector(o, st):
+        return _price_features(o, st) if use_tp else extract_features(o, precomputed_stats=st)
+
+    X_train = [vector(obs, st) for obs, st in zip(train_obs, train_stats)]
     y_train = [obs.label for obs in train_obs]
 
     val_stats = [_query_route_stats(history, obs) for obs in val_obs]
-    X_val = [
-        extract_features(obs, history=history, precomputed_stats=st)
-        for obs, st in zip(val_obs, val_stats)
-    ]
+    if use_tp:
+        val_obs = [_latest_price(o, st) for o, st in zip(val_obs, val_stats)]
+    X_val = [vector(obs, st) for obs, st in zip(val_obs, val_stats)]
     y_val = [obs.label for obs in val_obs]
 
     # 5. Обучаем HistGradientBoostingClassifier
-    model = HistGradientBoostingClassifier(
-        random_state=42,
-        max_iter=100,
-        min_samples_leaf=10,
-    )
+    if use_tp:
+        # У одного вылета много зависимых точек. Ограничиваем сложность обоих вариантов одинаково.
+        model = HistGradientBoostingClassifier(
+            random_state=42, max_leaf_nodes=5, min_samples_leaf=25, max_iter=45,
+            learning_rate=0.07, l2_regularization=3.0, early_stopping=False,
+        )
+    else:
+        model = HistGradientBoostingClassifier(random_state=42, max_iter=100, min_samples_leaf=10)
     model.fit(X_train, y_train)
 
     # Предсказания модели
@@ -467,31 +582,30 @@ def train_and_eval(
     m_b1 = compute_metrics(y_val, y_pred_b1, obs_prices, sub_min_prices, sub_last_prices)
     m_b2 = compute_metrics(y_val, y_pred_b2, obs_prices, sub_min_prices, sub_last_prices)
 
-    better = is_model_better(m_model, m_b1, m_b2)
+    better = (len(set(y_train)) == 2 and len(set(y_val)) == 2 and is_model_better(m_model, m_b1, m_b2))
     verdict = "лучше правил" if better else "не лучше правил"
 
-    report = {
-        "trained_at": datetime.now().isoformat(timespec="seconds"),
-        "samples_total": len(observations),
-        "train_rows": train_rows,
-        "test_rows": val_rows,
-        "train_routes": train_routes,
-        "test_routes": val_routes,
-        "routes_count": routes_count,
-        "departed_flights_count": departed_cnt,
-        "verdict": verdict,
-        "metrics": {
-            "model": m_model,
-            "baseline_always_buy": m_b1,
-            "baseline_rules": m_b2,
-        },
-    }
+    report.update(verdict=verdict, metrics={
+        "model": m_model, "baseline_always_buy": m_b1, "baseline_rules": m_b2,
+    })
+    if use_tp:
+        candidate = None
+        try:
+            api, candidate = _compare_api(f_dir, model, train_obs, val_obs, X_train, X_val, y_pred_b2)
+            report["api"] = api
+        except Exception:
+            log.exception("не удалось оценить признаки API")
+            report["api"] = {"active": False, "status": "ошибка оценки"}
+        leads = [(row.depart - row.obs_date).days for row in train_obs]
+        report["lead_days"] = [min(leads), max(leads)]
+        model = {"base": model if better else None, "tp": candidate, "features": "prices_v1",
+                 "lead_days": report["lead_days"]}
 
-    _save_report(report, f_dir)
-    if better:
+    if better or report.get("api", {}).get("active"):
         _save_model(model, f_dir)
     else:
         _remove_model(f_dir)
+    _save_report(report, f_dir)
 
     return report
 
@@ -502,8 +616,10 @@ def predict_drop_prob(
     stats: dict | None = None,
     forecast_dir: Path | str | None = None,
     now: float | None = None,
+    *,
+    use_tp: bool = False,
 ) -> float | None:
-    """Возвращает вероятность падения цены (0.0..1.0), только если модель есть и verdict «лучше правил»."""
+    """Вероятность падения цены по прошедшему проверку варианту, иначе None."""
     now_ts = time.time() if now is None else float(now)
     obs_d = datetime.fromtimestamp(now_ts).date()
     dep_d = _normalize_date(q.depart)
@@ -514,7 +630,11 @@ def predict_drop_prob(
         return None
     f_dir = Path(forecast_dir)
     rep = load_report(f_dir)
-    if not rep or rep.get("verdict") not in ("лучше правил", "модель лучше"):
+    if not rep:
+        return None
+    base_ok = rep.get("verdict") in ("лучше правил", "модель лучше")
+    api_ok = use_tp and (rep.get("api") or {}).get("active")
+    if not base_ok and not api_ok:
         return None
 
     model_path = f_dir / "model.pkl"
@@ -559,7 +679,27 @@ def predict_drop_prob(
         samples=samples,
     )
 
-    feat = extract_features(dummy_obs, history=history, precomputed_stats=stats)
+    if isinstance(model, dict):
+        if model.get("features") != "prices_v1" or not tp_recent.supported(q) or not min_p:
+            return None
+        low, high = model["lead_days"]
+        if not low <= (dep_d - obs_d).days <= high:
+            return None
+        feat = _price_features(dummy_obs, stats)
+        base = model["base"]
+        if api_ok and model.get("tp") is not None:
+            try:
+                with ObservationArchive.reader(f_dir) as db:
+                    extra = _api_features(db, q, datetime.fromtimestamp(now_ts, timezone.utc), int(min_p))
+                if extra:
+                    return float(model["tp"].predict_proba([feat + extra])[0][1])
+            except (sqlite3.Error, OSError, KeyError, ValueError, TypeError, RuntimeError, IndexError):
+                log.warning("Признаки API недоступны, использую обычный прогноз")
+        model = base
+    else:
+        feat = extract_features(dummy_obs, history=history, precomputed_stats=stats)
+    if not base_ok or model is None:
+        return None
     try:
         probs = model.predict_proba([feat])
         return float(probs[0][1])
@@ -582,22 +722,25 @@ def load_report(forecast_dir: Path | str | None) -> dict[str, Any] | None:
         return None
 
 
-def _save_report(report: dict[str, Any], forecast_dir: Path) -> None:
-    p = forecast_dir / "report.json"
+def _atomic_write(path: Path, data: bytes) -> None:
+    # Обучение и открытие истории выполняются в разных потоках.
+    tmp = None
     try:
-        with open(p, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2, ensure_ascii=False)
-    except Exception:
-        log.exception("ошибка сохранения отчёта прогноза")
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+            tmp = Path(f.name)
+            f.write(data)
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def _save_report(report: dict[str, Any], forecast_dir: Path) -> None:
+    _atomic_write(forecast_dir / "report.json", json.dumps(report, indent=2, ensure_ascii=False).encode())
 
 
 def _save_model(model: Any, forecast_dir: Path) -> None:
-    p = forecast_dir / "model.pkl"
-    try:
-        with open(p, "wb") as f:
-            pickle.dump(model, f)
-    except Exception:
-        log.exception("ошибка сохранения модели прогноза")
+    _atomic_write(forecast_dir / "model.pkl", pickle.dumps(model))
 
 
 def _remove_model(forecast_dir: Path) -> None:
