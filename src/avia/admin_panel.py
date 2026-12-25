@@ -905,6 +905,25 @@ def format_forecast_block(fc: dict[str, Any] | None) -> list[str]:
                 lines.append(f"• Brier {m['brier']:.3f} · Log loss {m['log_loss']:.3f}")
             if fc.get("threshold") is not None:
                 lines.append(f"• Порог для решения «ждать» — {fc['threshold']:.1%}")
+        bw = metrics.get("baseline_always_wait")
+        if bw:
+            lines.append(
+                f"• «Всегда ждать»: точность {round(bw.get('accuracy', 0.0) * 100)}% · риск {bw.get('risk_pct', 0.0):.1f}%"
+            )
+        diag = fc.get("diagnostics")
+        if isinstance(diag, dict) and diag.get("unique_flights") is not None:
+            parts = [
+                f"вылетов {diag['unique_flights']}",
+                f"топ-1 {diag.get('top_flight_share', 0.0):.0%}",
+                f"брать/ждать {diag.get('buy_count', 0)}/{diag.get('wait_count', 0)}",
+            ]
+            if diag.get("prior_brier") is not None:
+                parts.append(f"Brier-конст. {diag['prior_brier']:.3f}")
+            if diag.get("mean_savings_rub") is not None:
+                parts.append(f"экономия {diag['mean_savings_rub']:.0f} ₽/пакс")
+            lines.append("• Диагностика: " + " · ".join(parts))
+            if diag.get("constant_strategy"):
+                lines.append(f"• ⚠️ Константная стратегия: {escape(str(diag['constant_strategy']))}")
         if b1 and b2:
             acc1 = round(b1.get("accuracy", 0.0) * 100)
             miss1 = b1.get("missed_opportunity_pct", 0.0)

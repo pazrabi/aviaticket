@@ -471,6 +471,95 @@ def prepare_daily_panel(rows: Sequence[Observation], *, mode: str = "first") -> 
     return dedupe_daily(list(rows), mode=mode)
 
 
+def _estimate_best_iter_hgb(estimator_cls, kwargs: dict[str, Any], X_tr, y_tr, w_tr, X_val, y_val, w_val) -> int:
+    """Оценивает оптимальное число деревьев по val-окну с безопасным зажимом [15, 120]."""
+    import numpy as np
+
+    if X_val is None or len(y_val) < 10:
+        return choose_boosting_iterations([], default_iter=35)
+    try:
+        trial = estimator_cls(
+            **kwargs, max_iter=120, early_stopping=True, n_iter_no_change=12, tol=1e-6,
+        )
+        trial.fit(X_tr, y_tr, sample_weight=w_tr, X_val=X_val, y_val=y_val, sample_weight_val=w_val)
+        scores = getattr(trial, "validation_score_", None)
+        if scores is not None and len(scores) > 1:
+            best = int(np.argmax(scores[1:])) + 1
+            return choose_boosting_iterations([best], min_iter=15, max_iter=120)
+    except TypeError:
+        pass
+    return choose_boosting_iterations([], default_iter=35)
+
+
+def train_v2_variant_a(
+    train_rows: Sequence[Observation],
+    *,
+    penalty: float = 2.0,
+    shrinkage: float = 0.5,
+) -> dict[str, Any]:
+    """Обучает Вариант А v2: P(drop>=5%) + EB-приоры + monotonic + PriorShiftCalibrator."""
+    import numpy as np
+    from sklearn.ensemble import HistGradientBoostingClassifier
+
+    panel = prepare_daily_panel(train_rows, mode="first")
+    tr, cal, th = split_train_cal_thresh(panel)
+    if len(tr) < 50 or len({o.label for o in tr}) < 2:
+        raise ValueError("Недостаточно данных обоих классов после 3-слойного разделения")
+
+    y_tr = np.asarray([int(o.label) for o in tr], dtype=int)
+    encoder = EmpiricalBayesRouteEncoder(smoothing=10.0).fit(tr, y_tr.tolist())
+    X_tr = np.asarray([extract_features_v2(o, route_encoder=encoder) for o in tr], dtype=float)
+    w_tr = np.asarray(flight_weights(tr), dtype=float)
+
+    kwargs = {
+        "random_state": 42,
+        "max_depth": 3,
+        "max_leaf_nodes": 8,
+        "min_samples_leaf": 10,
+        "learning_rate": 0.05,
+        "l2_regularization": 10.0,
+        "monotonic_cst": list(MONOTONIC_DROP_CONSTRAINTS_V2),
+    }
+    X_cal = y_cal = w_cal = None
+    if cal and len({o.label for o in cal}) == 2:
+        X_cal = np.asarray([extract_features_v2(o, route_encoder=encoder) for o in cal], dtype=float)
+        y_cal = np.asarray([int(o.label) for o in cal], dtype=int)
+        w_cal = np.asarray(flight_weights(cal), dtype=float)
+
+    n_iter = _estimate_best_iter_hgb(HistGradientBoostingClassifier, kwargs, X_tr, y_tr, w_tr, X_cal, y_cal, w_cal)
+    model = HistGradientBoostingClassifier(**kwargs, max_iter=n_iter, early_stopping=False)
+    model.fit(X_tr, y_tr, sample_weight=w_tr)
+
+    calibrator = PriorShiftCalibrator(shrinkage=shrinkage)
+    if X_cal is not None:
+        raw_cal = model.predict_proba(X_cal)[:, 1].tolist()
+        calibrator.fit(raw_cal, y_cal.tolist(), w_cal.tolist())
+
+    threshold = 0.5
+    thresh_rows = th if th else cal
+    if thresh_rows:
+        X_th = np.asarray([extract_features_v2(o, route_encoder=encoder) for o in thresh_rows], dtype=float)
+        probs_th = calibrator.transform(model.predict_proba(X_th)[:, 1].tolist())
+        costs = [regret_costs(o, penalty=penalty) for o in thresh_rows]
+        w_th = flight_weights(thresh_rows)
+        best = (float("inf"), -0.5)
+        for step in range(10, 96, 5):
+            t = step / 100.0
+            risk = sum(wi * (wait if p >= t else buy) for p, (buy, wait), wi in zip(probs_th, costs, w_th)) / sum(w_th)
+            if (risk, -t) < best:
+                best = (risk, -t)
+                threshold = t
+
+    return {
+        "model": model,
+        "route_encoder": encoder,
+        "calibrator": calibrator,
+        "threshold": threshold,
+        "n_iter": n_iter,
+        "penalty": penalty,
+    }
+
+
 def train_v2_variant_b(
     train_rows: Sequence[Observation],
     *,
@@ -496,6 +585,7 @@ def train_v2_variant_b(
     X_tr = np.asarray([extract_features_v2(o, route_encoder=encoder) for o in tr], dtype=float)
     w_tr = np.asarray(flight_weights(tr), dtype=float)
 
+    n_iter = None
     if kind == "linear":
         model = Pipeline([
             ("imputer", SimpleImputer(strategy="median", add_indicator=True)),
@@ -504,16 +594,25 @@ def train_v2_variant_b(
         ])
         model.fit(X_tr, np.asarray(y_tr, dtype=float), reg__sample_weight=w_tr)
     else:
-        n_iter = choose_boosting_iterations([], default_iter=35)
-        model = HistGradientBoostingRegressor(
-            random_state=42,
-            max_depth=3,
-            max_leaf_nodes=8,
-            min_samples_leaf=10,
-            max_iter=n_iter,
-            learning_rate=0.05,
-            l2_regularization=10.0,
+        kwargs = {
+            "random_state": 42,
+            "max_depth": 3,
+            "max_leaf_nodes": 8,
+            "min_samples_leaf": 10,
+            "learning_rate": 0.05,
+            "l2_regularization": 10.0,
+            # Знак монотонности для regret_delta = wait - buy противоположен P(drop).
+            "monotonic_cst": [-c for c in MONOTONIC_DROP_CONSTRAINTS_V2],
+        }
+        X_cal = y_cal = w_cal = None
+        if cal:
+            X_cal = np.asarray([extract_features_v2(o, route_encoder=encoder) for o in cal], dtype=float)
+            y_cal = np.asarray([regret_delta(o, penalty=penalty) for o in cal], dtype=float)
+            w_cal = np.asarray(flight_weights(cal), dtype=float)
+        n_iter = _estimate_best_iter_hgb(
+            HistGradientBoostingRegressor, kwargs, X_tr, np.asarray(y_tr, dtype=float), w_tr, X_cal, y_cal, w_cal,
         )
+        model = HistGradientBoostingRegressor(**kwargs, max_iter=n_iter, early_stopping=False)
         model.fit(X_tr, np.asarray(y_tr, dtype=float), sample_weight=w_tr)
 
     thresh_rows = th if th else cal
@@ -524,4 +623,4 @@ def train_v2_variant_b(
     else:
         policy = RegretDecisionPolicy()
 
-    return {"model": model, "route_encoder": encoder, "policy": policy, "penalty": penalty, "kind": kind}
+    return {"model": model, "route_encoder": encoder, "policy": policy, "penalty": penalty, "kind": kind, "n_iter": n_iter}

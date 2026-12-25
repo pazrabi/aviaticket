@@ -122,6 +122,33 @@ def test_build_forecast_section():
     assert "рано: нужно ещё 500 ответов" in txt
 
 
+def test_format_forecast_block_shows_always_wait_and_diagnostics():
+    fc = {
+        "trained_at": "2026-12-25T12:00:00",
+        "train_rows": 1000,
+        "test_rows": 493,
+        "verdict": "не лучше правил",
+        "metrics": {
+            "model": {"accuracy": 0.54, "precision": 0.54, "recall": 1.0, "missed_opportunity_pct": 6.0},
+            "baseline_always_wait": {"accuracy": 0.54, "risk_pct": 13.9},
+        },
+        "diagnostics": {
+            "unique_flights": 59,
+            "top_flight_share": 0.41,
+            "buy_count": 0,
+            "wait_count": 493,
+            "prior_brier": 0.270,
+            "mean_savings_rub": 260.0,
+            "constant_strategy": "always_wait",
+        },
+    }
+    text = "\n".join(admin_panel.format_forecast_block(fc))
+    assert "Всегда ждать" in text
+    assert "вылетов 59" in text
+    assert "Brier-конст. 0.270" in text
+    assert "Константная стратегия: always_wait" in text
+
+
 def test_build_forecast_section_uninitialized_fallback():
     """Раздел прогноза до первого обучения показывает информативный вердикт «рано» и вылетевшие рейсы."""
     ctx = {
