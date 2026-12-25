@@ -76,7 +76,11 @@ def test_extract_features_v2_uses_native_nan_and_eb_priors():
     enc = EmpiricalBayesRouteEncoder(smoothing=2.0).fit(train, [o.label for o in train])
     assert enc.transform_one(train[0]) > enc.transform_one(train[2])
 
-    obs = _obs(date(2026, 12, 10), 10000, dest="KZN", cheapest_transfers=0, second_price=11000, carrier_count=3)
+    obs = _obs(
+        date(2026, 12, 10), 10000, dest="KZN",
+        cheapest_transfers=0, second_price=11000, carrier_count=3,
+        cheapest_airline="DP", site_min_prices={"a": 10000, "b": 11500, "c": 12500},
+    )
     vec = dict(zip(FEATURE_NAMES_V2, extract_features_v2(obs, route_encoder=enc), strict=True))
     assert math.isnan(vec["trend_3d"])
     assert math.isnan(vec["trend_7d"])
@@ -85,6 +89,8 @@ def test_extract_features_v2_uses_native_nan_and_eb_priors():
     assert vec["second_gap_pct"] == pytest.approx(10.0)
     assert vec["cheapest_is_direct"] == 1.0
     assert vec["carrier_count"] == 3.0
+    assert vec["cross_site_outlier_pct"] == pytest.approx(20.0)
+    assert vec["is_lcc"] == 1.0
     assert 0.0 < vec["route_eb_prior"] < 1.0
 
 

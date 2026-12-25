@@ -6,7 +6,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 from .config import Settings
@@ -15,6 +15,35 @@ from .models import Query
 from .offers import assign_ids
 
 log = logging.getLogger("avia.bg_collector")
+
+
+def collector_kpi(history: PriceHistory, *, days: int = 7, today: date | None = None) -> dict[str, float | int]:
+    """KPI эффективности фонового сбора: уникальных вылет-дней на 100 попыток."""
+    end_day = today or date.today()
+    start_day = end_day - timedelta(days=max(1, days) - 1)
+    attempts = 0
+    flight_days = 0
+    with history._connect() as db:
+        row = db.execute(
+            "SELECT COALESCE(SUM(attempts), 0) FROM bg_collect_daily WHERE day >= ? AND day <= ?",
+            (start_day.isoformat(), end_day.isoformat()),
+        ).fetchone()
+        attempts = int(row[0]) if row else 0
+        row_fd = db.execute(
+            "SELECT COUNT(*) FROM ("
+            "  SELECT DISTINCT origin, destination, depart, return_date, adults, day "
+            "  FROM forecast_searches WHERE day >= ? AND day <= ? AND currency = 'RUB'"
+            ")",
+            (start_day.isoformat(), end_day.isoformat()),
+        ).fetchone()
+        flight_days = int(row_fd[0]) if row_fd else 0
+    per_100 = round(100.0 * flight_days / attempts, 2) if attempts > 0 else 0.0
+    return {
+        "days": max(1, days),
+        "attempts": attempts,
+        "flight_days": flight_days,
+        "flight_days_per_100_attempts": per_100,
+    }
 
 
 class BackgroundCollector:

@@ -2,7 +2,7 @@
 
 Исправляет ключевые дефекты v1:
 - Нормировка весов к числу уникальных вылетов N_flights (вместо len(rows)).
-- Компактный вектор из 31 доменного признака с нативным NaN вместо сентинела -1.0.
+- Компактный вектор из 33 доменных признаков с нативным NaN вместо сентинела -1.0.
 - Empirical Bayes кодирование маршрута вместо 96 airport OneHot-колонок.
 - Единая сложность деревьев (clipped median по фолдам) без коллапса в 5 деревьев.
 - 3-слойное разделение train / calibration / threshold по времени и вылетам.
@@ -56,14 +56,20 @@ FEATURE_NAMES_V2: tuple[str, ...] = (
     "third_gap_pct",
     "p50_gap_pct",
     "direct_gap_pct",
-    # Качество предложения (4)
+    # Качество предложения (6)
     "offer_count",
     "carrier_count",
     "cheapest_is_direct",
     "cheapest_depart_hour",
+    "cross_site_outlier_pct",
+    "is_lcc",
     # Сглаженный априор маршрута (1)
     "route_eb_prior",
 )
+
+LCC_CARRIERS: frozenset[str] = frozenset({
+    "DP", "5N", "W6", "W4", "W9", "PC", "VF", "FR", "U2", "G9", "FZ", "ПОБЕДА", "SMARTAVIA",
+})
 
 # Направления монотонности для бустинга (1: рост -> выше шанс скидки/ниже риск покупки,
 # -1: рост -> ниже шанс скидки, 0: свободно). Используется при обучении sklearn HGB.
@@ -99,6 +105,27 @@ def _opt_float(val: Any) -> float:
         return NAN
     f = float(val)
     return f if math.isfinite(f) else NAN
+
+
+def _cross_site_outlier_pct(obs: Observation) -> float:
+    """Разрыв (%) между самым дешёвым сайтом и медианой остальных сайтов."""
+    if not obs.site_min_prices or len(obs.site_min_prices) < 2:
+        return NAN
+    prices = sorted(int(v) for v in obs.site_min_prices.values() if v and v > 0)
+    if len(prices) < 2:
+        return NAN
+    best = prices[0]
+    rest = prices[1:]
+    mid = len(rest) // 2
+    med = rest[mid] if len(rest) % 2 == 1 else (rest[mid - 1] + rest[mid]) / 2.0
+    return 100.0 * (med - best) / best
+
+
+def _is_lcc_flag(airline: str | None) -> float:
+    if not airline:
+        return NAN
+    code = airline.strip().upper()
+    return 1.0 if code in LCC_CARRIERS else 0.0
 
 
 def _pct_gap(other: int | None, price: int) -> float:
@@ -217,6 +244,8 @@ def extract_features_v2(
         _opt_float(obs.carrier_count),
         is_direct,
         _opt_float(obs.cheapest_depart_hour),
+        _cross_site_outlier_pct(obs),
+        _is_lcc_flag(obs.cheapest_airline),
         route_prior,
     ]
 

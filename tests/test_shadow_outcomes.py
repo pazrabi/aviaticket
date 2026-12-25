@@ -48,3 +48,31 @@ def test_shadow_logger_buy_verdict_and_empty_state(tmp_path):
     assert health["strong_accuracy"] == 1.0
     assert health["mean_savings_rub"] == 0.0
     assert health["should_fallback"] is False
+
+
+def test_history_forecast_records_verdict_into_shadow_logger(tmp_path, monkeypatch):
+    from datetime import date, datetime, timedelta, timezone
+
+    from avia.config import Settings
+    from avia.forecast import PriceForecast
+    from avia.history import PriceHistory
+    from avia.history_forecast import forecast_line
+    from avia.models import Offer, Query, SiteResult
+
+    f_dir = tmp_path / "forecast"
+    s = Settings(sites=[], forecast_dir=f_dir)
+    h = PriceHistory(tmp_path / "h.sqlite")
+    q = Query("MOW", "LED", date.today() + timedelta(days=15))
+    now = datetime.now(timezone.utc).timestamp()
+    for i in range(10):
+        h.annotate(q, [SiteResult("a", True, [Offer("a", 10000 + i, offer_id=f"o{i}")])],
+                   now=now - (9 - i) * 3600, search_id=f"s{i}")
+    monkeypatch.setattr("avia.forecast.predict_prices", lambda *a, **kw: [PriceForecast(7, 0.78, {})])
+    text = forecast_line(h, s, q, (now, 10009), now)
+    assert text is not None and "Подождите" in text
+    health = ShadowOutcomeLogger(f_dir / "shadow_outcomes.sqlite").health_summary()
+    assert health["resolved"] == 0
+    import sqlite3
+    with sqlite3.connect(f_dir / "shadow_outcomes.sqlite") as db:
+        row = db.execute("SELECT verdict, score, price_rub FROM shadow_verdicts").fetchone()
+    assert row == ("wait", 0.78, 10009)

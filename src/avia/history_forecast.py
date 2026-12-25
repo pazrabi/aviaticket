@@ -124,9 +124,28 @@ def forecast_line(
     for point in points:
         period = _period(point.days, today, q.depart)
         if point.drop_prob is not None:
-            _, label = action_verdict(point.drop_prob)
+            verdict_code, label = action_verdict(point.drop_prob)
             lines.append(f"<b>{label}</b>")
             lines.append(f"Шанс снижения на 5% или больше {period} — <b>{_chance(point.drop_prob)}</b>")
+            if getattr(settings, "forecast_dir", None):
+                try:
+                    from .shadow_outcomes import ShadowOutcomeLogger
+
+                    ShadowOutcomeLogger(settings.forecast_dir / "shadow_outcomes.sqlite").record(
+                        origin=q.origin,
+                        destination=q.destination,
+                        depart=q.depart.isoformat(),
+                        return_date=q.return_date.isoformat() if q.return_date else "",
+                        adults=q.adults,
+                        horizon_days=point.days,
+                        model_version=forecast.MODEL_VERSION,
+                        verdict=verdict_code,
+                        score=float(point.drop_prob),
+                        price_rub=int(last[1]),
+                        ts=now,
+                    )
+                except Exception:  # noqa: BLE001 — журнал не должен прерывать показ прогноза.
+                    log.debug("Не удалось записать исход в shadow_outcomes", exc_info=True)
         else:
             lines.append(f"<b>{period.capitalize()}</b>")
         lines.extend(_details(point.outcomes))

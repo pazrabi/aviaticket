@@ -138,6 +138,23 @@ async def fetch(q: Query, token: str) -> list[Observation]:
         return parse_response(response.json(), q, datetime.now(timezone.utc))
 
 
+async def fetch_with_neighbors(
+    q: Query,
+    token: str,
+    *,
+    max_delta_days: int = 3,
+) -> tuple[list[Observation], list[Observation]]:
+    """Возвращает точные и соседние (±max_delta_days) наблюдения из одного запроса API."""
+    if not token or not supported(q):
+        return [], []
+    received = datetime.now(timezone.utc)
+    async with httpx.AsyncClient(timeout=10, follow_redirects=False, trust_env=False) as client:
+        response = await client.get(ENDPOINT, params=query_params(q), headers={"X-Access-Token": token})
+        response.raise_for_status()
+        payload = response.json()
+    return parse_response(payload, q, received), parse_neighbors(payload, q, received, max_delta_days=max_delta_days)
+
+
 def freshest_price(items: list[Observation], now: datetime) -> Observation | None:
     return min((o for o in items if o.usable_at(now, PREVIEW_AGE)),
                key=lambda o: (o.price, -o.found_at.timestamp()), default=None)

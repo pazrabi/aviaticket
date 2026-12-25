@@ -100,3 +100,22 @@ async def test_bot_history_shows_cold_start_advice_below_ten_observations(tmp_pa
     text = bot.send.await_args.args[1]
     assert "Совет:" in text and "ниже типичной" in text
 
+
+def test_collector_kpi_counts_unique_flight_days_per_100_attempts(tmp_path):
+    from avia.bg_collector import collector_kpi
+    from avia.history import PriceHistory
+    from avia.models import Offer, SiteResult
+
+    history = PriceHistory(tmp_path / "h.sqlite")
+    today = date(2026, 12, 25)
+    with history._connect() as db:
+        db.execute("INSERT INTO bg_collect_daily (day, attempts) VALUES (?, ?)", (today.isoformat(), 50))
+    q = Query("MOW", "LED", today + timedelta(days=10))
+    now = datetime(2026, 12, 25, 10, tzinfo=timezone.utc).timestamp()
+    for i in range(5):
+        history.annotate(q, [SiteResult("a", True, [Offer("a", 5000 + i, offer_id=f"o{i}")])], now=now + i, search_id=f"s{i}")
+    kpi = collector_kpi(history, days=7, today=today)
+    assert kpi["attempts"] == 50
+    assert kpi["flight_days"] == 1
+    assert kpi["flight_days_per_100_attempts"] == 2.0
+
