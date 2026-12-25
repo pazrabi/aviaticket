@@ -19,6 +19,8 @@ SPEED_PAIR_WINDOW_MIN = 5
 
 # Дальнюю дату начинаем отслеживать заранее, чтобы к 180 дням до вылета уже накопить замеры.
 DEFAULT_BG_HORIZONS_DAYS = (7, 14, 28, 56, 90, 120, 190)
+# Профиль быстрого набора статистической массы для 1-oneway (Фаза 3 мастер-плана).
+HIGH_TURNOVER_BG_HORIZONS_DAYS = (7, 14, 28, 45)
 
 
 SUB_NOTIFY_MIN_PCT_MAX = 50.0  # SUB_NOTIFY_MIN_PCT: процент падения от опоры, 0–50
@@ -222,7 +224,7 @@ class Settings:
     search_parallel_bg: int = 2  # сайтов одного фонового/подписочного поиска одновременно
     max_parallel_searches: int = 2  # одновременных поисков во всём боте (телефоны одни на всех)
     bg_collect: bool = False       # фоновый сбор цен по популярным маршрутам
-    bg_collect_interval_minutes: int = 20  # интервал между фоновыми поисками (мин)
+    bg_collect_interval_minutes: int = 11  # 1440 / 11 ≈ 130 запусков/сут, чтобы реально выбирать max_per_day=120
     bg_collect_max_per_day: int = 120      # максимум фоновых поисков в сутки
     bg_collect_recheck_hours: int = 24     # минимальная пауза повтора маршрута (ч)
     bg_collect_top_routes: int = 12        # число популярных маршрутов из истории
@@ -677,7 +679,7 @@ def load_settings(path: Path | None = None) -> Settings:
         search_parallel_bg=max(1, int(os.getenv("SEARCH_PARALLEL_BG", "2"))),
         max_parallel_searches=max(1, int(os.getenv("MAX_PARALLEL_SEARCHES", "2"))),
         bg_collect=os.getenv("BG_COLLECT", "0") == "1",
-        bg_collect_interval_minutes=int(os.getenv("BG_COLLECT_INTERVAL_MIN", "20")),
+        bg_collect_interval_minutes=int(os.getenv("BG_COLLECT_INTERVAL_MIN", "11")),
         bg_collect_max_per_day=int(os.getenv("BG_COLLECT_MAX_PER_DAY", "120")),
         bg_collect_recheck_hours=int(os.getenv("BG_COLLECT_RECHECK_HOURS", "24")),
         bg_collect_top_routes=int(os.getenv("BG_COLLECT_TOP_ROUTES", "12")),

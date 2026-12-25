@@ -37,7 +37,7 @@ def test_settings_bg_collect_defaults_and_env(monkeypatch):
     # 1. По умолчанию
     s_def = Settings(sites=[])
     assert s_def.bg_collect is False
-    assert s_def.bg_collect_interval_minutes == 20
+    assert s_def.bg_collect_interval_minutes == 11
     assert s_def.bg_collect_max_per_day == 120
     assert s_def.bg_collect_recheck_hours == 24
     assert s_def.bg_collect_top_routes == 12

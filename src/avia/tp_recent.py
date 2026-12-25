@@ -141,3 +141,58 @@ async def fetch(q: Query, token: str) -> list[Observation]:
 def freshest_price(items: list[Observation], now: datetime) -> Observation | None:
     return min((o for o in items if o.usable_at(now, PREVIEW_AGE)),
                key=lambda o: (o.price, -o.found_at.timestamp()), default=None)
+
+
+def parse_neighbors(
+    payload: Any,
+    q: Query,
+    received: datetime,
+    *,
+    max_delta_days: int = 3,
+) -> list[Observation]:
+    """Бесплатно извлекает соседние даты вылета (±max_delta_days) из ответа get_latest_prices."""
+    if received.utcoffset() is None:
+        raise ValueError("Нужно время получения с часовым поясом")
+    if not supported(q) or not isinstance(payload, dict) or payload.get("success") is not True:
+        return []
+    if str(payload.get("currency", "RUB")).upper() != "RUB" or not isinstance(payload.get("data"), list):
+        return []
+    utc_received = received.astimezone(timezone.utc)
+    result: list[Observation] = []
+    for row in payload["data"]:
+        if not isinstance(row, dict):
+            continue
+        raw_depart = row.get("depart_date")
+        if not isinstance(raw_depart, str) or len(raw_depart) < 10:
+            continue
+        try:
+            dep_date = date.fromisoformat(raw_depart[:10])
+        except ValueError:
+            continue
+        delta = abs((dep_date - q.depart).days)
+        if delta == 0 or delta > max_delta_days:
+            continue
+        ret_date: date | None = None
+        if q.return_date is not None:
+            stay_days = (q.return_date - q.depart).days
+            ret_date = dep_date + timedelta(days=stay_days)
+        neighbor_q = Query(q.origin, q.destination, dep_date, adults=q.adults, return_date=ret_date)
+        try:
+            obs = _read(row, neighbor_q, utc_received)
+        except (ValueError, OverflowError):
+            continue
+        if obs is not None:
+            result.append(obs)
+    return result
+
+
+def neighbor_price_ratio(target_price: int, neighbors: list[Observation]) -> float | None:
+    """Отношение текущей цены к медиане цен на соседних датах (<1 — дата дешевле соседей)."""
+    if target_price <= 0 or not neighbors:
+        return None
+    prices = sorted(o.price for o in neighbors if o.price > 0)
+    if not prices:
+        return None
+    mid = len(prices) // 2
+    med = prices[mid] if len(prices) % 2 == 1 else (prices[mid - 1] + prices[mid]) / 2.0
+    return (target_price / med) if med > 0 else None

@@ -142,6 +142,70 @@ def build_advice(
     return Advice(verdict=verdict, text=text, confidence=confidence)
 
 
+def cold_start_advice(
+    price: int,
+    *,
+    direction_median: float | None,
+    days_to_departure: int | None,
+    neighbor_ratio: float | None = None,
+    second_gap_pct: float | None = None,
+) -> Advice | None:
+    """Контекстный 3-статусный совет для Cold-Start (0–1 прошлый замер по точной дате)."""
+    if price <= 0 or days_to_departure is None or days_to_departure < 0:
+        return None
+    signals = 0
+    verdict = "neutral"
+    notes: list[str] = []
+
+    if direction_median and direction_median > 0:
+        rel = price / direction_median
+        signals += 1
+        if rel <= 0.88:
+            pct = int(round((1.0 - rel) * 100))
+            verdict = "buy"
+            notes.append(f"цена на {pct}% ниже типичной по направлению")
+        elif rel >= 1.15:
+            pct = int(round((rel - 1.0) * 100))
+            if days_to_departure > 14:
+                verdict = "wait"
+            notes.append(f"цена на {pct}% выше типичной по направлению")
+        else:
+            notes.append("цена близка к типичной по направлению")
+
+    if neighbor_ratio is not None and neighbor_ratio > 0:
+        signals += 1
+        if neighbor_ratio <= 0.90:
+            pct = int(round((1.0 - neighbor_ratio) * 100))
+            if verdict == "neutral":
+                verdict = "buy"
+            notes.append(f"дешевле соседних дат на {pct}%")
+        elif neighbor_ratio >= 1.12:
+            pct = int(round((neighbor_ratio - 1.0) * 100))
+            notes.append(f"дороже соседних дат на {pct}%")
+
+    if second_gap_pct is not None and second_gap_pct >= 12.0:
+        signals += 1
+        if verdict == "neutral":
+            verdict = "buy"
+        notes.append(f"следующее предложение дороже на {int(round(second_gap_pct))}%")
+
+    if not notes:
+        return Advice(
+            verdict="neutral",
+            text=f"По этой дате пока мало замеров (до вылета {days_to_departure} дн.) — включите отслеживание цены",
+            confidence="низкая",
+        )
+    if verdict == "neutral":
+        notes.append("включите отслеживание цены")
+    elif verdict == "wait":
+        notes.append("можно подождать и включить отслеживание")
+    return Advice(
+        verdict=verdict,
+        text="; ".join(notes).capitalize(),
+        confidence="средняя" if signals >= 2 else "низкая",
+    )
+
+
 def format_advice(advice: Advice | None) -> list[str]:
     """Форматирует совет в строки HTML для Telegram."""
     if advice is None:

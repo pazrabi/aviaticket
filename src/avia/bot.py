@@ -652,10 +652,23 @@ class Bot:
                     lines.extend(["", best_site])
                 if len(observations) >= forecast.MIN_RECENT_SEARCHES:
                     values = [price for _, price in observations]
-                    percentile = 100 * sum(price >= values[-1] for price in values) / len(values)
+                    percentile = 100 * sum(price > values[-1] for price in values) / len(values)
+                    fallback_stats: dict = {"samples": len(values), "percentile_of_last": percentile}
+                    curve = None
+                    if self.history:
+                        route_stats = await asyncio.to_thread(self.history.route_stats, q)
+                        if route_stats and route_stats.get("percentile_of_last") is not None:
+                            fallback_stats = {**route_stats, "samples": max(route_stats.get("samples") or 0, len(values))}
+                            if hasattr(self.history, "price_curve"):
+                                try:
+                                    curve = await asyncio.to_thread(self.history.price_curve)
+                                except Exception:  # noqa: BLE001 — сбой кривой не должен ломать показ истории.
+                                    log.warning("Не удалось построить кривую цен для совета", exc_info=True)
+                                    curve = None
                     report = advice.build_advice(
-                        {"samples": len(values), "percentile_of_last": percentile},
+                        fallback_stats,
                         (q.depart - date.today()).days,
+                        curve=curve,
                     )
                     fallback = ""
                     if report and report.verdict != "neutral":
@@ -669,6 +682,14 @@ class Bot:
                         )
                     if prediction or fallback:
                         lines.extend(["", prediction or fallback])
+                elif observations and req.subscription_id is None:
+                    cold = advice.cold_start_advice(
+                        observations[-1][1],
+                        direction_median=median if len(observations) >= 2 else None,
+                        days_to_departure=(q.depart - date.today()).days,
+                    )
+                    if cold is not None:
+                        lines.extend(["", *advice.format_advice(cold)[:2]])
             else:
                 from .billing import history_teaser_text
 

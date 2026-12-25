@@ -148,6 +148,91 @@ def _threshold(rows, probs):
     return min(candidates, key=risk)
 
 
+def constant_strategy_flag(decisions) -> str | None:
+    """Определяет, выродились ли решения в константную стратегию."""
+    flags = [int(bool(d)) for d in decisions]
+    if not flags:
+        return None
+    if all(d == 1 for d in flags):
+        return "always_wait"
+    if all(d == 0 for d in flags):
+        return "always_buy"
+    return None
+
+
+def prior_baseline_brier(train_rows, test_rows) -> float | None:
+    """Brier score константного прогноза, равного взвешенной доле скидок в обучении."""
+    if not train_rows or not test_rows:
+        return None
+    w_train = weights(train_rows)
+    total_w = sum(w_train)
+    if total_w <= 0:
+        return None
+    prior = sum(w * o.label for w, o in zip(w_train, train_rows)) / total_w
+    w_test = weights(test_rows)
+    total_test_w = sum(w_test)
+    if total_test_w <= 0:
+        return None
+    return round(sum(w * (prior - o.label) ** 2 for w, o in zip(w_test, test_rows)) / total_test_w, 6)
+
+
+def _weighted_quantile(values: list[float], sample_w: list[float], q: float) -> float:
+    pairs = sorted(zip(values, sample_w), key=lambda item: item[0])
+    total = sum(sample_w)
+    if total <= 0:
+        return 0.0
+    threshold = q * total
+    acc = 0.0
+    for val, w in pairs:
+        acc += w
+        if acc >= threshold:
+            return float(val)
+    return float(pairs[-1][0])
+
+
+def summarize_decisions(rows, decisions, probs=None) -> dict[str, Any]:
+    """Компактная диагностика решений и денежного риска без зависимости от sklearn."""
+    if not rows:
+        return {"rows": 0, "unique_flights": 0, "top_flight_share": 0.0,
+                "buy_count": 0, "wait_count": 0, "constant_strategy": None}
+    flags = [int(bool(d)) for d in decisions]
+    counts = Counter(o.departure_key for o in rows)
+    n = len(rows)
+    w = weights(rows)
+    total_w = sum(w)
+    savings_rub = []
+    overpayments = []
+    spikes_10 = 0.0
+    for o, d, weight in zip(rows, flags, w):
+        chosen = o.purchase_price if (d == 1 and o.purchase_price is not None) else o.min_price
+        adults = max(1, o.adults)
+        savings_rub.append((o.min_price - chosen) / adults)
+        over_pct = 100.0 * max(chosen - o.min_price, 0) / o.min_price
+        overpayments.append(over_pct)
+        if d == 1 and chosen > o.min_price * 1.10:
+            spikes_10 += weight
+    result: dict[str, Any] = {
+        "rows": n,
+        "unique_flights": len(counts),
+        "top_flight_share": round(max(counts.values()) / n, 4),
+        "buy_count": flags.count(0),
+        "wait_count": flags.count(1),
+        "constant_strategy": constant_strategy_flag(flags),
+        "mean_savings_rub": round(sum(s * weight for s, weight in zip(savings_rub, w)) / total_w, 1),
+        "median_savings_rub": round(_weighted_quantile(savings_rub, w, 0.5), 1),
+        "p95_overpayment_pct": round(_weighted_quantile(overpayments, w, 0.95), 2),
+        "spike_over_10_pct": round(100.0 * spikes_10 / total_w, 2),
+    }
+    if probs is not None:
+        probs_list = [float(p) for p in probs]
+        result.update(
+            prob_min=round(min(probs_list), 4),
+            prob_mean=round(sum(p * weight for p, weight in zip(probs_list, w)) / total_w, 4),
+            prob_max=round(max(probs_list), 4),
+        )
+    return result
+
+
 def compute_metrics(rows, decisions, probs=None):
     """Метрики на одинаковых вылетах с теми же весами для всех стратегий."""
     import numpy as np

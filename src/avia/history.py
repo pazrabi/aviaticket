@@ -1,7 +1,9 @@
 """История цен в SQLite: запоминает цену каждого билета, строит сводки и аналитику."""
 from __future__ import annotations
 
+import json
 import os
+import re
 import sqlite3
 import statistics
 import time
@@ -79,6 +81,16 @@ CREATE TABLE IF NOT EXISTS forecast_searches (
     second_price INTEGER,
     offers       INTEGER NOT NULL,
     third_price  INTEGER,
+    site_min_prices       TEXT,
+    cheapest_site         TEXT,
+    cheapest_airline      TEXT,
+    cheapest_flight_no    TEXT,
+    cheapest_depart_hour  INTEGER,
+    cheapest_transfers    INTEGER,
+    cheapest_duration_min INTEGER,
+    carrier_count         INTEGER,
+    p50_offer_price       INTEGER,
+    direct_min_price      INTEGER,
     PRIMARY KEY (origin, destination, depart, return_date, adults, day, search_id, currency, baggage)
 );
 CREATE INDEX IF NOT EXISTS ix_forecast_observed_at ON forecast_searches (observed_at);
@@ -105,7 +117,70 @@ CREATE TABLE IF NOT EXISTS bg_collect_daily (
 """
 
 
-_ForecastSearches = dict[tuple, list[tuple[str, int, float]]]
+_ForecastSearches = dict[tuple, list[tuple]]
+
+_FORECAST_V2_COLUMNS = (
+    ("third_price", "INTEGER"),
+    ("site_min_prices", "TEXT"),
+    ("cheapest_site", "TEXT"),
+    ("cheapest_airline", "TEXT"),
+    ("cheapest_flight_no", "TEXT"),
+    ("cheapest_depart_hour", "INTEGER"),
+    ("cheapest_transfers", "INTEGER"),
+    ("cheapest_duration_min", "INTEGER"),
+    ("carrier_count", "INTEGER"),
+    ("p50_offer_price", "INTEGER"),
+    ("direct_min_price", "INTEGER"),
+)
+
+
+def _parse_depart_hour(value: str | None) -> int | None:
+    """Извлекает час вылета (0..23) из ISO-даты/времени или строки HH:MM."""
+    if not value:
+        return None
+    text = str(value).strip()
+    m = re.search(r"(?:T|\s|^)(\d{1,2}):\d{2}", text)
+    if not m:
+        return None
+    hour = int(m.group(1))
+    return hour if 0 <= hour <= 23 else None
+
+
+def _parse_duration_min(value: str | int | None) -> int | None:
+    """Переводит длительность ('2ч 35м', '2h 35m', '155') в минуты."""
+    if value is None:
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    text = str(value).strip().lower()
+    if not text:
+        return None
+    if text.isdigit():
+        return int(text) if int(text) > 0 else None
+    hours = re.search(r"(\d+)\s*(?:ч|h)", text)
+    mins = re.search(r"(\d+)\s*(?:м|m)", text)
+    if not hours and not mins:
+        return None
+    total = (int(hours.group(1)) * 60 if hours else 0) + (int(mins.group(1)) if mins else 0)
+    return total if total > 0 else None
+
+
+def _format_flight_no(value: list[str] | str | None) -> str | None:
+    if isinstance(value, list):
+        return ",".join(str(fn) for fn in value if fn) or None
+    if isinstance(value, str):
+        return value or None
+    return None
+
+
+def _offer_snapshot_tuple(site: str, price: int, ts: float, *,
+                          airline: str | None = None,
+                          flight_no: str | None = None,
+                          depart_at: str | None = None,
+                          transfers: int | None = None,
+                          duration: str | int | None = None) -> tuple:
+    return (site, price, ts, airline, flight_no, _parse_depart_hour(depart_at),
+            transfers, _parse_duration_min(duration))
 
 
 def matches_forecast_trip(depart: date, back: date | None, offer: Offer) -> bool:
@@ -123,27 +198,69 @@ def _save_forecast_searches(db: sqlite3.Connection, searches: _ForecastSearches)
     """Снимок тарифа в конкретном поиске переживает очистку сырых офферов."""
     def rows():
         for key, offers in searches.items():
-            sites = ",".join(sorted({site for site, _, _ in offers}))
-            prices = sorted(price for _, price, _ in offers)
+            norm = [item if len(item) == 8 else (*item, None, None, None, None, None) for item in offers]
+            site_mins: dict[str, int] = {}
+            carriers: set[str] = set()
+            direct_prices: list[int] = []
+            for site, price, _, airline, _, _, transfers, _ in norm:
+                prev = site_mins.get(site)
+                if prev is None or price < prev:
+                    site_mins[site] = price
+                if airline:
+                    carriers.add(airline)
+                if transfers == 0:
+                    direct_prices.append(price)
+            sites = ",".join(sorted(site_mins))
+            prices = sorted(item[1] for item in norm)
+            cheapest = min(norm, key=lambda item: (item[1], item[0]))
             # Сводка доступна только после поступления последнего оффера.
-            observed_at = max(ts for _, _, ts in offers)
-            yield (*key, observed_at, sites, prices[0], prices[1] if len(prices) > 1 else None,
-                   len(prices), prices[2] if len(prices) > 2 else None)
+            observed_at = max(item[2] for item in norm)
+            p50 = int(round(statistics.median(prices))) if prices else None
+            yield (
+                *key, observed_at, sites, prices[0],
+                prices[1] if len(prices) > 1 else None,
+                len(prices),
+                prices[2] if len(prices) > 2 else None,
+                json.dumps(site_mins, sort_keys=True, separators=(",", ":")),
+                cheapest[0], cheapest[3], cheapest[4], cheapest[5], cheapest[6], cheapest[7],
+                len(carriers) if carriers else None,
+                p50,
+                min(direct_prices) if direct_prices else None,
+            )
 
     # При backfill сырые строки могут быть неполными из-за SAME_PRICE_TTL.
     # Не заменяем ими более полную выдачу, записанную в annotate.
     db.executemany(
         """INSERT INTO forecast_searches
              (origin, destination, depart, return_date, adults, day, search_id, currency, baggage,
-              observed_at, sites, price, second_price, offers, third_price)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              observed_at, sites, price, second_price, offers, third_price,
+              site_min_prices, cheapest_site, cheapest_airline, cheapest_flight_no,
+              cheapest_depart_hour, cheapest_transfers, cheapest_duration_min,
+              carrier_count, p50_offer_price, direct_min_price)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT DO UPDATE SET
                observed_at = excluded.observed_at, sites = excluded.sites, price = excluded.price,
-               second_price = excluded.second_price, offers = excluded.offers, third_price = excluded.third_price
+               second_price = excluded.second_price, offers = excluded.offers, third_price = excluded.third_price,
+               site_min_prices = COALESCE(excluded.site_min_prices, site_min_prices),
+               cheapest_site = COALESCE(excluded.cheapest_site, cheapest_site),
+               cheapest_airline = COALESCE(excluded.cheapest_airline, cheapest_airline),
+               cheapest_flight_no = COALESCE(excluded.cheapest_flight_no, cheapest_flight_no),
+               cheapest_depart_hour = COALESCE(excluded.cheapest_depart_hour, cheapest_depart_hour),
+               cheapest_transfers = COALESCE(excluded.cheapest_transfers, cheapest_transfers),
+               cheapest_duration_min = COALESCE(excluded.cheapest_duration_min, cheapest_duration_min),
+               carrier_count = COALESCE(excluded.carrier_count, carrier_count),
+               p50_offer_price = COALESCE(excluded.p50_offer_price, p50_offer_price),
+               direct_min_price = COALESCE(excluded.direct_min_price, direct_min_price)
            WHERE excluded.offers >= offers AND
-               (observed_at, sites, price, second_price, offers, third_price) IS NOT
+               (observed_at, sites, price, second_price, offers, third_price,
+                site_min_prices, cheapest_site, cheapest_airline, cheapest_flight_no,
+                cheapest_depart_hour, cheapest_transfers, cheapest_duration_min,
+                carrier_count, p50_offer_price, direct_min_price) IS NOT
                (excluded.observed_at, excluded.sites, excluded.price, excluded.second_price, excluded.offers,
-                excluded.third_price)""",
+                excluded.third_price, excluded.site_min_prices, excluded.cheapest_site, excluded.cheapest_airline,
+                excluded.cheapest_flight_no, excluded.cheapest_depart_hour, excluded.cheapest_transfers,
+                excluded.cheapest_duration_min, excluded.carrier_count, excluded.p50_offer_price,
+                excluded.direct_min_price)""",
         rows(),
     )
 
@@ -286,8 +403,10 @@ class PriceHistory:
 
     def _migrate(self, db: sqlite3.Connection) -> None:
         """Идемпотентно добавляет недостающие колонки и индексы к price_history."""
-        if "third_price" not in {col[1] for col in db.execute("PRAGMA table_info(forecast_searches)")}:
-            db.execute("ALTER TABLE forecast_searches ADD COLUMN third_price INTEGER")
+        fc_cols = {col[1] for col in db.execute("PRAGMA table_info(forecast_searches)")}
+        for col_name, col_type in _FORECAST_V2_COLUMNS:
+            if col_name not in fc_cols:
+                db.execute(f"ALTER TABLE forecast_searches ADD COLUMN {col_name} {col_type}")
         info = db.execute("PRAGMA table_info(price_history)").fetchall()
         existing_cols = {col[1] for col in info}
         expected_cols = [
@@ -410,7 +529,14 @@ class PriceHistory:
                 # даже когда у других продавцов появились новые предложения.
                 eligible = id(o) not in excluded_ids and matches_forecast_trip(depart_date, ret_date, o)
                 if eligible and o.site and o.currency:
-                    searches[(*search_key, o.currency, baggage or "")].append((o.site, o.price, now))
+                    searches[(*search_key, o.currency, baggage or "")].append(_offer_snapshot_tuple(
+                        o.site, o.price, now,
+                        airline=o.airline,
+                        flight_no=_format_flight_no(o.flight_numbers),
+                        depart_at=o.depart_at or o.depart_time or None,
+                        transfers=o.transfers,
+                        duration=o.duration,
+                    ))
 
                 fresh_same = last is not None and int(last[0]) == o.price and now - float(last[1]) < SAME_PRICE_TTL
                 if fresh_same:
@@ -476,7 +602,8 @@ class PriceHistory:
                 end_ts = datetime.combine(d + timedelta(days=1), dt_time.min).timestamp()
                 rows = db.execute(
                     "SELECT origin, destination, depart, COALESCE(return_date, ''), adults, "
-                    "price, search_id, observed_at, site, currency, COALESCE(baggage, ''), forecast_eligible "
+                    "price, search_id, observed_at, site, currency, COALESCE(baggage, ''), "
+                    "forecast_eligible, airline, flight_numbers, depart_at "
                     "FROM price_history "
                     "WHERE observed_at >= ? AND observed_at < ?",
                     (start_ts, end_ts),
@@ -486,7 +613,8 @@ class PriceHistory:
 
                 routes: dict[tuple, dict[str, list[int]]] = {}
                 searches: _ForecastSearches = defaultdict(list)
-                for origin, destination, depart, ret, adults, price, s_id, obs_at, site, currency, baggage, valid in rows:
+                for (origin, destination, depart, ret, adults, price, s_id, obs_at, site,
+                     currency, baggage, valid, airline, flight_numbers, depart_at) in rows:
                     route_key = (origin, destination, depart, ret, adults)
                     if route_key not in routes:
                         routes[route_key] = {}
@@ -497,7 +625,12 @@ class PriceHistory:
                     # NULL у старых записей, где полнота маршрута не сохранялась.
                     if valid != 0 and site and site not in CACHED_PRICE_SITES and price > 0 and currency:
                         key = (*route_key, day_str, sample_key, currency, baggage)
-                        searches[key].append((site, price, obs_at))
+                        searches[key].append(_offer_snapshot_tuple(
+                            site, price, obs_at,
+                            airline=airline,
+                            flight_no=flight_numbers,
+                            depart_at=depart_at,
+                        ))
 
                 _save_forecast_searches(db, searches)
                 for (origin, destination, depart, ret, adults), samples_dict in routes.items():

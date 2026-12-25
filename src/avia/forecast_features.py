@@ -58,6 +58,16 @@ class Observation:
     stats: dict | None = None
     curve: dict | None = None
     third_price: int | None = None
+    site_min_prices: dict[str, int] | None = None
+    cheapest_site: str | None = None
+    cheapest_airline: str | None = None
+    cheapest_flight_no: str | None = None
+    cheapest_depart_hour: int | None = None
+    cheapest_transfers: int | None = None
+    cheapest_duration_min: int | None = None
+    carrier_count: int | None = None
+    p50_offer_price: int | None = None
+    direct_min_price: int | None = None
 
     @property
     def departure_key(self) -> tuple[str, str, date]:
@@ -106,15 +116,58 @@ class _Series:
             self.sites.update(obs.sites.split(","))
 
 
+def dedupe_daily(rows: list[Observation], *, mode: str = "first") -> list[Observation]:
+    """Оставляет одно наблюдение на пару (тариф, дата поиска) для устранения перекоса подписок."""
+    grouped: dict[tuple, list[Observation]] = defaultdict(list)
+    for o in rows:
+        grouped[(o.flight_key, o.baggage, o.obs_date)].append(o)
+    result: list[Observation] = []
+    for items in grouped.values():
+        items.sort(key=lambda o: (o.observed_at or 0.0, o.search_id))
+        if mode == "first":
+            result.append(items[0])
+        elif mode == "median":
+            target = median(o.min_price for o in items)
+            result.append(min(items, key=lambda o: (abs(o.min_price - target), o.observed_at or 0.0)))
+        else:
+            raise ValueError(f"Неизвестный режим дедупликации: {mode}")
+    return sorted(result, key=lambda o: (o.obs_date, o.observed_at or 0.0, o.search_id))
+
+
+def common_site_min(
+    base: Observation,
+    other: Observation,
+    *,
+    min_common: int = 2,
+) -> tuple[int, int] | None:
+    """Сравнивает минимумы на пересечении общих сайтов (S_0 ∩ S_1)."""
+    if base.site_min_prices and other.site_min_prices:
+        common = base.site_min_prices.keys() & other.site_min_prices.keys()
+        required = min(min_common, len(base.site_min_prices))
+        if len(common) < required:
+            return None
+        return (
+            min(base.site_min_prices[s] for s in common),
+            min(other.site_min_prices[s] for s in common),
+        )
+    if base.sites and base.sites == other.sites:
+        return base.min_price, other.min_price
+    return None
+
+
 def _context(flights: dict[tuple, _Series]) -> tuple[dict, dict]:
-    """Рассчитываем один раз на дату. У каждого тарифа своя медиана для нормировки кривой."""
+    """Рассчитываем один раз на дату. Один голос на пару (тариф, день), без перекоса от подписок."""
     directions = defaultdict(list)
     buckets = defaultdict(list)
     for series in flights.values():
-        first = series.rows[0]
-        directions[first.direction].extend(p / first.adults for p in series.prices)
-        center = median(series.prices)
-        for o in series.rows:
+        daily = dedupe_daily(series.rows, mode="first")
+        if not daily:
+            continue
+        first = daily[0]
+        daily_prices = [o.min_price for o in daily]
+        directions[first.direction].extend(p / first.adults for p in daily_prices)
+        center = median(daily_prices)
+        for o in daily:
             bucket = advice._bucket_for_days((o.depart - o.obs_date).days)
             if bucket:
                 buckets[bucket].append(o.min_price / center)

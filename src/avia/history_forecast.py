@@ -89,6 +89,20 @@ def _details(values: dict) -> list[str]:
     return lines
 
 
+def action_verdict(
+    drop_prob: float,
+    *,
+    buy_cutoff: float = 0.35,
+    wait_cutoff: float = 0.65,
+) -> tuple[str, str]:
+    """Переводит вероятность скидки в понятный 3-статусный вердикт для пользователя."""
+    if drop_prob <= buy_cutoff:
+        return "buy", "🟢 Берите сейчас"
+    if drop_prob >= wait_cutoff:
+        return "wait", "🔵 Подождите · Включить отслеживание"
+    return "hold", "🟡 Цена обычная · Мониторьте"
+
+
 def forecast_line(
     history: PriceHistory,
     settings: Settings,
@@ -110,6 +124,8 @@ def forecast_line(
     for point in points:
         period = _period(point.days, today, q.depart)
         if point.drop_prob is not None:
+            _, label = action_verdict(point.drop_prob)
+            lines.append(f"<b>{label}</b>")
             lines.append(f"Шанс снижения на 5% или больше {period} — <b>{_chance(point.drop_prob)}</b>")
         else:
             lines.append(f"<b>{period.capitalize()}</b>")

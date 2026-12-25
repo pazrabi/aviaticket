@@ -21,11 +21,19 @@ from .forecast_features import (
     FEATURE_NAMES,
     LOOKBACK_DAYS,
     Observation,
+    common_site_min,
     enrich,
     extract_features,  # noqa: F401 — публичный интерфейс модуля
 )
 from .forecast_outcomes import MINIMUMS, QUANTILES, RISE_THRESHOLD_PCT, train_outcomes
-from .forecast_training import compute_metrics, train_candidate
+from .forecast_training import (
+    _matrix,
+    compute_metrics,
+    prior_baseline_brier,
+    summarize_decisions,
+    train_candidate,
+    weights,
+)
 from .history import CACHED_PRICE_SITES, PriceHistory, _normalize_date
 from .models import Query
 from .tp_research import ObservationArchive, read_feature_batch, read_features
@@ -63,12 +71,32 @@ def _searches(history: PriceHistory, *, until: float, since: date | None = None)
         ret = _normalize_date(r["return_date"])
         if day >= dep or (ret and ret <= dep):
             continue
+        keys = r.keys()
+        raw_site_mins = r["site_min_prices"] if "site_min_prices" in keys else None
+        site_min_prices = None
+        if raw_site_mins:
+            try:
+                parsed = json.loads(raw_site_mins)
+                if isinstance(parsed, dict) and parsed:
+                    site_min_prices = {str(k): int(v) for k, v in parsed.items()}
+            except (ValueError, TypeError):
+                site_min_prices = None
         rows.append(Observation(
             r["origin"], r["destination"], dep, ret, r["adults"],
             day, r["price"], r["price"], r["price"], 1,
             observed_at=r["observed_at"], baggage=r["baggage"], sites=r["sites"],
             second_price=r["second_price"], third_price=r["third_price"],
             offers=r["offers"], search_id=r["search_id"],
+            site_min_prices=site_min_prices,
+            cheapest_site=r["cheapest_site"] if "cheapest_site" in keys else None,
+            cheapest_airline=r["cheapest_airline"] if "cheapest_airline" in keys else None,
+            cheapest_flight_no=r["cheapest_flight_no"] if "cheapest_flight_no" in keys else None,
+            cheapest_depart_hour=r["cheapest_depart_hour"] if "cheapest_depart_hour" in keys else None,
+            cheapest_transfers=r["cheapest_transfers"] if "cheapest_transfers" in keys else None,
+            cheapest_duration_min=r["cheapest_duration_min"] if "cheapest_duration_min" in keys else None,
+            carrier_count=r["carrier_count"] if "carrier_count" in keys else None,
+            p50_offer_price=r["p50_offer_price"] if "p50_offer_price" in keys else None,
+            direct_min_price=r["direct_min_price"] if "direct_min_price" in keys else None,
         ))
     return rows
 
@@ -113,8 +141,10 @@ class _SearchHistory:
         enrich(rows)
         self.candidates = _cheapest(rows)
         self.series = defaultdict(list)
+        self.flight_series = defaultdict(list)
         for row in rows:
             self.series[row.flight_key, row.baggage, row.sites].append(row)
+            self.flight_series[row.flight_key, row.baggage].append(row)
         recent = defaultdict(deque)
         for obs in self.candidates:
             searches = recent[obs.flight_key]
@@ -134,10 +164,38 @@ class _SearchHistory:
             end = obs.obs_date + timedelta(days=duration)
             if end >= self.today:
                 continue
-            same = self.series[obs.flight_key, obs.baggage, obs.sites]
+            use_common = bool(obs.site_min_prices)
+            same = (self.flight_series[obs.flight_key, obs.baggage] if use_common
+                    else self.series[obs.flight_key, obs.baggage, obs.sites])
             start = bisect_right(same, obs.obs_date, key=lambda row: row.obs_date)
             stop = bisect_right(same, end, lo=start, key=lambda row: row.obs_date)
-            if stop - start < MIN_FUTURE_DAYS or (end - same[stop - 1].obs_date).days > 1:
+            if stop - start < MIN_FUTURE_DAYS:
+                continue
+            if use_common:
+                paired = []
+                for fut in same[start:stop]:
+                    pair = common_site_min(obs, fut)
+                    if pair is not None:
+                        paired.append((fut, pair[0], pair[1]))
+                if len(paired) < MIN_FUTURE_DAYS or (end - paired[-1][0].obs_date).days > 1:
+                    continue
+                days = list(dict.fromkeys(fut.obs_date for fut, _, _ in paired))
+                if (len(days) < MIN_FUTURE_DAYS or
+                        any((b - a).days > MAX_GAP_DAYS for a, b in zip([obs.obs_date] + days, days))):
+                    continue
+                first = next(
+                    (fut_p for _, obs_p, fut_p in paired
+                     if (obs_p - fut_p) / obs_p >= PRICE_DROP_THRESHOLD),
+                    None,
+                )
+                future_prices = [fut_p for _, _, fut_p in paired]
+                rows.append(replace(
+                    obs, window_end=end, label=int(first is not None),
+                    subsequent_min=min(future_prices), subsequent_last=future_prices[-1],
+                    purchase_price=first or future_prices[-1],
+                ))
+                continue
+            if (end - same[stop - 1].obs_date).days > 1:
                 continue
             future = same[start:stop]
             days = list(dict.fromkeys(o.obs_date for o in future))
@@ -215,13 +273,12 @@ def _rules(rows):
 
 
 def is_model_better(model: dict, *baselines: dict) -> bool:
-    """Нужна победа без роста потерь и без ухудшения точности."""
+    """Экономическая победа: риск не выше и строго лучше каждого бейслайна."""
     for other in baselines:
         if model["risk_pct"] > other["risk_pct"]:
             return False
-        loss = model["missed_opportunity_pct"] - other["missed_opportunity_pct"]
-        accuracy = model["accuracy"] - other["accuracy"]
-        if loss > 0 or accuracy < 0 or (loss == 0 and accuracy == 0):
+        if (model["risk_pct"] == other["risk_pct"]
+                and model["missed_opportunity_pct"] >= other["missed_opportunity_pct"]):
             return False
     return True
 
@@ -330,14 +387,20 @@ def _check_decisions(rows, candidate, extra, base):
     result = {"test_rows": len(rows), "test_flights": flights, "passed": False}
     if not rows:
         return result
-    model = candidate.evaluate(rows, extra)
+    probs = candidate.probabilities(rows, extra)
+    decisions = probs >= candidate.threshold
+    model = compute_metrics(rows, decisions, probs)
+    diag = summarize_decisions(rows, decisions, probs)
     buy = compute_metrics(rows, [0] * len(rows))
+    wait = compute_metrics(rows, [1] * len(rows))
     rules = compute_metrics(rows, _rules(rows))
-    baselines = {"baseline_always_buy": buy, "baseline_rules": rules}
+    baselines = {"baseline_always_buy": buy, "baseline_always_wait": wait, "baseline_rules": rules}
     if base is not None:
         baselines["base"] = base.evaluate(rows)
     result["metrics"] = {"model": model, **baselines}
+    result["diagnostics"] = diag
     result["passed"] = (flights >= MIN_TEST_FLIGHTS and len({o.label for o in rows}) == 2
+                        and diag["constant_strategy"] is None
                         and is_model_better(model, *baselines.values()) and model["brier"] < 0.25
                         and (base is None or model["brier"] <= baselines["base"]["brier"]))
     return result
@@ -360,16 +423,34 @@ def _evaluate(report, train, test, folds, directory, use_tp):
     name = min(candidates, key=lambda k: (candidates[k][1]["brier"], candidates[k][1]["risk_pct"]))
     base = candidates[name][0]
     metrics = {k: model.evaluate(test) for k, (model, _) in candidates.items()}
+    base_probs = base.probabilities(test)
+    base_decisions = base_probs >= base.threshold
+    diag = summarize_decisions(test, base_decisions, base_probs)
+    prior_brier = prior_baseline_brier(train, test)
+    raw_prob_mean = None
+    if test:
+        raw_probs = base.model.predict_proba(_matrix(test, None))[:, 1]
+        w_test = weights(test)
+        raw_prob_mean = round(sum(float(p) * wt for p, wt in zip(raw_probs, w_test)) / sum(w_test), 4)
     buy = compute_metrics(test, [0] * len(test))
+    wait = compute_metrics(test, [1] * len(test))
     rules = compute_metrics(test, _rules(test))
     score = metrics[name]
     eligible = _eligible(train, test, base)
-    better = eligible["passed"] and is_model_better(score, buy, rules)
+    better = (eligible["passed"] and diag["constant_strategy"] is None
+              and is_model_better(score, buy, wait, rules))
     report.update(
         algorithm=name, boosting_iterations=candidates["boosting"][0].model["clf"].n_iter_,
         threshold=base.threshold, lead_days=_leads(train), eligible=eligible,
         validation={k: m for k, (_, m) in candidates.items()},
-        metrics={**metrics, "model": score, "baseline_always_buy": buy, "baseline_rules": rules},
+        metrics={**metrics, "model": score, "baseline_always_buy": buy,
+                 "baseline_always_wait": wait, "baseline_rules": rules},
+        diagnostics={
+            **diag,
+            "train_unique_flights": len({o.departure_key for o in train}),
+            "prior_brier": prior_brier,
+            "raw_prob_mean": raw_prob_mean,
+        },
         verdict="лучше правил" if better else "не лучше правил",
     )
     api = None
