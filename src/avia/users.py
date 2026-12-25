@@ -23,6 +23,23 @@ CREATE TABLE IF NOT EXISTS display_settings (
     tg_id INTEGER PRIMARY KEY,
     settings TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS broadcasts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    admin_id    INTEGER NOT NULL,
+    audience    TEXT NOT NULL,
+    total       INTEGER NOT NULL DEFAULT 0,
+    delivered   INTEGER NOT NULL DEFAULT 0,
+    blocked     INTEGER NOT NULL DEFAULT 0,
+    errors      INTEGER NOT NULL DEFAULT 0,
+    created_at  REAL NOT NULL,
+    revoked_at  REAL
+);
+CREATE TABLE IF NOT EXISTS broadcast_messages (
+    broadcast_id INTEGER NOT NULL,
+    chat_id      INTEGER NOT NULL,
+    message_id   INTEGER NOT NULL,
+    PRIMARY KEY (broadcast_id, chat_id)
+);
 """
 
 
@@ -40,6 +57,12 @@ class User:
     last_seen_at: float
     blocked: bool
     total_searches: int
+    search_day: str | None = None
+    search_count: int = 0
+
+    def searches_today(self, now: float | None = None) -> int:
+        day = _search_day(time.time() if now is None else now)
+        return self.search_count if self.search_day == day else 0
 
 
 class UserStore:
@@ -50,12 +73,14 @@ class UserStore:
             db.executescript(SCHEMA)
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=10)
+        conn = sqlite3.connect(self.path, timeout=20)
+        conn.execute("PRAGMA busy_timeout = 20000")
         conn.row_factory = sqlite3.Row
         return conn
 
     @staticmethod
     def _row(row: sqlite3.Row) -> User:
+        keys = row.keys()
         return User(
             tg_id=int(row["tg_id"]),
             username=row["username"],
@@ -64,6 +89,8 @@ class UserStore:
             last_seen_at=float(row["last_seen_at"]),
             blocked=bool(row["blocked"]),
             total_searches=int(row["total_searches"]),
+            search_day=row["search_day"] if "search_day" in keys else None,
+            search_count=int(row["search_count"]) if "search_count" in keys and row["search_count"] is not None else 0,
         )
 
     def register(self, tg_id: int, username: str | None = None, first_name: str | None = None,
@@ -202,4 +229,120 @@ class UserStore:
                 (int(limit),),
             ).fetchall()
             return [self._row(r) for r in rows]
+
+    def searches_today(self, tg_id: int, now: float | None = None) -> int:
+        user = self.get(tg_id)
+        return user.searches_today(now) if user else 0
+
+    def find(self, query: str) -> User | None:
+        """Поиск пользователя по числовому tg_id или @username (без учёта регистра)."""
+        q = (query or "").strip()
+        if not q:
+            return None
+        if q.lstrip("-").isdigit():
+            return self.get(int(q))
+        uname = q.lstrip("@").strip()
+        if not uname:
+            return None
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT * FROM users WHERE LOWER(username) = LOWER(?) ORDER BY last_seen_at DESC LIMIT 1",
+                (uname,),
+            ).fetchone()
+        return self._row(row) if row else None
+
+    def recent_page(self, offset: int = 0, limit: int = 8) -> tuple[list[User], int]:
+        """Страница последних активных пользователей и общее число записей."""
+        off = max(0, int(offset))
+        lim = max(1, int(limit))
+        with self._connect() as db:
+            total = int(db.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+            rows = db.execute(
+                "SELECT * FROM users ORDER BY last_seen_at DESC LIMIT ? OFFSET ?",
+                (lim, off),
+            ).fetchall()
+        return [self._row(r) for r in rows], total
+
+    def all_active_ids(self) -> list[int]:
+        """Все tg_id пользователей без блокировки."""
+        with self._connect() as db:
+            rows = db.execute("SELECT tg_id FROM users WHERE blocked = 0 ORDER BY tg_id").fetchall()
+        return [int(r["tg_id"]) for r in rows]
+
+    def active_since_ids(self, ts: float) -> list[int]:
+        """Незаблокированные пользователи, активные начиная с ts."""
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT tg_id FROM users WHERE blocked = 0 AND last_seen_at >= ? ORDER BY tg_id",
+                (float(ts),),
+            ).fetchall()
+        return [int(r["tg_id"]) for r in rows]
+
+    def sleeping_before_ids(self, ts: float) -> list[int]:
+        """Незаблокированные пользователи, не заходившие с момента ts."""
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT tg_id FROM users WHERE blocked = 0 AND last_seen_at < ? ORDER BY tg_id",
+                (float(ts),),
+            ).fetchall()
+        return [int(r["tg_id"]) for r in rows]
+
+    def create_broadcast(self, admin_id: int, audience: str, total: int, now: float | None = None) -> int:
+        ts = time.time() if now is None else float(now)
+        with self._connect() as db:
+            cur = db.execute(
+                "INSERT INTO broadcasts (admin_id, audience, total, created_at) VALUES (?, ?, ?, ?)",
+                (int(admin_id), str(audience), int(total), ts),
+            )
+            return int(cur.lastrowid)
+
+    def record_broadcast_message(self, broadcast_id: int, chat_id: int, message_id: int) -> None:
+        with self._connect() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO broadcast_messages (broadcast_id, chat_id, message_id) VALUES (?, ?, ?)",
+                (int(broadcast_id), int(chat_id), int(message_id)),
+            )
+
+    def finish_broadcast(self, broadcast_id: int, delivered: int, blocked: int, errors: int) -> None:
+        with self._connect() as db:
+            db.execute(
+                "UPDATE broadcasts SET delivered = ?, blocked = ?, errors = ? WHERE id = ?",
+                (int(delivered), int(blocked), int(errors), int(broadcast_id)),
+            )
+
+    def last_revocable_broadcast(self) -> dict[str, int | float | str] | None:
+        """Последняя неотозванная рассылка с сохранёнными сообщениями."""
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT b.id, b.admin_id, b.audience, b.total, b.delivered, b.created_at, "
+                "(SELECT COUNT(*) FROM broadcast_messages m WHERE m.broadcast_id = b.id) AS msg_count "
+                "FROM broadcasts b WHERE b.revoked_at IS NULL "
+                "AND EXISTS (SELECT 1 FROM broadcast_messages m WHERE m.broadcast_id = b.id) "
+                "ORDER BY b.id DESC LIMIT 1"
+            ).fetchone()
+        if row is None or int(row["msg_count"]) <= 0:
+            return None
+        return {
+            "id": int(row["id"]),
+            "admin_id": int(row["admin_id"]),
+            "audience": str(row["audience"]),
+            "total": int(row["total"]),
+            "delivered": int(row["delivered"]),
+            "created_at": float(row["created_at"]),
+            "message_count": int(row["msg_count"]),
+        }
+
+    def broadcast_messages(self, broadcast_id: int) -> list[tuple[int, int]]:
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT chat_id, message_id FROM broadcast_messages WHERE broadcast_id = ?",
+                (int(broadcast_id),),
+            ).fetchall()
+        return [(int(r["chat_id"]), int(r["message_id"])) for r in rows]
+
+    def mark_broadcast_revoked(self, broadcast_id: int, now: float | None = None) -> None:
+        ts = time.time() if now is None else float(now)
+        with self._connect() as db:
+            db.execute("UPDATE broadcasts SET revoked_at = ? WHERE id = ?", (ts, int(broadcast_id)))
+            db.execute("DELETE FROM broadcast_messages WHERE broadcast_id = ?", (int(broadcast_id),))
 

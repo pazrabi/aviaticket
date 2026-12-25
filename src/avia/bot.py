@@ -65,6 +65,7 @@ from .models import Query, SiteResult
 from .offers import assign_ids, filter_by_baggage
 from .parsing import city_name
 from .phones import PhoneRegistry
+from .admin_service import AdminService, MAINTENANCE
 from .pipeline import search
 from .scheduler import Scheduler
 from .search_outage import log_search_unavailable, search_unavailable
@@ -336,6 +337,7 @@ class Bot:
         self._new_day_start: float | None = None  # местные сутки счётчика новых людей (NEW_USERS_PER_DAY)
         self._new_day_count: int = 0  # новых людей за эти сутки
         self.users = UserStore(db_path(settings.storage_dir, "users"))
+        self.admin_service = AdminService(self)
         self.billing: BillingStore | None = None
         self.billing_service: BillingService | None = None
         if getattr(settings, "billing_enabled", False):
@@ -1365,7 +1367,11 @@ class Bot:
                         samples_dir=self.s.storage_dir / "samples",
                         on_site_done=updater.on_site_done,
                         fresh_cache=getattr(self, "fresh_cache", None),
-                        fresh_max_age=0.0,
+                        fresh_max_age=(
+                            self.s.fresh_max_age_seconds
+                            if getattr(self.s, "deep_reuse_complete", True)
+                            else 0.0
+                        ),
                     )
                 )
                 deep_timeout = getattr(self.s, "deep_safety_seconds", 150.0)
@@ -1419,12 +1425,14 @@ class Bot:
             keep_charge = any(r.ok for r in results)
             self._record_metrics("user", results)
             if self.metrics is not None and results:
+                deep_prices = [o.price for r in results if r.ok for o in r.offers]
                 self.metrics.record_search(  # type: ignore[attr-defined]
                     "user",
                     time.monotonic() - t_search0,
                     results,
                     queue_seconds=0.0,
                     cls="deep",
+                    full_min_price=float(min(deep_prices)) if deep_prices else None,
                 )
 
             # Сохраняем в DeepCache
@@ -1567,6 +1575,13 @@ class Bot:
         chat_id = msg["chat"]["id"]
         if msg.get("successful_payment") and self.billing_service is not None:
             await self.billing_service.handle_successful_payment(msg)
+            return
+        uid = msg.get("from", {}).get("id")
+        if uid not in self.s.tg_allowed_ids and self.admin_service.is_maintenance:
+            if msg["chat"].get("type", "private") == "private":
+                await self.send(chat_id, MAINTENANCE)
+            return
+        if uid in self.s.tg_allowed_ids and await self.admin_service.handle_pending_message(msg):
             return
         text = (msg.get("text") or "").strip()
         cmd = text.split()[0].split("@")[0] if text else ""
@@ -1961,7 +1976,12 @@ class Bot:
         param: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
         if section == "home":
-            return admin_panel.build_home(), admin_panel.make_home_keyboard(
+            try:
+                ctx = await asyncio.to_thread(self.admin_service.overview)
+            except Exception:
+                log.exception("admin overview unavailable")
+                ctx = {"maintenance": self.admin_service.is_maintenance}
+            return admin_panel.build_home(ctx), admin_panel.make_home_keyboard(
                 billing_enabled=self.billing is not None
             )
 
@@ -2011,9 +2031,6 @@ class Bot:
             elif section == "stars":
                 ctx = await asyncio.to_thread(self._collect_stars_data)
                 text = admin_panel.build_stars(ctx)
-            elif section == "waitlist":
-                rows = await asyncio.to_thread(self.billing.list_waitlist) if self.billing is not None else []
-                text = admin_panel.build_waitlist(rows)
             else:
                 text = admin_panel.build_home()
                 keyboard = admin_panel.make_home_keyboard(billing_enabled=self.billing is not None)
@@ -2032,7 +2049,6 @@ class Bot:
                 "ph": "📱 <b>Телефоны</b>",
                 "forecast": "🔮 <b>Прогноз</b>",
                 "stars": "💰 <b>Звёзды и тарифы</b>",
-                "waitlist": "📋 <b>Лист ожидания B2B</b>",
             }
             title = headers.get(section, "🛠 <b>Панель разработчика</b>")
             text = f"{title}\n\n⚠️ данные недоступны"
@@ -2338,12 +2354,17 @@ class Bot:
         data = cq.get("data", "")
         cq_id = cq.get("id")
 
+        if user_id not in self.s.tg_allowed_ids and self.admin_service.is_maintenance:
+            if cq_id:
+                await self.call("answerCallbackQuery", callback_query_id=cq_id, text=MAINTENANCE)
+            return
         if data.startswith("adm:"):
             if user_id not in self.s.tg_allowed_ids:
                 if cq_id:
                     await self.call("answerCallbackQuery", callback_query_id=cq_id, text="Нет доступа")
                 return
-            await self._handle_admin_callback(cq, data)
+            if not await self.admin_service.handle_callback(cq, data):
+                await self._handle_admin_callback(cq, data)
             return
 
         if data.startswith(BILLING_PREFIXES) and self.billing_service is not None:
@@ -2805,6 +2826,7 @@ class Bot:
     async def run(self):
         offset = 0
         log.info("bot started")
+        await self.admin_service.set_commands()
         self._maintenance_task = asyncio.create_task(self._maintenance_loop())
         if self.s.droidhub_url and self.s.droidhub_token:
             self._phones_task = asyncio.create_task(self._phones_refresh_loop())

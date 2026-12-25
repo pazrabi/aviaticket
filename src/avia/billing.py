@@ -24,6 +24,15 @@ from typing import Any, Iterator
 log = logging.getLogger("avia.billing")
 
 DAY_SECONDS = 86400.0
+INFINITE_PLUS_DAYS = 36500
+INFINITE_THRESHOLD_SECONDS = 365 * 20 * DAY_SECONDS
+
+
+FOREVER_DAYS = 0
+FOREVER_VALID_UNTIL = 4102444800.0   # 2100-01-01 00:00:00 UTC — маркер бессрочного Plus (∞)
+FOREVER_THRESHOLD_TS = 3786825600.0  # 2090-01-01 00:00:00 UTC
+ADMIN_UNLIMITED = 10_000
+FOREVER_TOKENS = frozenset({"0", "forever", "навсегда", "бессрочно", "inf", "∞"})
 HOLD_SECONDS = 21 * DAY_SECONDS
 SUBSCRIPTION_PERIOD_30D = 2592000  # Telegram Bot API: строго 30 дней для XTR
 ORDER_PAYLOAD_PREFIX = "ord:"
@@ -472,10 +481,72 @@ def _day_str(ts: float) -> str:
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
 
 
+def is_infinite_until(valid_until: float | None, now: float | None = None) -> bool:
+    """True, если срок действия выдан бессрочно (∞)."""
+    if valid_until is None:
+        return False
+    ts = time.time() if now is None else float(now)
+    return (float(valid_until) - ts) >= INFINITE_THRESHOLD_SECONDS
+
+
+def is_forever_ts(ts: float | None) -> bool:
+    return ts is not None and float(ts) >= FOREVER_THRESHOLD_TS
+
+
 def _fmt_date(ts: float | None) -> str:
     if ts is None:
         return "—"
+    if is_forever_ts(ts):
+        return "∞"
     return datetime.fromtimestamp(ts).strftime("%d.%m.%Y")
+
+
+def _fmt_grant_days(days: int) -> str:
+    if int(days) == FOREVER_DAYS:
+        return "∞ (навсегда)"
+    return f"{int(days)} дн."
+
+
+def _plus_activated_text(ent: Entitlement, *, granted: bool = False, charge_id: str | None = None) -> str:
+    """Единое уведомление пользователю об активации Aviaticket Plus (покупка или выдача админом)."""
+    title = escape(PLAN_TITLES.get(ent.plan, ent.plan))
+    until = _fmt_date(ent.valid_until)
+    if granted:
+        header = f"✨ <b>Вам оформлен {title}!</b>\nДействует до <b>{until}</b>."
+    else:
+        header = f"✅ <b>{title} активирован до {until}!</b>"
+    body = (
+        f"{header}\n\n"
+        "• <b>Поиск:</b> быстрый без ограничений, до 15 глубоких поисков в день\n"
+        "• <b>Отслеживания:</b> до 5 сразу, закрепление одного рейса, проверки каждые 30–60 мин\n"
+        "• <b>Аналитика:</b> история за 30 дней, лучший сайт и прогноз «брать или ждать»\n"
+        "• <b>В беседе:</b> до 3 общих отслеживаний и выбор порога 3 / 5 / 10%"
+    )
+    if charge_id:
+        body += f"\n\nID оплаты (для /paysupport): <code>{escape(_short_charge(charge_id))}</code>"
+    return body
+
+
+def tier_for_admin(*, settings: Any = None, payer_id: int | None = None) -> EffectiveTier:
+    """Полный безлимитный уровень для администраторов из TG_ALLOWED_IDS."""
+    return EffectiveTier(
+        name="b2b_pro",
+        rank=0,
+        allow_flight_filter=True,
+        allow_full_history=True,
+        allow_price_changes_mode=True,
+        allow_buyer_reminders=True,
+        allow_anomaly_alerts=True,
+        daily_search_limit=0,
+        daily_deep_limit=ADMIN_UNLIMITED,
+        poll_intervals=PRO_POLL_INTERVALS,
+        branding_text=None,
+        payer_id=payer_id,
+        valid_until=FOREVER_VALID_UNTIL,
+        trip_cap=ADMIN_UNLIMITED,
+        unique_route_cap=ADMIN_UNLIMITED,
+        chat_cap=ADMIN_UNLIMITED,
+    )
 
 
 def _short_charge(charge_id: str | None) -> str:
@@ -961,6 +1032,8 @@ class BillingStore:
             if row is None:
                 return False, "Счёт устарел. Закройте окно и откройте оплату заново — звёзды не списаны."
             order = self._row_order(row)
+            if order.sku.startswith("b2b_"):
+                return False, "Тариф больше недоступен. Звёзды не списаны."
             if order.status != "pending" or order.expires_at <= ts:
                 if order.status == "paid":
                     return False, "Эту поездку уже оплатил другой участник беседы — звёзды не списаны."
@@ -1350,6 +1423,7 @@ class BillingStore:
         *,
         target_sub_id: int | None = None,
         target_chat_id: int | None = None,
+        extend_plus: bool = False,
         days: int | None = None,
         now: float | None = None,
     ) -> Entitlement:
@@ -1359,7 +1433,8 @@ class BillingStore:
         if spec is None or sku in ("trip_upgrade", "trip_solo_ext30", "trip_group_ext30"):
             raise ValueError("Для ручной выдачи доступны: plus (plus_7d/plus_30d/plus_90d), b2b_start, b2b_pro.")
         ts = time.time() if now is None else float(now)
-        dur_days = days if (days is not None and days > 0) else spec.max_days
+        is_forever = days in (FOREVER_DAYS, INFINITE_PLUS_DAYS)
+        dur_days = FOREVER_DAYS if is_forever else (days if (days is not None and days > 0) else spec.max_days)
         with self._tx() as db:
             if sku in ("trip_solo", "trip_group"):
                 if target_sub_id is None:
@@ -1371,16 +1446,21 @@ class BillingStore:
                 "SELECT * FROM entitlements WHERE scope = ? AND scope_id = ? AND active = 1",
                 (scope, scope_id),
             ).fetchone()
+            if extend_plus and existing and existing["plan"] != "plus" and existing["valid_until"] > ts:
+                raise ValueError("Нельзя заменить действующий тариф бонусом Plus.")
             if scope == "user" and spec.plan == "plus" and existing is not None and existing["plan"] == "plus":
-                base = max(float(existing["valid_until"]), ts)
-                valid_until = base + dur_days * DAY_SECONDS
+                if is_forever or is_forever_ts(float(existing["valid_until"])):
+                    valid_until = FOREVER_VALID_UNTIL
+                else:
+                    base = max(float(existing["valid_until"]), ts)
+                    valid_until = base + dur_days * DAY_SECONDS
                 db.execute(
                     "UPDATE entitlements SET valid_until = ?, expiry_warned_at = NULL, updated_at = ? WHERE id = ?",
                     (valid_until, ts, existing["id"]),
                 )
                 ent_id = int(existing["id"])
             else:
-                valid_until = ts + dur_days * DAY_SECONDS
+                valid_until = FOREVER_VALID_UNTIL if is_forever else (ts + dur_days * DAY_SECONDS)
                 db.execute(
                     "UPDATE entitlements SET active = 0, updated_at = ? WHERE scope = ? AND scope_id = ? AND active = 1",
                     (ts, scope, scope_id),
@@ -1410,6 +1490,57 @@ class BillingStore:
             self._audit(db, actor_id, "manual_grant", ts, ent_id=ent_id,
                         detail={"target_tg_id": target_tg_id, "sku": sku, "days": dur_days})
             return self._row_ent(db.execute("SELECT * FROM entitlements WHERE id = ?", (ent_id,)).fetchone())
+
+    def revoke_plus(self, actor_id: int, target_tg_id: int, now: float | None = None) -> bool:
+        """Снимает активную подписку Plus у пользователя."""
+        ts = time.time() if now is None else float(now)
+        with self._tx() as db:
+            cur = db.execute(
+                "UPDATE entitlements SET active = 0, updated_at = ? "
+                "WHERE scope = 'user' AND scope_id = ? AND plan = 'plus' AND active = 1",
+                (ts, int(target_tg_id)),
+            )
+            if cur.rowcount > 0:
+                self._audit(db, actor_id, "manual_revoke_plus", ts, detail={"target_tg_id": int(target_tg_id)})
+                return True
+            return False
+
+    def active_plus_user_ids(self, now: float | None = None) -> set[int]:
+        """Множество tg_id пользователей с активным Plus."""
+        ts = time.time() if now is None else float(now)
+        with self._tx(write=False) as db:
+            rows = db.execute(
+                "SELECT DISTINCT scope_id FROM entitlements "
+                "WHERE scope = 'user' AND plan = 'plus' AND active = 1 AND valid_until > ?",
+                (ts,),
+            ).fetchall()
+        return {int(r[0]) for r in rows}
+
+    def list_active_plus(
+        self,
+        now: float | None = None,
+        offset: int = 0,
+        limit: int = 10,
+    ) -> tuple[list[Entitlement], int]:
+        """Страница активных подписок Plus и общее их количество."""
+        ts = time.time() if now is None else float(now)
+        off = max(0, int(offset))
+        lim = max(1, int(limit))
+        with self._tx(write=False) as db:
+            total = int(
+                db.execute(
+                    "SELECT COUNT(*) FROM entitlements "
+                    "WHERE scope = 'user' AND plan = 'plus' AND active = 1 AND valid_until > ?",
+                    (ts,),
+                ).fetchone()[0]
+            )
+            rows = db.execute(
+                "SELECT * FROM entitlements "
+                "WHERE scope = 'user' AND plan = 'plus' AND active = 1 AND valid_until > ? "
+                "ORDER BY valid_until DESC, id DESC LIMIT ? OFFSET ?",
+                (ts, lim, off),
+            ).fetchall()
+        return [self._row_ent(r) for r in rows], total
 
     def revoke_manual(self, actor_id: int, target_tg_id: int, now: float | None = None) -> bool:
         """Снимает активный пользовательский тариф (Plus / B2B) у target_tg_id."""
@@ -1447,7 +1578,7 @@ class BillingStore:
         spec = SKU_CATALOG.get(sku)
         if spec is None or sku in ("trip_solo", "trip_group", "trip_upgrade", "trip_solo_ext30", "trip_group_ext30"):
             raise ValueError("Для отложенной выдачи доступны: plus (plus_7d/plus_30d/plus_90d), b2b_start, b2b_pro.")
-        dur_days = days if (days is not None and days > 0) else spec.max_days
+        dur_days = FOREVER_DAYS if days == FOREVER_DAYS else (days if (days is not None and days > 0) else spec.max_days)
         ts = time.time() if now is None else float(now)
         key = clean.lower()
         with self._tx() as db:
@@ -1604,7 +1735,7 @@ class BillingStore:
     def effective_for_user(self, tg_id: int, now: float | None = None) -> EffectiveTier:
         admins = getattr(self.s, "tg_allowed_ids", set()) or set()
         if int(tg_id) in admins:
-            return tier_for_plan("b2b_pro", settings=self.s, payer_id=int(tg_id))
+            return tier_for_admin(settings=self.s, payer_id=int(tg_id))
         ts = time.time() if now is None else float(now)
         with self._tx(write=False) as db:
             b2b = self._active_ent_in(db, "user", tg_id, ts)
@@ -1630,6 +1761,8 @@ class BillingStore:
                           now: float | None = None) -> EffectiveTier:
         ts = time.time() if now is None else float(now)
         admins = getattr(self.s, "tg_allowed_ids", set()) or set()
+        if (owner_id is not None and int(owner_id) in admins) or int(chat_id) in admins:
+            return tier_for_admin(settings=self.s, payer_id=owner_id or int(chat_id))
         with self._tx(write=False) as db:
             chat_ent = self._active_ent_in(db, "chat", chat_id, ts) if chat_id < 0 else None
             sub_ent = self._active_ent_in(db, "sub", sub_id, ts)
@@ -1651,15 +1784,13 @@ class BillingStore:
                     payer_id=user_ent.payer_id, valid_until=user_ent.valid_until,
                     trip_cap=user_ent.trip_cap, unique_route_cap=user_ent.unique_route_cap, chat_cap=user_ent.chat_cap,
                 )
-        if (owner_id is not None and int(owner_id) in admins) or int(chat_id) in admins:
-            return tier_for_plan("b2b_pro", settings=self.s, payer_id=owner_id or int(chat_id))
         return tier_for_plan("free", settings=self.s)
 
     def paid_personal_slots(self, tg_id: int, now: float | None = None) -> int:
         ts = time.time() if now is None else float(now)
         admins = getattr(self.s, "tg_allowed_ids", set()) or set()
         if int(tg_id) in admins:
-            return 10
+            return ADMIN_UNLIMITED
         with self._tx(write=False) as db:
             user_ent = self._active_ent_in(db, "user", tg_id, ts)
             if user_ent is not None:
@@ -1689,13 +1820,13 @@ class BillingStore:
         ts = time.time() if now is None else float(now)
         free_grp = max(1, int(getattr(self.s, "billing_free_group_trips", 1) or 1))
         admins = getattr(self.s, "tg_allowed_ids", set()) or set()
+        if owner_id is not None and int(owner_id) in admins:
+            return ADMIN_UNLIMITED
         with self._tx(write=False) as db:
             chat_ent = self._active_ent_in(db, "chat", chat_id, ts)
             if chat_ent is not None:
                 return chat_ent.trip_cap
             if owner_id is not None:
-                if int(owner_id) in admins:
-                    return 25
                 owner_ent = self._active_ent_in(db, "user", owner_id, ts)
                 if owner_ent is not None:
                     if owner_ent.plan in ("b2b_start", "b2b_pro"):
@@ -1787,7 +1918,7 @@ class BillingStore:
             return False
 
     def b2b_enabled(self) -> bool:
-        return bool(getattr(self.s, "billing_b2b_enabled", False))
+        return False  # Продажа тарифа закрыта, архивные записи сохранены.
 
     def alert_min_pct_for_sub(self, sub_id: int, now: float | None = None) -> int:
         ts = time.time() if now is None else float(now)
@@ -2064,13 +2195,20 @@ class BillingStore:
             "checks_day": checks_day, "cap_day": cap_day, "load_pct": round(load_pct),
             "uniq_routes": uniq_routes, "dedup_pct": round(dedup_pct), "ff_pct": round(ff_pct),
             "gate_closed": gate_closed, "wl_cnt": wl_cnt,
+            "b2b_enabled": self.b2b_enabled(),
         }
 
 
 # --- Тексты экранов, оферты и поддержки (из docs/monetization/copy-and-legal.md) ---
 
-def paysupport_text(user_id: int, support_contact: str = "") -> str:
+def paysupport_text(user_id: int, support_contact: str = "", *, include_b2b: bool = False) -> str:
     contact = escape(support_contact.strip()) if support_contact.strip() else "владельцу бота"
+    b2b_line = (
+        "\n• Подписку <b>B2B</b> можно отменить в любой момент в /b2b — следующее списание не произойдёт, "
+        "доступ сохранится до конца оплаченного периода."
+        if include_b2b
+        else ""
+    )
     return (
         "<b>Поддержка оплат · Aviaticket</b>\n\n"
         "Оплата в боте проходит через <b>Telegram Stars (⭐)</b>.\n\n"
@@ -2080,14 +2218,19 @@ def paysupport_text(user_id: int, support_contact: str = "") -> str:
         "ID оплаты и суть вопроса.\n\n"
         "<b>Коротко о возвратах:</b>\n"
         "• <b>Aviaticket Plus</b> — разовый доступ на 7 / 30 / 90 дней без автосписаний.\n"
-        "• Если произошёл технический сбой или доступ не активировался — напишите в поддержку с ID оплаты, разберём вручную.\n"
-        "• Подписку <b>B2B</b> можно отменить в любой момент в /b2b — следующее списание не произойдёт, "
-        "доступ сохранится до конца оплаченного периода.\n\n"
+        "• Если произошёл технический сбой или доступ не активировался — напишите в поддержку с ID оплаты, разберём вручную."
+        f"{b2b_line}\n\n"
         "Условия сервиса: /terms"
     )
 
 
-def terms_text() -> str:
+def terms_text(*, include_b2b: bool = False) -> str:
+    b2b_line = (
+        "\n• <b>B2B Старт / Про</b> — подписка на 30 дней с автоматическим продлением через Telegram Stars "
+        "до отмены пользователем в /b2b."
+        if include_b2b
+        else ""
+    )
     return (
         "<b>Условия использования и оплаты · Aviaticket</b>\n\n"
         "<b>1. Что это за сервис</b>\n"
@@ -2104,9 +2247,8 @@ def terms_text() -> str:
         "• <b>Aviaticket Plus (7 / 30 / 90 дней)</b> — разовый платный доступ на выбранный срок без автопродления. "
         "При повторной покупке срок суммируется. Включает быстрый поиск без ограничений, до 15 глубоких поисков в день, "
         "до 5 отслеживаний с закреплением конкретного рейса и приоритетными проверками (30–60 мин), "
-        "историю цен за 30 дней и прогноз снижения цены при наличии данных, а также до 3 общих отслеживаний в беседе и выбор порога 3 / 5 / 10%.\n"
-        "• <b>B2B Старт / Про</b> — подписка на 30 дней с автоматическим продлением через Telegram Stars "
-        "до отмены пользователем в /b2b.\n\n"
+        "историю цен за 30 дней и прогноз снижения цены при наличии данных, а также до 3 общих отслеживаний в беседе и выбор порога 3 / 5 / 10%."
+        f"{b2b_line}\n\n"
         "<b>4. Возвраты</b>\n"
         "Обращения по возвратам рассматриваются индивидуально через /paysupport.\n\n"
         "<b>5. Изменения условий и лимитов</b>\n"
@@ -2240,7 +2382,6 @@ def all_bought_prompt_text(route_label: str, count: int, adults: int) -> str:
 
 
 def format_stars_admin(s: dict[str, Any]) -> str:
-    gate = "ЗАКРЫТ (стоп-кран)" if s.get("gate_closed") else "открыт"
     srv_bar = _progress_bar(s.get("srv_pct", 0))
     ph_bar = _progress_bar(s.get("ph_pct", 0))
     return (
@@ -2255,8 +2396,6 @@ def format_stars_admin(s: dict[str, Any]) -> str:
         f"  — 7 дн.: {s.get('plus_7_cnt', 0)} ({s.get('plus_7_stars', 0)} ⭐)\n"
         f"  — 30 дн.: {s.get('plus_30_cnt', 0)} ({s.get('plus_30_stars', 0)} ⭐)\n"
         f"  — 90 дн.: {s.get('plus_90_cnt', 0)} ({s.get('plus_90_stars', 0)} ⭐)\n"
-        f"• B2B Старт: {s['b2bs_active']} акт. ({s['b2bs_stars']} ⭐)\n"
-        f"• B2B Про: {s['b2bp_active']} / {s['b2bp_cap']} акт. ({s['b2bp_stars']} ⭐)\n\n"
         "Баланс (оценка по $0.013/⭐):\n"
         f"• Доступно к выводу (&gt;21 дн.): <b>{s['avail_stars']} ⭐</b> (${s['avail_usd']:.2f})\n"
         f"• В холде (≤21 дн.): <b>{s['hold_stars']} ⭐</b> (${s['hold_usd']:.2f})\n"
@@ -2268,7 +2407,6 @@ def format_stars_admin(s: dict[str, Any]) -> str:
         f"• Проверок/сут: <b>{s['checks_day']} / {s['cap_day']}</b> ({s['load_pct']}%)\n"
         f"• Уникальных маршрутов: {s['uniq_routes']} (совпадений: {s['dedup_pct']}%)\n"
         f"• Доля flight_filter: {s['ff_pct']}%\n"
-        f"• Стоп-кран B2B Про: <b>{gate}</b>"
     )
 
 
@@ -2303,13 +2441,7 @@ class BillingService:
         if ent is None:
             return
         try:
-            await self.bot.send(
-                chat_id,
-                f"✨ <b>Вам активирован {escape(PLAN_TITLES.get(ent.plan, ent.plan))}!</b>\n"
-                f"Действует до <b>{_fmt_date(ent.valid_until)}</b>.\n\n"
-                "Открыты: глубокий поиск, до 5 отслеживаний с закреплением рейса, "
-                "проверки каждые 30–60 мин, история за 30 дней и прогноз «брать / ждать».",
-            )
+            await self.bot.send(chat_id, _plus_activated_text(ent, granted=True))
         except Exception:
             log.exception("не удалось уведомить пользователя об активации отложенного гранта uid=%s", uid)
 
@@ -2719,10 +2851,10 @@ class BillingService:
             return
         if cmd == "/paysupport":
             contact = getattr(self.bot.s, "billing_support_contact", "") or ""
-            await self.bot.send(chat_id, paysupport_text(uid, contact))
+            await self.bot.send(chat_id, paysupport_text(uid, contact, include_b2b=self.store.b2b_enabled()))
             return
         if cmd == "/terms":
-            await self.bot.send(chat_id, terms_text())
+            await self.bot.send(chat_id, terms_text(include_b2b=self.store.b2b_enabled()))
             return
         if cmd == "/b2b":
             await self._show_b2b(chat_id, uid)
@@ -2739,16 +2871,23 @@ class BillingService:
             days: int | None = None
             sub_id: int | None = None
             if len(parts) == 3:
-                if parts[2].isdecimal():
+                arg = parts[2].strip().lower()
+                if arg in FOREVER_TOKENS:
+                    days = FOREVER_DAYS
+                elif parts[2].isdecimal():
                     days = int(parts[2])
                 else:
                     sku = parts[2]
             elif len(parts) >= 4:
                 sku = parts[2]
-                if not parts[3].isdecimal():
-                    await self.bot.send(chat_id, "⚠️ Число дней должно быть положительным целым числом.")
+                arg = parts[3].strip().lower()
+                if arg in FOREVER_TOKENS:
+                    days = FOREVER_DAYS
+                elif parts[3].isdecimal():
+                    days = int(parts[3])
+                else:
+                    await self.bot.send(chat_id, "⚠️ Укажите число дней (например 7, 30, 90) или forever / навсегда.")
                     return
-                days = int(parts[3])
                 if len(parts) >= 5 and parts[4].isdecimal():
                     sub_id = int(parts[4])
             msg_text = await self._execute_admin_grant(uid, target_raw, sku=sku, days=days, sub_id=sub_id)
@@ -2790,6 +2929,8 @@ class BillingService:
         sub_id: int | None = None,
     ) -> str:
         try:
+            if sku.startswith("b2b_"):
+                return "Тариф больше недоступен."
             tid, uname, rec = self._resolve_target(target_raw)
             if tid is None:
                 assert uname is not None
@@ -2798,7 +2939,7 @@ class BillingService:
                 return (
                     f"⏳ Пользователь <code>@{escape(uname)}</code> ещё не запускал бота.\n"
                     f"Сохранил отложенную выдачу <b>{escape(PLAN_TITLES.get(plan_key, plan_key))}</b> "
-                    f"на <b>{pending['days']} дн.</b> — активируется автоматически, как только он напишет /start."
+                    f"на <b>{_fmt_grant_days(int(pending['days']))}</b> — активируется автоматически, как только он напишет /start."
                 )
             ent = self.store.grant_manual(admin_uid, tid, sku, target_sub_id=sub_id, days=days)
             who = f"@{escape(uname)} (<code>{tid}</code>)" if uname else f"<code>{tid}</code>"
@@ -2807,13 +2948,7 @@ class BillingService:
             notified = ""
             if tid != admin_uid:
                 try:
-                    await self.bot.send(
-                        tid,
-                        f"✨ <b>Вам выдан {escape(PLAN_TITLES.get(ent.plan, ent.plan))}!</b>\n"
-                        f"Действует до <b>{_fmt_date(ent.valid_until)}</b>.\n\n"
-                        "Открыты: глубокий поиск, до 5 отслеживаний с закреплением рейса, "
-                        "проверки каждые 30–60 мин, история за 30 дней и прогноз «брать / ждать».",
-                    )
+                    await self.bot.send(tid, _plus_activated_text(ent, granted=True))
                     notified = "\nУведомление пользователю отправлено."
                 except Exception:
                     notified = "\n<i>Уведомление не доставлено (пользователь ещё не открыл чат с ботом).</i>"
@@ -2853,6 +2988,7 @@ class BillingService:
             "Выберите пользователя из списка или отправьте новым сообщением его <b>ID</b> или <b>@username</b>.",
             "<i>Быстрые команды:</i>",
             "• <code>/grant @username 30</code> — Plus на 30 дн.",
+            "• <code>/grant @username forever</code> — Plus навсегда (∞)",
             "• <code>/grant 123456789 7</code> — Plus на 7 дн.",
             "• <code>/revoke @username</code> — снять тариф",
         ]
@@ -2860,7 +2996,7 @@ class BillingService:
             lines.append("")
             lines.append("<b>⏳ Ожидают старта бота:</b>")
             for p in pending:
-                lines.append(f"• <code>@{escape(p['username_lower'])}</code> — {p['days']} дн.")
+                lines.append(f"• <code>@{escape(p['username_lower'])}</code> — {_fmt_grant_days(int(p['days']))}")
 
         rows: list[list[dict[str, str]]] = []
         for u in candidates:
@@ -2897,7 +3033,10 @@ class BillingService:
             if ent is not None:
                 has_active = True
                 lines.append(f"Сейчас: <b>{escape(PLAN_TITLES.get(ent.plan, ent.plan))}</b> до <b>{_fmt_date(ent.valid_until)}</b>")
-                lines.append("<i>Новая выдача Plus продлит текущий срок.</i>")
+                if is_forever_ts(ent.valid_until):
+                    lines.append("<i>Тариф действует бессрочно (∞).</i>")
+                else:
+                    lines.append("<i>Новая выдача Plus продлит текущий срок.</i>")
             else:
                 lines.append("Сейчас: <b>Бесплатный</b>")
         else:
@@ -2907,12 +3046,12 @@ class BillingService:
             pend = self.store.get_pending_grant(uname)
             if pend is not None:
                 has_active = True
-                lines.append(f"Уже есть отложенная выдача: <b>{pend['days']} дн.</b>")
+                lines.append(f"Уже есть отложенная выдача: <b>{_fmt_grant_days(int(pend['days']))}</b>")
 
         lines.extend(["", "Выберите срок:"])
         rows: list[list[dict[str, str]]] = [
             [_btn("7 дней", f"adm:grant_do:7:{key}"), _btn("30 дней", f"adm:grant_do:30:{key}", "success")],
-            [_btn("90 дней", f"adm:grant_do:90:{key}"), _btn("365 дней", f"adm:grant_do:365:{key}")],
+            [_btn("90 дней", f"adm:grant_do:90:{key}"), _btn("∞ Навсегда", f"adm:grant_do:0:{key}", "primary")],
         ]
         if has_active:
             rows.append([_btn("🗑 Снять тариф", f"adm:revoke_do:{key}", "danger")])
@@ -3086,7 +3225,7 @@ class BillingService:
             elif active:
                 status = f"<b>Plus активен до {_fmt_date(active.valid_until)}</b>"
             if admin:
-                status = (status + "\n" if status else "") + "<i>Админ-доступ · лимиты сняты</i>"
+                status = (status + "\n" if status else "") + "<i>Админ-доступ (до ∞) · все ограничения сняты</i>"
 
             if screen == "pay:compare":
                 if private and not status:
@@ -3094,12 +3233,11 @@ class BillingService:
                 page = plus.comparison(free, status, images=images)
             else:
                 business = ""
-                if private and (self.store.b2b_enabled() or b2b or admin):
-                    business = "Кабинет B2B" if b2b else "B2B для туров и каналов"
                 page = plus.overview(
                     status=status, renew=bool(active), business=business,
                     prices={d: SKU_CATALOG[f"plus_{d}d"].stars for d in (7, 30, 90)},
                     images=images,
+                    forever=bool(active and is_forever_ts(active.valid_until)),
                 )
         await self.bot.cloud.delivery.publish(chat_id, page, edit_mid, photo)
 
@@ -3254,28 +3392,7 @@ class BillingService:
             )
             return
 
-        if not self.store.b2b_enabled() and uid not in self.bot.s.tg_allowed_ids:
-            await self.bot.send(
-                chat_id,
-                "Тарифы для организаторов туров и каналов сейчас в закрытом доступе.\n"
-                "Для личных поездок и бесед доступен <b>Aviaticket Plus</b> (от 75 ⭐).\n"
-                "Если нужен корпоративный доступ — напишите в /paysupport.",
-            )
-            return
-
-        start_open = self.is_b2b_open("b2b_start")
-        pro_open = self.is_b2b_open("b2b_pro")
-        rows: list[list[dict[str, str]]] = []
-        if start_open:
-            rows.append([_btn("B2B Старт · 1 000 ⭐ / 30 дн.", "pay:buy:b2b_start", "success")])
-        else:
-            rows.append([_btn("Лист ожидания · Старт", "b2b:waitlist:b2b_start")])
-        if pro_open:
-            rows.append([_btn("B2B Про · 2 500 ⭐ / 30 дн.", "pay:buy:b2b_pro", "primary")])
-        else:
-            rows.append([_btn("Лист ожидания · Про", "b2b:waitlist:b2b_pro")])
-        rows.append([_btn("Условия и возвраты", "pay:terms"), _btn("‹ К подпискам", "pay:menu")])
-        await self.bot.send(chat_id, b2b_storefront_text(), reply_markup={"inline_keyboard": rows})
+        await self._show_subscriptions_menu(chat_id, uid)
 
     def _b2b_counts(self, uid: int, chats: list[Entitlement]) -> tuple[int, int]:
         subs = getattr(self.bot, "subs", None)
@@ -3328,7 +3445,7 @@ class BillingService:
                 rows = [[_btn("ℹ️ Условия", "pay:terms"), _btn("‹ К подпискам", "pay:menu")]] if chat_id > 0 else None
                 await self._reply(
                     chat_id,
-                    paysupport_text(uid, contact),
+                    paysupport_text(uid, contact, include_b2b=self.store.b2b_enabled()),
                     reply_markup={"inline_keyboard": rows} if rows else None,
                     edit_mid=edit_mid,
                 )
@@ -3387,7 +3504,7 @@ class BillingService:
                 rows = [[_btn("✉️ Поддержка", "pay:support"), _btn("‹ К подпискам", "pay:menu")]] if chat_id > 0 else None
                 await self._reply(
                     chat_id,
-                    terms_text(),
+                    terms_text(include_b2b=self.store.b2b_enabled()),
                     reply_markup={"inline_keyboard": rows} if rows else None,
                     edit_mid=edit_mid,
                 )
@@ -3396,10 +3513,8 @@ class BillingService:
                 await _ack()
                 await self._show_b2b(chat_id, uid)
                 return
-            if data.startswith("b2b:waitlist:"):
-                plan = data.split(":", 2)[2]
-                self.store.add_waitlist(uid, plan, username=user.get("username"))
-                await _ack("Записали в лист ожидания!", alert=True)
+            if data.startswith(("b2b:waitlist:", "pay:buy:b2b_")):
+                await _ack("Тариф больше недоступен.", alert=True)
                 return
             if data == "b2b:cancel_ask":
                 ent = self.store.active_b2b_for_user(uid)

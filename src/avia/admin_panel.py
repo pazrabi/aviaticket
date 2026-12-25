@@ -73,35 +73,25 @@ def truncate_text(text: str, max_chars: int = 3800) -> str:
     return cut + "\n\n… [часть данных обрезана]"
 
 
-def make_home_keyboard(*, billing_enabled: bool = False) -> dict[str, Any]:
-    """Inline-кнопки главного меню (по 2 в ряд)."""
+def make_home_keyboard(*, billing_enabled: bool = True) -> dict[str, Any]:
+    """Inline-кнопки главного меню Админки v2 (6 разделов + Обновить)."""
     rows = [
         [
-            {"text": "📊 Обзор", "callback_data": "adm:over"},
-            {"text": "🌐 Парсинг", "callback_data": "adm:parse:24h"},
+            {"text": "📣 Рассылка", "callback_data": "adm:bc"},
+            {"text": "👥 Люди и Plus", "callback_data": "adm:crm"},
         ],
         [
-            {"text": "👥 Пользователи", "callback_data": "adm:users"},
-            {"text": "🗄 База", "callback_data": "adm:db"},
+            {"text": "🌐 Парсинг и Флот", "callback_data": "adm:fleet"},
+            {"text": "💰 Звёзды", "callback_data": "adm:stars"},
         ],
         [
-            {"text": "🎫 Билеты", "callback_data": "adm:tickets"},
-            {"text": "🔔 Подписки", "callback_data": "adm:subs"},
+            {"text": "📊 Аналитика", "callback_data": "adm:analytics"},
+            {"text": "⚙️ Система", "callback_data": "adm:sys"},
         ],
         [
-            {"text": "📱 Телефоны", "callback_data": "adm:ph"},
-            {"text": "🛟 Бэкапы", "callback_data": "adm:backup"},
+            {"text": "🔄 Обновить", "callback_data": "adm:home"},
         ],
     ]
-    if billing_enabled:
-        rows.append([
-            {"text": "💰 Звёзды", "callback_data": "adm:stars"},
-            {"text": "🔄 Обновить", "callback_data": "adm:home"},
-        ])
-    else:
-        rows.append([
-            {"text": "🔄 Обновить", "callback_data": "adm:home"},
-        ])
     return {"inline_keyboard": rows}
 
 
@@ -111,7 +101,7 @@ def make_section_keyboard(section: str, period: str = "24h") -> dict[str, Any]:
         return {
             "inline_keyboard": [
                 [
-                    {"text": "◀ Назад", "callback_data": "adm:home"},
+                    {"text": "◀ К флоту", "callback_data": "adm:fleet"},
                     {"text": "🔄 Обновить", "callback_data": "adm:ph"},
                 ],
             ]
@@ -130,7 +120,7 @@ def make_section_keyboard(section: str, period: str = "24h") -> dict[str, Any]:
                     {"text": "🧭 Порядок телефонов", "callback_data": "adm:ord"},
                 ],
                 [
-                    {"text": "◀ Назад", "callback_data": "adm:home"},
+                    {"text": "◀ К флоту", "callback_data": "adm:fleet"},
                     {"text": "🔄 Обновить", "callback_data": f"adm:parse:{period}"},
                 ],
             ]
@@ -139,7 +129,7 @@ def make_section_keyboard(section: str, period: str = "24h") -> dict[str, Any]:
         return {
             "inline_keyboard": [
                 [
-                    {"text": "◀ К парсингу", "callback_data": "adm:parse:24h"},
+                    {"text": "◀ К флоту", "callback_data": "adm:fleet"},
                     {"text": "🔄 Обновить", "callback_data": "adm:health"},
                 ],
             ]
@@ -148,7 +138,7 @@ def make_section_keyboard(section: str, period: str = "24h") -> dict[str, Any]:
         return {
             "inline_keyboard": [
                 [
-                    {"text": "◀ К парсингу", "callback_data": "adm:parse:24h"},
+                    {"text": "◀ К флоту", "callback_data": "adm:fleet"},
                     {"text": "🔄 Обновить", "callback_data": "adm:ord"},
                 ],
             ]
@@ -158,18 +148,26 @@ def make_section_keyboard(section: str, period: str = "24h") -> dict[str, Any]:
             "inline_keyboard": [
                 [{"text": "💾 Сделать бэкап сейчас", "callback_data": "adm:backup_now"}],
                 [
-                    {"text": "◀ Назад", "callback_data": "adm:home"},
+                    {"text": "◀ В систему", "callback_data": "adm:sys"},
                     {"text": "🔄 Обновить", "callback_data": "adm:backup"},
                 ],
             ]
         }
-    if section == "users":
+    if section == "db":
         return {
             "inline_keyboard": [
-                [{"text": "🎁 Выдать Plus", "callback_data": "adm:grant"}],
                 [
-                    {"text": "◀ Назад", "callback_data": "adm:home"},
-                    {"text": "🔄 Обновить", "callback_data": "adm:users"},
+                    {"text": "◀ В систему", "callback_data": "adm:sys"},
+                    {"text": "🔄 Обновить", "callback_data": "adm:db"},
+                ],
+            ]
+        }
+    if section in ("tickets", "subs", "forecast", "over"):
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "◀ В аналитику", "callback_data": "adm:analytics"},
+                    {"text": "🔄 Обновить", "callback_data": f"adm:{section}"},
                 ],
             ]
         }
@@ -177,19 +175,9 @@ def make_section_keyboard(section: str, period: str = "24h") -> dict[str, Any]:
         return {
             "inline_keyboard": [
                 [{"text": "🎁 Выдать Plus", "callback_data": "adm:grant"}],
-                [{"text": "📋 Лист ожидания B2B", "callback_data": "adm:waitlist"}],
                 [
                     {"text": "◀ Назад", "callback_data": "adm:home"},
                     {"text": "🔄 Обновить", "callback_data": "adm:stars"},
-                ],
-            ]
-        }
-    if section == "waitlist":
-        return {
-            "inline_keyboard": [
-                [
-                    {"text": "◀ К звёздам", "callback_data": "adm:stars"},
-                    {"text": "🔄 Обновить", "callback_data": "adm:waitlist"},
                 ],
             ]
         }
@@ -203,12 +191,94 @@ def make_section_keyboard(section: str, period: str = "24h") -> dict[str, Any]:
     }
 
 
-def build_home() -> str:
-    """Главный экран панели разработчика."""
-    return (
-        "🛠 <b>Панель разработчика</b>\n\n"
-        "Выберите раздел для просмотра информации:"
-    )
+def build_home(ctx: dict[str, Any] | None = None) -> str:
+    """Главный экран Админки v2: живой дашборд без лишних кликов."""
+    if not ctx:
+        return (
+            "🛠 <b>Панель разработчика</b>\n\n"
+            "Выберите раздел для просмотра информации:"
+        )
+
+    maint = bool(ctx.get("maintenance", False))
+    phones_on = int(ctx.get("phones_online", 0))
+    phones_tot = int(ctx.get("phones_total", 0))
+    site_ok_pct = ctx.get("site_ok_pct")
+    degraded = ctx.get("degraded_sites") or []
+
+    if maint:
+        light = "🟡"
+    elif (phones_tot > 0 and phones_on == 0) or (site_ok_pct is not None and site_ok_pct < 50):
+        light = "🔴"
+    elif (phones_tot > 0 and phones_on < phones_tot) or degraded or (site_ok_pct is not None and site_ok_pct < 80):
+        light = "🟡"
+    else:
+        light = "🟢"
+
+    lines = [f"🛠 <b>Панель разработчика</b> {light}"]
+    if maint:
+        lines.append("🚧 <b>РЕЖИМ ТЕХРАБОТ ВКЛЮЧЁН</b> (доступ только админам)")
+    lines.append("")
+
+    # Статус-светофор
+    uptime_str = format_uptime(ctx.get("uptime_seconds", 0.0))
+    ph_str = f"{phones_on}/{phones_tot}" if phones_tot > 0 else "—"
+    busy_cnt = int(ctx.get("busy_searches", 0))
+    q_info = ctx.get("search_queue") or {}
+    q_act = int(q_info.get("active", 0))
+    q_cap = int(q_info.get("capacity", 0))
+    q_wait = q_info.get("waiting") or {}
+    w_tot = int(q_wait.get(0, 0)) + int(q_wait.get(1, 0)) + int(q_wait.get(2, 0))
+
+    lines.append(f"⏱ Аптайм: <b>{uptime_str}</b> · 📱 Телефоны: <b>{ph_str}</b>")
+    if q_cap > 0:
+        lines.append(f"🔎 Сейчас: поисков <b>{busy_cnt}</b> · очередь <b>{q_act}/{q_cap}</b> (ждут: {w_tot})")
+    else:
+        lines.append(f"🔎 Сейчас: поисков <b>{busy_cnt}</b>")
+
+    # За сегодня
+    lines.append("")
+    lines.append("<b>За сегодня:</b>")
+    s_today = int(ctx.get("searches_today", 0))
+    bg_info = escape(str(ctx.get("bg_searches", "выключен")))
+    lines.append(f"• Поисков: люди <b>{s_today}</b> · фон {bg_info}")
+
+    u_new = int(ctx.get("users_new_24h", 0))
+    u_act = int(ctx.get("users_active_24h", 0))
+    u_tot = int(ctx.get("users_total", 0))
+    plus_act = ctx.get("plus_active")
+    plus_part = f" · ✨ Plus: <b>{plus_act}</b>" if plus_act is not None else ""
+    lines.append(f"• Люди: +{u_new} новых · {u_act} акт. 24ч (всего {u_tot}){plus_part}")
+
+    serpapi = ctx.get("serpapi_quota")
+    if isinstance(serpapi, dict):
+        used = int(serpapi.get("used", 0))
+        limit = serpapi.get("limit")
+        if limit:
+            lines.append(f"• Google Flights (SerpApi): <b>{used}/{int(limit)}</b> за месяц")
+        else:
+            lines.append(f"• Google Flights (SerpApi): <b>{used}</b> за месяц")
+
+    # Здоровье сайтов (24 ч)
+    lines.append("")
+    site_runs = int(ctx.get("site_runs_24h", 0))
+    if site_runs > 0 and site_ok_pct is not None:
+        lines.append(f"<b>Сайты (24 ч):</b> ок <b>{site_ok_pct}%</b> ({site_runs} запусков)")
+        for item in degraded[:5]:
+            s_name = escape(str(item.get("site", "—")))
+            pct = int(item.get("ok_pct", 0))
+            fail = int(item.get("failed", 0))
+            capt = int(item.get("captcha", 0))
+            extra = []
+            if fail:
+                extra.append(f"ошибок {fail}")
+            if capt:
+                extra.append(f"капч {capt}")
+            extra_str = f" ({', '.join(extra)})" if extra else ""
+            lines.append(f"  ⚠️ <b>{s_name}</b>: ок {pct}%{extra_str}")
+    else:
+        lines.append("<b>Сайты (24 ч):</b> данных пока нет")
+
+    return truncate_text("\n".join(lines))
 
 
 def build_overview(ctx: dict[str, Any]) -> str:
@@ -1023,7 +1093,7 @@ def make_phones_keyboard(phones: list[dict[str, Any]]) -> dict[str, Any]:
 
     rows.append(
         [
-            {"text": "◀ Назад", "callback_data": "adm:home"},
+            {"text": "◀ К флоту", "callback_data": "adm:fleet"},
             {"text": "🔄 Обновить", "callback_data": "adm:ph"},
         ]
     )
@@ -1037,15 +1107,628 @@ def build_stars(ctx: dict[str, Any]) -> str:
     return truncate_text(format_stars_admin(ctx))
 
 
-def build_waitlist(rows: list[dict[str, Any]]) -> str:
-    """Лист ожидания B2B."""
-    lines = ["📋 <b>Лист ожидания B2B</b>", ""]
-    if not rows:
-        lines.append("Пока пусто.")
-    else:
-        for row in rows:
-            uname = f"@{escape(row['username'])}" if row.get("username") else "без username"
-            dt = datetime.fromtimestamp(float(row["created_at"])).strftime("%d.%m %H:%M")
-            lines.append(f"• <code>{row['tg_id']}</code> ({uname}) · {escape(str(row['plan']))} · {dt}")
+# ---------------------------------------------------------------------------
+# Админка v2: 📣 Рассылка, 👥 Люди и Plus (CRM), 🌐 Флот, 📊 Аналитика, ⚙️ Система
+# ---------------------------------------------------------------------------
+
+AUDIENCE_LABELS: dict[str, str] = {
+    "all": "Всем (кроме заблокированных)",
+    "free": "Только Free (без Plus и не админы)",
+    "plus": "Только с Plus",
+    "act7": "Активные за 7 дн.",
+    "sleep7": "Спящие (>7 дн.)",
+}
+
+
+def format_plus_until(valid_until: float | None, *, is_infinite: bool = False) -> str:
+    if is_infinite:
+        return "∞"
+    if valid_until is None:
+        return "—"
+    return datetime.fromtimestamp(float(valid_until)).strftime("%d.%m.%Y")
+
+
+def _progress_bar(done: int, total: int, width: int = 10) -> str:
+    if total <= 0:
+        return "[" + "░" * width + "] 0%"
+    ratio = max(0.0, min(1.0, done / total))
+    filled = int(round(ratio * width))
+    pct = int(round(ratio * 100))
+    return f"[{'█' * filled}{'░' * (width - filled)}] {pct}%"
+
+
+# --- 📣 Мастер рассылок ---
+
+
+def build_broadcast_menu(counts: dict[str, int], last_bc: dict[str, Any] | None = None) -> str:
+    lines = [
+        "📣 <b>Мастер рассылок</b>",
+        "",
+        "Выберите аудиторию (точное число получателей):",
+        f"• Всем: <b>{counts.get('all', 0)}</b>",
+        f"• Только Free: <b>{counts.get('free', 0)}</b>",
+        f"• Только с Plus: <b>{counts.get('plus', 0)}</b>",
+        f"• Активные 7 дн.: <b>{counts.get('act7', 0)}</b> · Спящие &gt;7 дн.: <b>{counts.get('sleep7', 0)}</b>",
+    ]
+    if last_bc:
+        dt_str = datetime.fromtimestamp(float(last_bc["created_at"])).strftime("%d.%m %H:%M")
+        aud = AUDIENCE_LABELS.get(str(last_bc.get("audience", "")), str(last_bc.get("audience", "—")))
+        lines.append("")
+        lines.append(
+            f"Последняя рассылка ({dt_str}, {escape(aud)}): "
+            f"доставлено {last_bc.get('delivered', 0)} · можно отозвать ({last_bc.get('message_count', 0)})"
+        )
     return truncate_text("\n".join(lines))
 
+
+def make_broadcast_menu_keyboard(
+    counts: dict[str, int],
+    last_bc: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    rows: list[list[dict[str, str]]] = [
+        [{"text": f"👥 Всем ({counts.get('all', 0)})", "callback_data": "adm:bc:aud:all"}],
+        [
+            {"text": f"🆓 Только Free ({counts.get('free', 0)})", "callback_data": "adm:bc:aud:free"},
+            {"text": f"✨ Только Plus ({counts.get('plus', 0)})", "callback_data": "adm:bc:aud:plus"},
+        ],
+        [
+            {"text": f"🔥 Активные 7 дн. ({counts.get('act7', 0)})", "callback_data": "adm:bc:aud:act7"},
+            {"text": f"😴 Спящие >7 дн. ({counts.get('sleep7', 0)})", "callback_data": "adm:bc:aud:sleep7"},
+        ],
+    ]
+    if last_bc and int(last_bc.get("message_count", 0)) > 0:
+        rows.append([
+            {
+                "text": f"🗑 Отозвать последнюю рассылку ({last_bc['message_count']})",
+                "callback_data": "adm:bc:revoke",
+            }
+        ])
+    rows.append([
+        {"text": "◀ Назад", "callback_data": "adm:home"},
+        {"text": "🔄 Обновить", "callback_data": "adm:bc"},
+    ])
+    return {"inline_keyboard": rows}
+
+
+def build_broadcast_content_prompt(audience: str, recipient_count: int) -> str:
+    label = AUDIENCE_LABELS.get(audience, audience)
+    return (
+        "📣 <b>Рассылка — шаг 2: Контент</b>\n\n"
+        f"Аудитория: <b>{escape(label)}</b> ({recipient_count} чел.)\n\n"
+        "Отправьте сообщение боту как обычно:\n"
+        "• текст (форматирование Telegram сохранится)\n"
+        "• или фото с подписью"
+    )
+
+
+def make_broadcast_cancel_keyboard(back_cb: str = "adm:bc") -> dict[str, Any]:
+    return {"inline_keyboard": [[{"text": "❌ Отмена", "callback_data": back_cb}]]}
+
+
+def build_broadcast_options(draft: dict[str, Any]) -> str:
+    aud = AUDIENCE_LABELS.get(str(draft.get("audience", "all")), str(draft.get("audience", "all")))
+    cnt = int(draft.get("recipient_count", 0))
+    kind = "🖼 Фото с подписью" if draft.get("photo_file_id") else "📝 Текст"
+    btn_label = draft.get("button_label") or "без кнопки"
+    bonus_days = int(draft.get("bonus_plus_days") or 0)
+    bonus_str = f"🎁 +{bonus_days} дн. Plus каждому" if bonus_days > 0 else "без бонуса"
+    lines = [
+        "📣 <b>Рассылка — шаг 3: Опции</b>",
+        "",
+        f"• Аудитория: <b>{escape(aud)}</b> ({cnt} чел.)",
+        f"• Контент: {kind}",
+        f"• Кнопка под постом: <b>{escape(str(btn_label))}</b>",
+        f"• Бонус Plus: <b>{escape(bonus_str)}</b>",
+        "",
+        "Настройте кнопку и бонус, затем нажмите «👁 Предпросмотр».",
+    ]
+    return truncate_text("\n".join(lines))
+
+
+def make_broadcast_options_keyboard(draft: dict[str, Any], *, billing_enabled: bool = True) -> dict[str, Any]:
+    btn_kind = draft.get("button_kind") or "none"
+    bonus_days = int(draft.get("bonus_plus_days") or 0)
+
+    def _m(active: bool, label: str) -> str:
+        return f"• {label} •" if active else label
+
+    rows: list[list[dict[str, str]]] = [
+        [
+            {"text": _m(btn_kind == "search", "🔎 Найти билеты"), "callback_data": "adm:bc:btn:search"},
+            {"text": _m(btn_kind == "plus", "✨ Подписка Plus"), "callback_data": "adm:bc:btn:plus"},
+        ],
+        [
+            {"text": _m(btn_kind == "url", "🔗 Своя ссылка"), "callback_data": "adm:bc:btn:url"},
+            {"text": _m(btn_kind == "none", "❌ Без кнопки"), "callback_data": "adm:bc:btn:none"},
+        ],
+    ]
+    if billing_enabled:
+        rows.append([
+            {"text": _m(bonus_days == 7, "🎁 +7 дн. Plus"), "callback_data": "adm:bc:bonus:7"},
+            {"text": _m(bonus_days == 30, "🎁 +30 дн. Plus"), "callback_data": "adm:bc:bonus:30"},
+            {"text": _m(bonus_days == 0, "Без бонуса"), "callback_data": "adm:bc:bonus:0"},
+        ])
+    rows.append([
+        {"text": "👁 Предпросмотр", "callback_data": "adm:bc:preview"},
+    ])
+    rows.append([
+        {"text": "✏️ Новый текст", "callback_data": f"adm:bc:aud:{draft.get('audience', 'all')}"},
+        {"text": "❌ Отмена", "callback_data": "adm:bc:cancel"},
+    ])
+    return {"inline_keyboard": rows}
+
+
+def build_broadcast_custom_url_prompt() -> str:
+    return (
+        "🔗 <b>Своя кнопка-ссылка</b>\n\n"
+        "Отправьте текст кнопки и ссылку через вертикальную черту:\n"
+        "<code>Открыть сайт | https://example.com</code>"
+    )
+
+
+def build_broadcast_confirm(draft: dict[str, Any]) -> str:
+    aud = AUDIENCE_LABELS.get(str(draft.get("audience", "all")), str(draft.get("audience", "all")))
+    cnt = int(draft.get("recipient_count", 0))
+    btn_label = draft.get("button_label") or "без кнопки"
+    bonus_days = int(draft.get("bonus_plus_days") or 0)
+    lines = [
+        "✅ <b>Подтверждение рассылки</b>",
+        "",
+        "Предпросмотр отправлен выше ☝️",
+        "",
+        f"• Аудитория: <b>{escape(aud)}</b>",
+        f"• Получателей: <b>{cnt}</b>",
+        f"• Кнопка: {escape(str(btn_label))}",
+    ]
+    if bonus_days > 0:
+        lines.append(f"• Бонус: <b>+{bonus_days} дн. Plus</b> будет выдан в БД при доставке")
+    lines.append("")
+    lines.append("Запустить отправку?")
+    return "\n".join(lines)
+
+
+def make_broadcast_confirm_keyboard(recipient_count: int) -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [{"text": f"🚀 Отправить ({recipient_count})", "callback_data": "adm:bc:send"}],
+            [
+                {"text": "⚙️ Опции", "callback_data": "adm:bc:opts"},
+                {"text": "❌ Отмена", "callback_data": "adm:bc:cancel"},
+            ],
+        ]
+    }
+
+
+def build_broadcast_progress(done: int, total: int, delivered: int, blocked: int, errors: int) -> str:
+    bar = _progress_bar(done, total)
+    return (
+        "📣 <b>Отправка рассылки…</b>\n\n"
+        f"{bar} ({done}/{total})\n"
+        f"✅ Доставлено: {delivered} · 🚫 Заблокировали: {blocked} · ⚠️ Ошибок: {errors}"
+    )
+
+
+def build_broadcast_report(
+    total: int,
+    delivered: int,
+    blocked: int,
+    errors: int,
+    *,
+    bonus_granted: int = 0,
+    bonus_days: int = 0,
+) -> str:
+    lines = [
+        "📣 <b>Рассылка завершена</b>",
+        "",
+        f"• Всего получателей: <b>{total}</b>",
+        f"• ✅ Доставлено: <b>{delivered}</b>",
+        f"• 🚫 Заблокировали бота (помечены blocked=1): <b>{blocked}</b>",
+        f"• ⚠️ Ошибки: <b>{errors}</b>",
+    ]
+    if bonus_days > 0:
+        lines.append(f"• 🎁 Выдано Plus (+{bonus_days} дн.): <b>{bonus_granted}</b>")
+    return "\n".join(lines)
+
+
+def make_broadcast_report_keyboard(can_revoke: bool = True) -> dict[str, Any]:
+    rows: list[list[dict[str, str]]] = []
+    if can_revoke:
+        rows.append([{"text": "🗑 Отозвать рассылку", "callback_data": "adm:bc:revoke"}])
+    rows.append([
+        {"text": "📣 К рассылкам", "callback_data": "adm:bc"},
+        {"text": "🏠 Главная", "callback_data": "adm:home"},
+    ])
+    return {"inline_keyboard": rows}
+
+
+def build_broadcast_revoke_confirm(last_bc: dict[str, Any]) -> str:
+    dt_str = datetime.fromtimestamp(float(last_bc["created_at"])).strftime("%d.%m %H:%M")
+    return (
+        "🗑 <b>Отозвать последнюю рассылку?</b>\n\n"
+        f"Отправлена: {dt_str}\n"
+        f"Сообщений к удалению: <b>{last_bc.get('message_count', 0)}</b>\n\n"
+        "Бот удалит эти сообщения у всех получателей."
+    )
+
+
+def make_broadcast_revoke_confirm_keyboard() -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [{"text": "✅ Да, удалить у всех", "callback_data": "adm:bc:revoke_ok"}],
+            [{"text": "❌ Отмена", "callback_data": "adm:bc"}],
+        ]
+    }
+
+
+# --- 👥 Люди и Plus (мини-CRM) ---
+
+
+def build_crm_hub(ctx: dict[str, Any]) -> str:
+    lines = [
+        "👥 <b>Люди и Plus</b>",
+        "",
+        f"Всего: <b>{ctx.get('total', 0)}</b> · Заблокировано: {ctx.get('blocked', 0)}",
+        f"Новых: 24 ч — {ctx.get('new_24h', 0)} · 7 дн — {ctx.get('new_7d', 0)}",
+        f"Активных: 24 ч — {ctx.get('active_24h', 0)} · 7 дн — {ctx.get('active_7d', 0)}",
+        f"Поисков всего: {ctx.get('searches', 0)}",
+    ]
+    if ctx.get("plus_active") is not None:
+        lines.append(f"✨ Активных Plus: <b>{ctx['plus_active']}</b>")
+    return truncate_text("\n".join(lines))
+
+
+def make_crm_hub_keyboard(plus_count: int = 0, *, billing_enabled: bool = True) -> dict[str, Any]:
+    rows: list[list[dict[str, str]]] = []
+    if billing_enabled:
+        rows.append([{"text": f"✨ Все с Plus ({plus_count})", "callback_data": "adm:crm:plus:0"}])
+    rows.append([{"text": "🔍 Поиск (@username или ID)", "callback_data": "adm:crm:search"}])
+    rows.append([
+        {"text": "🕒 Последние активные", "callback_data": "adm:crm:recent:0"},
+        {"text": "🏆 Топ поисков", "callback_data": "adm:crm:top"},
+    ])
+    rows.append([
+        {"text": "◀ Назад", "callback_data": "adm:home"},
+        {"text": "🔄 Обновить", "callback_data": "adm:crm"},
+    ])
+    return {"inline_keyboard": rows}
+
+
+def build_crm_search_prompt() -> str:
+    return (
+        "🔍 <b>Поиск пользователя</b>\n\n"
+        "Отправьте Telegram ID (например <code>123456789</code>) или <code>@username</code>."
+    )
+
+
+def build_crm_user_list(
+    title: str,
+    items: list[dict[str, Any]],
+    page: int,
+    total: int,
+    page_size: int = 8,
+) -> str:
+    pages = max(1, (total + page_size - 1) // page_size)
+    lines = [f"{title} (стр. {page + 1}/{pages}, всего {total})", ""]
+    if not items:
+        lines.append("Список пуст.")
+    else:
+        for item in items:
+            uid = item["tg_id"]
+            label = escape(str(item.get("label", uid)))
+            meta = escape(str(item.get("meta", "")))
+            lines.append(f"• <code>{uid}</code> {label}" + (f" · {meta}" if meta else ""))
+        lines.append("")
+        lines.append("Нажмите на пользователя ниже, чтобы открыть карточку:")
+    return truncate_text("\n".join(lines))
+
+
+def make_crm_user_list_keyboard(
+    items: list[dict[str, Any]],
+    prefix: str,
+    page: int,
+    total: int,
+    page_size: int = 8,
+) -> dict[str, Any]:
+    rows: list[list[dict[str, str]]] = []
+    for item in items:
+        uid = item["tg_id"]
+        btn_text = str(item.get("btn", str(uid)))[:48]
+        rows.append([{"text": btn_text, "callback_data": f"adm:u:{uid}"}])
+
+    nav: list[dict[str, str]] = []
+    if page > 0:
+        nav.append({"text": "◀ Пред.", "callback_data": f"{prefix}:{page - 1}"})
+    if (page + 1) * page_size < total:
+        nav.append({"text": "След. ▶", "callback_data": f"{prefix}:{page + 1}"})
+    if nav:
+        rows.append(nav)
+
+    rows.append([
+        {"text": "◀ К людям", "callback_data": "adm:crm"},
+        {"text": "🏠 Главная", "callback_data": "adm:home"},
+    ])
+    return {"inline_keyboard": rows}
+
+
+def build_user_card(ctx: dict[str, Any]) -> str:
+    u = ctx["user"]
+    uname = f"@{escape(u.username)}" if u.username else "без username"
+    fname = escape(u.first_name or "—")
+    created_str = datetime.fromtimestamp(u.created_at).strftime("%d.%m.%Y %H:%M")
+    seen_str = datetime.fromtimestamp(u.last_seen_at).strftime("%d.%m.%Y %H:%M")
+    status_badge = "🚫 Заблокирован" if u.blocked else "✅ Активен"
+    if ctx.get("is_admin"):
+        status_badge += " · 👑 Админ"
+
+    plan_str = escape(str(ctx.get("plan_label", "Free")))
+    today_cnt = int(ctx.get("searches_today", 0))
+    subs_list = ctx.get("active_subs") or []
+
+    lines = [
+        f"👤 <b>Карточка пользователя</b>",
+        "",
+        f"• ID: <code>{u.tg_id}</code>",
+        f"• Имя: {fname} ({uname})",
+        f"• Статус: {status_badge}",
+        f"• Тариф: <b>{plan_str}</b>",
+        f"• Вход: {created_str}",
+        f"• Был в боте: {seen_str}",
+        f"• Поисков: сегодня <b>{today_cnt}</b> · всего <b>{u.total_searches}</b>",
+        f"• Активных отслеживаний: <b>{len(subs_list)}</b>",
+    ]
+    for sub in subs_list[:5]:
+        orig = escape(city_name(getattr(sub, "origin", "")))
+        dest = escape(city_name(getattr(sub, "destination", "")))
+        dep = getattr(sub, "depart", None)
+        dep_s = dep.strftime("%d.%m") if hasattr(dep, "strftime") else str(dep or "")
+        lines.append(f"  🔔 {orig} → {dest} ({dep_s})")
+    return truncate_text("\n".join(lines))
+
+
+def make_user_card_keyboard(
+    tg_id: int,
+    *,
+    has_plus: bool,
+    blocked: bool,
+    billing_enabled: bool = True,
+) -> dict[str, Any]:
+    rows: list[list[dict[str, str]]] = []
+    if billing_enabled:
+        rows.append([
+            {"text": "🎁 +7д", "callback_data": f"adm:u:{tg_id}:plus:7"},
+            {"text": "🎁 +30д", "callback_data": f"adm:u:{tg_id}:plus:30"},
+            {"text": "🎁 +90д", "callback_data": f"adm:u:{tg_id}:plus:90"},
+            {"text": "🎁 ∞", "callback_data": f"adm:u:{tg_id}:plus:inf"},
+        ])
+        if has_plus:
+            rows.append([{"text": "🗑 Снять Plus", "callback_data": f"adm:u:{tg_id}:plus:off"}])
+    block_btn = (
+        {"text": "✅ Разблокировать", "callback_data": f"adm:u:{tg_id}:unblock"}
+        if blocked
+        else {"text": "🚫 Заблокировать", "callback_data": f"adm:u:{tg_id}:block"}
+    )
+    rows.append([
+        {"text": "✉️ Написать от бота", "callback_data": f"adm:u:{tg_id}:dm"},
+        block_btn,
+    ])
+    rows.append([
+        {"text": "◀ К людям", "callback_data": "adm:crm"},
+        {"text": "🔄 Обновить", "callback_data": f"adm:u:{tg_id}"},
+    ])
+    return {"inline_keyboard": rows}
+
+
+def build_dm_prompt(tg_id: int, label: str) -> str:
+    return (
+        f"✉️ <b>Сообщение пользователю</b> <code>{tg_id}</code> ({escape(label)})\n\n"
+        "Отправьте текст или фото с подписью — бот перешлёт это сообщение пользователю от своего имени."
+    )
+
+
+# --- 🌐 Парсинг и Флот + ⚡ Тест парсеров ---
+
+
+def build_fleet_hub(ctx: dict[str, Any]) -> str:
+    lines = ["🌐 <b>Парсинг и Флот</b>", ""]
+    ph_on = int(ctx.get("phones_online", 0))
+    ph_tot = int(ctx.get("phones_total", 0))
+    ph_str = f"{ph_on}/{ph_tot} онлайн" if ph_tot > 0 else "нет в реестре"
+    lines.append(f"📱 Телефоны: <b>{ph_str}</b>")
+
+    ok_pct = ctx.get("site_ok_pct")
+    runs = int(ctx.get("site_runs_24h", 0))
+    if runs > 0 and ok_pct is not None:
+        lines.append(f"🌐 Сайты (24 ч): ок <b>{ok_pct}%</b> ({runs} запусков)")
+        for item in (ctx.get("degraded_sites") or [])[:5]:
+            lines.append(f"  ⚠️ {escape(str(item['site']))}: ок {int(item['ok_pct'])}%")
+    else:
+        lines.append("🌐 Сайты (24 ч): данных пока нет")
+
+    lines.append("")
+    lines.append("Выберите раздел или запустите живой тест парсеров:")
+    return truncate_text("\n".join(lines))
+
+
+def make_fleet_hub_keyboard() -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "📊 Парсинг 24ч", "callback_data": "adm:parse:24h"},
+                {"text": "📊 Парсинг 7д", "callback_data": "adm:parse:7d"},
+            ],
+            [
+                {"text": "🩺 Здоровье", "callback_data": "adm:health"},
+                {"text": "📱 Телефоны", "callback_data": "adm:ph"},
+            ],
+            [
+                {"text": "🧭 Порядок телефонов", "callback_data": "adm:ord"},
+            ],
+            [
+                {"text": "⚡ Тест MOW→LED", "callback_data": "adm:test:MOW:LED"},
+                {"text": "⚡ Тест MOW→IST", "callback_data": "adm:test:MOW:IST"},
+            ],
+            [
+                {"text": "◀ Назад", "callback_data": "adm:home"},
+                {"text": "🔄 Обновить", "callback_data": "adm:fleet"},
+            ],
+        ]
+    }
+
+
+def build_parser_test_result(
+    origin: str,
+    destination: str,
+    depart_str: str,
+    rows: list[dict[str, Any]],
+    elapsed_total: float,
+) -> str:
+    lines = [
+        f"⚡ <b>Тест парсеров: {escape(origin)} → {escape(destination)}</b> ({escape(depart_str)})",
+        f"Общее время: <b>{elapsed_total:.1f} с</b>",
+        "",
+    ]
+    if not rows:
+        lines.append("Нет включённых сайтов для проверки.")
+    else:
+        ok_cnt = sum(1 for r in rows if r.get("status") == "ok")
+        lines.append(f"Успешно: <b>{ok_cnt}/{len(rows)}</b>")
+        lines.append("")
+        for r in rows:
+            st = r.get("status", "err")
+            icon = "✅" if st == "ok" else ("⚠️" if st == "partial" else "❌")
+            site = escape(str(r.get("site", "—")))
+            sec = float(r.get("elapsed", 0.0))
+            cnt = int(r.get("offers", 0))
+            err = r.get("error")
+            min_p = r.get("min_price")
+            p_str = f" · от {int(min_p):,} ₽".replace(",", " ") if min_p else ""
+            err_str = f" · {escape(str(err)[:50])}" if err else ""
+            lines.append(f"{icon} <b>{site}</b>: {sec:.1f} с · {cnt} бил.{p_str}{err_str}")
+    return truncate_text("\n".join(lines))
+
+
+def make_parser_test_keyboard(origin: str, destination: str) -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": f"🔄 Повторить {origin}→{destination}", "callback_data": f"adm:test:{origin}:{destination}"},
+            ],
+            [
+                {"text": "◀ К флоту", "callback_data": "adm:fleet"},
+                {"text": "🏠 Главная", "callback_data": "adm:home"},
+            ],
+        ]
+    }
+
+
+# --- 📊 Аналитика ---
+
+
+def build_analytics_hub(ctx: dict[str, Any]) -> str:
+    lines = [
+        "📊 <b>Аналитика</b>",
+        "",
+        f"• Активных отслеживаний: <b>{ctx.get('active_subs', 0)}</b>",
+        f"• Поисков сегодня: люди <b>{ctx.get('searches_today', 0)}</b> · фон {escape(str(ctx.get('bg_searches', 'выключен')))}",
+        f"• Маршрутов за 7 дн.: <b>{ctx.get('routes_7d', 0)}</b>",
+    ]
+    verdict = ctx.get("forecast_verdict")
+    if verdict:
+        lines.append(f"• Прогноз: {escape(str(verdict))}")
+    lines.append("")
+    lines.append("Выберите отчёт:")
+    return truncate_text("\n".join(lines))
+
+
+def make_analytics_hub_keyboard() -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🎫 Билеты и прогноз", "callback_data": "adm:tickets"},
+                {"text": "🔔 Отслеживания", "callback_data": "adm:subs"},
+            ],
+            [
+                {"text": "🔮 Прогноз", "callback_data": "adm:forecast"},
+                {"text": "📈 Полный обзор", "callback_data": "adm:over"},
+            ],
+            [
+                {"text": "◀ Назад", "callback_data": "adm:home"},
+                {"text": "🔄 Обновить", "callback_data": "adm:analytics"},
+            ],
+        ]
+    }
+
+
+# --- ⚙️ Система ---
+
+
+def build_system_hub(ctx: dict[str, Any]) -> str:
+    maint = bool(ctx.get("maintenance", False))
+    maint_str = "🚧 ВКЛЮЧЁН (обычные юзеры заблокированы)" if maint else "🟢 выключен"
+    fresh_n = int(ctx.get("fresh_cache_size", 0))
+    deep_n = int(ctx.get("deep_cache_size", 0))
+    err_24 = int(ctx.get("errors_24h", 0))
+    lines = [
+        "⚙️ <b>Система</b>",
+        "",
+        f"• Аптайм: <b>{format_uptime(ctx.get('uptime_seconds', 0.0))}</b>",
+        f"• Версия: <code>{escape(str(ctx.get('git_version', '—')))}</code>",
+        f"• Режим техработ: <b>{maint_str}</b>",
+        f"• Кеш поисков: fresh {fresh_n} · deep {deep_n}",
+        f"• Сбоев парсеров (24 ч): <b>{err_24}</b>",
+        f"• Последний бэкап: {format_backup_time(ctx.get('last_backup_at'), ctx.get('now'))}",
+        f"• Папка state: {float(ctx.get('state_size_mb', 0.0)):.1f} МБ",
+    ]
+    return truncate_text("\n".join(lines))
+
+
+def make_system_hub_keyboard(maintenance: bool = False) -> dict[str, Any]:
+    maint_btn_text = "🚧 Техработы: ВКЛ (выключить)" if maintenance else "🚧 Техработы: ВЫКЛ (включить)"
+    return {
+        "inline_keyboard": [
+            [{"text": maint_btn_text, "callback_data": "adm:sys:maint"}],
+            [
+                {"text": "🧹 Сброс кеша поисков", "callback_data": "adm:sys:cache_clear"},
+                {"text": "📋 Последние сбои", "callback_data": "adm:sys:errors"},
+            ],
+            [
+                {"text": "🗄 База", "callback_data": "adm:db"},
+                {"text": "🛟 Бэкапы", "callback_data": "adm:backup"},
+            ],
+            [
+                {"text": "◀ Назад", "callback_data": "adm:home"},
+                {"text": "🔄 Обновить", "callback_data": "adm:sys"},
+            ],
+        ]
+    }
+
+
+def build_recent_errors(errors: list[dict[str, Any]], by_site: dict[str, int] | None = None) -> str:
+    lines = ["📋 <b>Последние сбои парсеров (24 ч)</b>", ""]
+    if by_site:
+        summary_parts = [f"{escape(s)}: {cnt}" for s, cnt in sorted(by_site.items(), key=lambda x: -x[1])]
+        lines.append("<b>По сайтам:</b> " + " · ".join(summary_parts))
+        lines.append("")
+    if not errors:
+        lines.append("За последние 24 часа сбоев не зафиксировано ✅")
+    else:
+        for err in errors[:20]:
+            ts = float(err.get("ts", 0.0))
+            t_str = datetime.fromtimestamp(ts).strftime("%d.%m %H:%M") if ts > 0 else "—"
+            site = escape(str(err.get("site", "—")))
+            msg = str(err.get("error", "—")).replace("\n", " ").strip()
+            if len(msg) > 100:
+                msg = msg[:100] + "…"
+            lines.append(f"• <code>{t_str}</code> <b>{site}</b>: {escape(msg)}")
+    return truncate_text("\n".join(lines))
+
+
+def make_recent_errors_keyboard() -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "◀ В систему", "callback_data": "adm:sys"},
+                {"text": "🔄 Обновить", "callback_data": "adm:sys:errors"},
+            ]
+        ]
+    }

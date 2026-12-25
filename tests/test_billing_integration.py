@@ -78,7 +78,7 @@ def test_billing_disabled_preserves_legacy(tmp_path):
     assert fb.billing is None and fb.billing_service is None
     assert fb.dialog.billing is None
     kb = admin_panel.make_home_keyboard(billing_enabled=False)
-    assert len(kb["inline_keyboard"]) == 5
+    assert len(kb["inline_keyboard"]) == 4
 
 
 @pytest.mark.asyncio
@@ -165,7 +165,7 @@ async def test_dialog_free_limit_grandfathering_and_draft_checkout(tmp_path):
 async def test_commands_and_admin_stars_panel(tmp_path):
     fb_off = FakeBot(_make_settings(tmp_path / "b2b_off", billing_enabled=True, billing_b2b_enabled=False))
     await fb_off.handle({"chat": {"id": 10, "type": "private"}, "from": {"id": 10}, "text": "/b2b"})
-    assert "закрытом доступе" in [p["text"] for m, p in fb_off.calls if m == "sendMessage"][-1]
+    assert "Aviaticket Plus" in [p["text"] for m, p in fb_off.calls if m == "sendMessage"][-1]
 
     fb = FakeBot(_make_settings(tmp_path, billing_enabled=True, billing_b2b_enabled=True))
     await fb.handle({"chat": {"id": 10, "type": "private"}, "from": {"id": 10}, "text": "/paysupport"})
@@ -174,13 +174,15 @@ async def test_commands_and_admin_stars_panel(tmp_path):
     texts = [p["text"] for m, p in fb.calls if m == "sendMessage"]
     assert any("@avia_support" in t for t in texts)
     assert any("не продаёт авиабилеты" in t for t in texts)
-    assert any("1 000 ⭐" in t for t in texts)
+    assert all("B2B" not in t and "1 000 ⭐" not in t for t in texts)
 
-    # /grant только для админа.
+    # Старый тариф больше не выдаётся даже администратором.
     await fb.handle({"chat": {"id": 10, "type": "private"}, "from": {"id": 10}, "text": "/grant 10 b2b_start 30"})
     assert fb.billing.active_b2b_for_user(10) is None
     await fb.handle({"chat": {"id": 999, "type": "private"}, "from": {"id": 999}, "text": "/grant 10 b2b_start 30"})
-    assert fb.billing.active_b2b_for_user(10).plan == "b2b_start"
+    assert fb.billing.active_b2b_for_user(10) is None
+    # Архивная подписка остаётся доступной для управления.
+    fb.billing.grant_manual(999, 10, "b2b_start", days=30)
 
     # Интерактивная подпись бренда и экспорт CSV в /b2b.
     await fb.handle_callback({
@@ -208,7 +210,7 @@ async def test_commands_and_admin_stars_panel(tmp_path):
     home_kb = admin_panel.make_home_keyboard(billing_enabled=True)
     assert any(b["callback_data"] == "adm:stars" for r in home_kb["inline_keyboard"] for b in r)
     text, _ = await fb._render_admin_panel("stars")
-    assert "Звёзды и тарифы" in text and "B2B Старт: 1 акт." in text
+    assert "Звёзды и тарифы" in text and "B2B" not in text
 
 
 @pytest.mark.asyncio
@@ -400,11 +402,11 @@ async def test_home_subscriptions_storefront_and_settings_hub(tmp_path):
     assert {"pay:buy:plus_7d", "pay:buy:plus_30d", "pay:buy:plus_90d"}.issubset(cbs)
     assert "pay:b2b:info" not in cbs
 
-    # Админу (999) кнопка B2B видна даже при BILLING_B2B_ENABLED=0.
+    # У администратора тот же список доступных тарифов.
     await fb.handle({"chat": {"id": 999, "type": "private"}, "from": {"id": 999}, "text": "/subscriptions"})
     admin_msg = [p for m, p in fb.calls if m == "sendMessage"][-1]
     admin_cbs = [b.get("callback_data") for r in admin_msg["reply_markup"]["inline_keyboard"] for b in r]
-    assert "pay:b2b:info" in admin_cbs
+    assert "pay:b2b:info" not in admin_cbs
 
     # 3. 1 клик на Plus 7 дней (75 ⭐) сразу открывает счёт XTR без выбора поездок.
     await fb.handle_callback({

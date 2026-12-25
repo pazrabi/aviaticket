@@ -52,6 +52,9 @@ def _people(path: Path) -> None:
     for i, tg_id in enumerate(PEOPLE):
         users.register(tg_id, username=f"user{tg_id}", first_name=f"Имя{tg_id}", now=BASE_TS + i)
     users.charge_search(PEOPLE[0], daily_limit=5, now=BASE_TS + 10)
+    broadcast = users.create_broadcast(PEOPLE[0], "all", 1, now=BASE_TS)
+    users.record_broadcast_message(broadcast, PEOPLE[1], 42)
+    users.finish_broadcast(broadcast, 1, 0, 0)
     users.set_blocked(PEOPLE[2], True)
     users.set_display_settings(PEOPLE[0], '{"zone":"Asia/Irkutsk"}')
 

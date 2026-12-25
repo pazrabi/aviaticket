@@ -242,7 +242,7 @@ def test_stats_summary_hold_and_goals(tmp_path):
     assert s["srv_pct"] == 100
 
     text = billing.format_stars_admin(s)
-    assert "1250 ⭐" in text and "ЗАКРЫТ" in text
+    assert "1250 ⭐" in text and "B2B" not in text and s["gate_closed"]
     assert billing.route_key("MOW", "AER", date.today() + timedelta(days=10), None, 2) == (
         f"MOW|AER|{(date.today() + timedelta(days=10)).isoformat()}||2|RUB"
     )

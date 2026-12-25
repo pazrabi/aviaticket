@@ -37,7 +37,7 @@ def card(name: str, caption: str, rows: Rows, *, images: bool, fallback: str = "
     )
 
 
-def overview(*, status: str, renew: bool, business: str, prices: dict[int, int], images: bool) -> Page:
+def overview(*, status: str, renew: bool, business: str, prices: dict[int, int], images: bool, forever: bool = False) -> Page:
     def buy(days: int):
         primary = days == 30
         action = "Продлить · " if primary and renew else ""
@@ -47,13 +47,16 @@ def overview(*, status: str, renew: bool, business: str, prices: dict[int, int],
             GREEN if primary else BLUE,
         )
 
-    rows = [[buy(30)], [buy(7), buy(90)]]
+    rows = [] if forever else [[buy(30)], [buy(7), buy(90)]]
     if business:
         rows.append([btn(business, "pay:b2b:info", BLUE)])
     rows.extend([
         [btn("Сравнить", "pay:compare"), btn("Условия", "pay:terms")],
         [btn("‹ В меню", "menu:menu"), btn("Поддержка", "pay:support")],
     ])
+    if forever:
+        caption = status + "\n\nВсе возможности Aviaticket Plus и приоритетные проверки открыты бессрочно."
+        return card("header", caption, rows, images=images)
     if renew:
         caption = status + "\n\nВсе отслеживания уже в приоритете. При продлении дни добавятся к текущему сроку."
         return card("header", caption, rows, images=images)

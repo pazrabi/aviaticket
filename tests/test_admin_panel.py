@@ -75,7 +75,7 @@ async def test_admin_access_command_allowed(tmp_path):
     assert len(send_calls) == 1
     assert "🛠 <b>Панель разработчика</b>" in send_calls[0]["text"]
     kb = send_calls[0]["reply_markup"]["inline_keyboard"]
-    assert len(kb) == 5
+    assert len(kb) == 4
     for row in kb[:-1]:
         assert len(row) == 2
     assert len(kb[-1]) == 1
@@ -152,7 +152,7 @@ def test_build_home_keyboard_and_limits():
     """Главная клавиатура: кнопки по 2 в ряд, callback_data <= 64 байт."""
     kb = admin_panel.make_home_keyboard()
     rows = kb["inline_keyboard"]
-    assert len(rows) == 5
+    assert len(rows) == 4
     for row in rows[:-1]:
         assert len(row) == 2
     assert len(rows[-1]) == 1
@@ -349,7 +349,7 @@ async def test_section_resilience_on_database_error(tmp_path, monkeypatch):
 
     # Проверяем наличие клавиатуры (◀ Назад, 🔄 Обновить)
     kb = edit_calls[0]["reply_markup"]["inline_keyboard"]
-    assert any(btn["callback_data"] == "adm:home" for row in kb for btn in row)
+    assert any(btn["callback_data"] == "adm:sys" for row in kb for btn in row)
 
 
 # ---------------------------------------------------------------------------
