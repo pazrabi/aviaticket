@@ -471,6 +471,19 @@ def prepare_daily_panel(rows: Sequence[Observation], *, mode: str = "first") -> 
     return dedupe_daily(list(rows), mode=mode)
 
 
+def _active_feature_indices(X) -> list[int]:
+    """Индексы колонок с >=2 уникальными конечными значениями (обход бага sklearn 1.9.1)."""
+    import numpy as np
+
+    cols: list[int] = []
+    for j in range(X.shape[1]):
+        col = X[:, j]
+        finite = col[np.isfinite(col)]
+        if finite.size >= 2 and np.unique(finite).size >= 2:
+            cols.append(j)
+    return cols
+
+
 def _estimate_best_iter_hgb(estimator_cls, kwargs: dict[str, Any], X_tr, y_tr, w_tr, X_val, y_val, w_val) -> int:
     """Оценивает оптимальное число деревьев по val-окну с безопасным зажимом [15, 120]."""
     import numpy as np
@@ -508,7 +521,9 @@ def train_v2_variant_a(
 
     y_tr = np.asarray([int(o.label) for o in tr], dtype=int)
     encoder = EmpiricalBayesRouteEncoder(smoothing=10.0).fit(tr, y_tr.tolist())
-    X_tr = np.asarray([extract_features_v2(o, route_encoder=encoder) for o in tr], dtype=float)
+    X_tr_full = np.asarray([extract_features_v2(o, route_encoder=encoder) for o in tr], dtype=float)
+    active_cols = _active_feature_indices(X_tr_full)
+    X_tr = X_tr_full[:, active_cols]
     w_tr = np.asarray(flight_weights(tr), dtype=float)
 
     kwargs = {
@@ -518,11 +533,11 @@ def train_v2_variant_a(
         "min_samples_leaf": 10,
         "learning_rate": 0.05,
         "l2_regularization": 10.0,
-        "monotonic_cst": list(MONOTONIC_DROP_CONSTRAINTS_V2),
+        "monotonic_cst": [MONOTONIC_DROP_CONSTRAINTS_V2[j] for j in active_cols],
     }
     X_cal = y_cal = w_cal = None
     if cal and len({o.label for o in cal}) == 2:
-        X_cal = np.asarray([extract_features_v2(o, route_encoder=encoder) for o in cal], dtype=float)
+        X_cal = np.asarray([extract_features_v2(o, route_encoder=encoder) for o in cal], dtype=float)[:, active_cols]
         y_cal = np.asarray([int(o.label) for o in cal], dtype=int)
         w_cal = np.asarray(flight_weights(cal), dtype=float)
 
@@ -538,7 +553,7 @@ def train_v2_variant_a(
     threshold = 0.5
     thresh_rows = th if th else cal
     if thresh_rows:
-        X_th = np.asarray([extract_features_v2(o, route_encoder=encoder) for o in thresh_rows], dtype=float)
+        X_th = np.asarray([extract_features_v2(o, route_encoder=encoder) for o in thresh_rows], dtype=float)[:, active_cols]
         probs_th = calibrator.transform(model.predict_proba(X_th)[:, 1].tolist())
         costs = [regret_costs(o, penalty=penalty) for o in thresh_rows]
         w_th = flight_weights(thresh_rows)
@@ -554,6 +569,7 @@ def train_v2_variant_a(
         "model": model,
         "route_encoder": encoder,
         "calibrator": calibrator,
+        "active_cols": active_cols,
         "threshold": threshold,
         "n_iter": n_iter,
         "penalty": penalty,
@@ -582,7 +598,9 @@ def train_v2_variant_b(
 
     y_tr = [regret_delta(o, penalty=penalty) for o in tr]
     encoder = EmpiricalBayesRouteEncoder(smoothing=10.0).fit(tr, y_tr)
-    X_tr = np.asarray([extract_features_v2(o, route_encoder=encoder) for o in tr], dtype=float)
+    X_tr_full = np.asarray([extract_features_v2(o, route_encoder=encoder) for o in tr], dtype=float)
+    active_cols = _active_feature_indices(X_tr_full)
+    X_tr = X_tr_full[:, active_cols]
     w_tr = np.asarray(flight_weights(tr), dtype=float)
 
     n_iter = None
@@ -602,11 +620,11 @@ def train_v2_variant_b(
             "learning_rate": 0.05,
             "l2_regularization": 10.0,
             # Знак монотонности для regret_delta = wait - buy противоположен P(drop).
-            "monotonic_cst": [-c for c in MONOTONIC_DROP_CONSTRAINTS_V2],
+            "monotonic_cst": [-MONOTONIC_DROP_CONSTRAINTS_V2[j] for j in active_cols],
         }
         X_cal = y_cal = w_cal = None
         if cal:
-            X_cal = np.asarray([extract_features_v2(o, route_encoder=encoder) for o in cal], dtype=float)
+            X_cal = np.asarray([extract_features_v2(o, route_encoder=encoder) for o in cal], dtype=float)[:, active_cols]
             y_cal = np.asarray([regret_delta(o, penalty=penalty) for o in cal], dtype=float)
             w_cal = np.asarray(flight_weights(cal), dtype=float)
         n_iter = _estimate_best_iter_hgb(
@@ -617,10 +635,18 @@ def train_v2_variant_b(
 
     thresh_rows = th if th else cal
     if thresh_rows:
-        X_th = np.asarray([extract_features_v2(o, route_encoder=encoder) for o in thresh_rows], dtype=float)
+        X_th = np.asarray([extract_features_v2(o, route_encoder=encoder) for o in thresh_rows], dtype=float)[:, active_cols]
         preds = model.predict(X_th).tolist()
         policy = fit_regret_abstain_band(thresh_rows, preds, penalty=penalty, min_coverage=min_coverage)
     else:
         policy = RegretDecisionPolicy()
 
-    return {"model": model, "route_encoder": encoder, "policy": policy, "penalty": penalty, "kind": kind, "n_iter": n_iter}
+    return {
+        "model": model,
+        "route_encoder": encoder,
+        "active_cols": active_cols,
+        "policy": policy,
+        "penalty": penalty,
+        "kind": kind,
+        "n_iter": n_iter,
+    }

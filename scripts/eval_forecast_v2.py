@@ -92,12 +92,14 @@ def evaluate_week(history: ReadOnlySnapshot, today: date, horizon: int = 7) -> d
     # v2 Variant A (calibrated drop classifier + monotonic + PriorShift)
     bundle_a = v2.train_v2_variant_a(train)
     enc_a = bundle_a["route_encoder"]
-    X_test_a = np.asarray([v2.extract_features_v2(o, route_encoder=enc_a) for o in test], dtype=float)
+    cols_a = bundle_a["active_cols"]
+    X_test_a = np.asarray([v2.extract_features_v2(o, route_encoder=enc_a) for o in test], dtype=float)[:, cols_a]
     raw_a = bundle_a["model"].predict_proba(X_test_a)[:, 1].tolist()
     probs_a = bundle_a["calibrator"].transform(raw_a)
     dec_a = [p >= bundle_a["threshold"] for p in probs_a]
     out["v2_prob_variant_a"] = {
         "n_iter": bundle_a["n_iter"],
+        "active_features": len(cols_a),
         "threshold": bundle_a["threshold"],
         "prior_shift": round(bundle_a["calibrator"].shift, 4),
         "metrics": ft.compute_metrics(test, dec_a, probs_a),
@@ -108,12 +110,14 @@ def evaluate_week(history: ReadOnlySnapshot, today: date, horizon: int = 7) -> d
     for kind in ("boosting", "linear"):
         bundle = v2.train_v2_variant_b(train, kind=kind)
         enc = bundle["route_encoder"]
-        X_test = np.asarray([v2.extract_features_v2(o, route_encoder=enc) for o in test], dtype=float)
+        cols = bundle["active_cols"]
+        X_test = np.asarray([v2.extract_features_v2(o, route_encoder=enc) for o in test], dtype=float)[:, cols]
         preds = bundle["model"].predict(X_test).tolist()
         policy = bundle["policy"]
         verdicts = policy.decide_batch(preds)
         out[f"v2_regret_{kind}"] = {
             "n_iter": bundle["n_iter"],
+            "active_features": len(cols),
             "abstain_band": [policy.abstain_buy, policy.abstain_wait],
             "system_with_rules_fallback": _system_risk(test, verdicts, rules),
             "system_with_buy_fallback": _system_risk(test, verdicts, buy_actions),

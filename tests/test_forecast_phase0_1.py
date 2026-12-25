@@ -213,3 +213,15 @@ def test_flat_price_percentile_uses_strict_greater_than():
     assert percentile == 0.0
     rec = advice.build_advice({"samples": len(values), "percentile_of_last": percentile}, days_to_departure=25)
     assert rec is not None and rec.verdict == "wait"
+
+
+def test_identity_calibrator_matches_raw_sigmoid_and_preserves_order():
+    import numpy as np
+    from avia.forecast_training import IdentityCalibrator
+
+    cal = IdentityCalibrator()
+    out = cal.predict_proba([[-2.0], [0.0], [2.0]])
+    assert out.shape == (3, 2)
+    assert out[1, 1] == pytest.approx(0.5)
+    assert out[0, 1] < out[1, 1] < out[2, 1]
+    assert np.allclose(out.sum(axis=1), 1.0)
