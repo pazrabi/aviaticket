@@ -273,12 +273,16 @@ def _rules(rows):
 
 
 def is_model_better(model: dict, *baselines: dict) -> bool:
-    """Экономическая победа: риск не выше и строго лучше каждого бейслайна."""
+    """Экономическая победа: риск не выше каждого бейслайна, а при равенстве риска — лучше потери или точность."""
     for other in baselines:
         if model["risk_pct"] > other["risk_pct"]:
             return False
-        if (model["risk_pct"] == other["risk_pct"]
-                and model["missed_opportunity_pct"] >= other["missed_opportunity_pct"]):
+        if model["risk_pct"] < other["risk_pct"]:
+            continue
+        if model["missed_opportunity_pct"] > other["missed_opportunity_pct"]:
+            return False
+        if (model["missed_opportunity_pct"] == other["missed_opportunity_pct"]
+                and model["accuracy"] <= other["accuracy"]):
             return False
     return True
 

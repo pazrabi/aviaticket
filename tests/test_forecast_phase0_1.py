@@ -89,11 +89,13 @@ def test_summarize_decisions_reports_flight_skew_and_tail_risk():
 def test_is_model_better_prefers_lower_risk_without_accuracy_contradiction():
     baseline = {"risk_pct": 12.0, "missed_opportunity_pct": 8.0, "accuracy": 0.70}
     better_risk = {"risk_pct": 9.5, "missed_opportunity_pct": 6.5, "accuracy": 0.65}
-    tied = {"risk_pct": 12.0, "missed_opportunity_pct": 8.0, "accuracy": 0.75}
+    tied_better_acc = {"risk_pct": 12.0, "missed_opportunity_pct": 8.0, "accuracy": 0.75}
+    tied_same_acc = {"risk_pct": 12.0, "missed_opportunity_pct": 8.0, "accuracy": 0.70}
     worse = {"risk_pct": 12.5, "missed_opportunity_pct": 7.0, "accuracy": 0.80}
 
     assert forecast.is_model_better(better_risk, baseline) is True
-    assert forecast.is_model_better(tied, baseline) is False
+    assert forecast.is_model_better(tied_better_acc, baseline) is True
+    assert forecast.is_model_better(tied_same_acc, baseline) is False
     assert forecast.is_model_better(worse, baseline) is False
 
 
