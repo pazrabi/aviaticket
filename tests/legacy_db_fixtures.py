@@ -83,7 +83,8 @@ def build_legacy_state(state_dir: Path, *, kt2_columns: bool = True) -> None:
     _people(state_dir / "users.sqlite")
     _subscriptions(state_dir / "subscriptions.sqlite")
     PriceHistory(state_dir / "history.sqlite")
-    for table in ("price_history", "route_daily", "forecast_searches", "scheduler_heartbeat", "bg_collect_slots"):
+    for table in ("price_history", "route_daily", "forecast_searches", "scheduler_heartbeat",
+                  "bg_collect_slots", "bg_collect_daily"):
         fill_generic(state_dir / "history.sqlite", table)
     metrics = MetricsStore(state_dir / "metrics.sqlite")
     metrics._connect().close()

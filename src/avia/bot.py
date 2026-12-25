@@ -650,25 +650,25 @@ class Bot:
                 best_site = analytics.best_site_line(site_stats)
                 if best_site:
                     lines.extend(["", best_site])
-                prediction = None
-                if (len(observations) >= forecast.MIN_RECENT_SEARCHES and req.subscription_id is None and self.history
-                        and self.s.forecast_enabled):
-                    from .history_forecast import forecast_line
-
-                    prediction = await asyncio.to_thread(
-                        forecast_line, self.history, self.s, q, observations[-1], time.time()
-                    )
-                if prediction:
-                    lines.extend(["", prediction])
-                elif len(observations) >= 10:
+                if len(observations) >= forecast.MIN_RECENT_SEARCHES:
                     values = [price for _, price in observations]
                     percentile = 100 * sum(price >= values[-1] for price in values) / len(values)
                     report = advice.build_advice(
                         {"samples": len(values), "percentile_of_last": percentile},
                         (q.depart - date.today()).days,
                     )
+                    fallback = ""
                     if report and report.verdict != "neutral":
-                        lines.extend(["", *advice.format_advice(report)[:2]])
+                        fallback = "\n".join(advice.format_advice(report)[:2])
+                    prediction = None
+                    if req.subscription_id is None and self.history and self.s.forecast_enabled:
+                        from .history_forecast import forecast_line
+
+                        prediction = await asyncio.to_thread(
+                            forecast_line, self.history, self.s, q, observations[-1], time.time(), fallback=fallback,
+                        )
+                    if prediction or fallback:
+                        lines.extend(["", prediction or fallback])
             else:
                 from .billing import history_teaser_text
 

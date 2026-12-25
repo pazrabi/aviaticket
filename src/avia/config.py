@@ -226,6 +226,7 @@ class Settings:
     bg_collect_max_per_day: int = 120      # максимум фоновых поисков в сутки
     bg_collect_recheck_hours: int = 24     # минимальная пауза повтора маршрута (ч)
     bg_collect_top_routes: int = 12        # число популярных маршрутов из истории
+    bg_collect_mixed_trips: bool = True   # разные составы поездок на новых слотах
     bg_collect_seed_routes: list[str] = field(
         default_factory=lambda: ["MOW-LED", "MOW-AER", "MOW-KUF", "MOW-OVB", "MOW-SVX", "MOW-KZN"]
     )
@@ -680,6 +681,7 @@ def load_settings(path: Path | None = None) -> Settings:
         bg_collect_max_per_day=int(os.getenv("BG_COLLECT_MAX_PER_DAY", "120")),
         bg_collect_recheck_hours=int(os.getenv("BG_COLLECT_RECHECK_HOURS", "24")),
         bg_collect_top_routes=int(os.getenv("BG_COLLECT_TOP_ROUTES", "12")),
+        bg_collect_mixed_trips=os.getenv("BG_COLLECT_MIXED_TRIPS", "1") == "1",
         bg_collect_seed_routes=bg_seed_routes,
         bg_collect_horizons_days=bg_horizons,
         backup_dir=Path(os.environ["BACKUP_DIR"]) if os.getenv("BACKUP_DIR") else None,

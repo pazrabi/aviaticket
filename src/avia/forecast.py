@@ -1,4 +1,4 @@
-"""Вероятность снижения цены сопоставимого тарифа в следующие семь календарных дней."""
+"""Прогноз изменения цены сопоставимого тарифа на нескольких сроках до вылета."""
 from __future__ import annotations
 
 import json
@@ -10,7 +10,8 @@ import tempfile
 import time
 import uuid
 from bisect import bisect_right
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -23,8 +24,9 @@ from .forecast_features import (
     enrich,
     extract_features,  # noqa: F401 — публичный интерфейс модуля
 )
+from .forecast_outcomes import MINIMUMS, QUANTILES, RISE_THRESHOLD_PCT, train_outcomes
 from .forecast_training import compute_metrics, train_candidate
-from .history import PriceHistory, _normalize_date
+from .history import CACHED_PRICE_SITES, PriceHistory, _normalize_date
 from .models import Query
 from .tp_research import ObservationArchive, read_feature_batch, read_features
 
@@ -43,24 +45,30 @@ HORIZON_DAYS = 7
 MIN_FUTURE_DAYS = 2
 MAX_GAP_DAYS = 4
 PRICE_DROP_THRESHOLD = 0.05
-MODEL_VERSION = "searches_7d_v2"
+MODEL_VERSION = "searches_multi_v3"
+HORIZONS = (HORIZON_DAYS, 14, 30, 60, None)
 
 
 def _searches(history: PriceHistory, *, until: float, since: date | None = None) -> list[Observation]:
     """Дневные минимумы без сведений о тарифе и валюте не годятся даже для признаков."""
     rows = []
     for r in history.get_forecast_searches(since=since, until=until):
-        if r["currency"] != "RUB" or r["adults"] < 1 or r["price"] <= 0 or not r["sites"]:
+        if r["currency"] != "RUB" or not 1 <= r["adults"] <= 9 or r["price"] <= 0 or not r["sites"]:
+            continue
+        # В старых сводках цена могла относиться к кэшу одного из продавцов.
+        if any(site in CACHED_PRICE_SITES for site in r["sites"].split(",")):
             continue
         day = date.fromisoformat(r["day"])
         dep = date.fromisoformat(r["depart"])
-        if day >= dep:
+        ret = _normalize_date(r["return_date"])
+        if day >= dep or (ret and ret <= dep):
             continue
         rows.append(Observation(
-            r["origin"], r["destination"], dep, _normalize_date(r["return_date"]), r["adults"],
+            r["origin"], r["destination"], dep, ret, r["adults"],
             day, r["price"], r["price"], r["price"], 1,
             observed_at=r["observed_at"], baggage=r["baggage"], sites=r["sites"],
-            second_price=r["second_price"], offers=r["offers"], search_id=r["search_id"],
+            second_price=r["second_price"], third_price=r["third_price"],
+            offers=r["offers"], search_id=r["search_id"],
         ))
     return rows
 
@@ -76,75 +84,106 @@ def _cheapest(rows: list[Observation]) -> list[Observation]:
     return sorted(best.values(), key=lambda o: o.observed_at)
 
 
-def _label(rows: list[Observation], today: date) -> list[Observation]:
-    series = defaultdict(list)
-    for row in rows:
-        series[row.flight_key, row.baggage, row.sites].append(row)
-    candidates = _cheapest(rows)
-    recent = defaultdict(deque)
-    for obs in candidates:
-        searches = recent[obs.flight_key]
-        searches.append(obs.observed_at)
-        while searches[0] < obs.observed_at - 30 * 86400:
-            searches.popleft()
-        obs.recent_searches = len(searches)
-        end = min(obs.obs_date + timedelta(days=HORIZON_DAYS), obs.depart - timedelta(days=1))
-        obs.window_end = end
-        if end >= today or (end - obs.obs_date).days < MIN_FUTURE_DAYS:
-            continue
-        same = series[obs.flight_key, obs.baggage, obs.sites]
-        start = bisect_right(same, obs.obs_date, key=lambda row: row.obs_date)
-        stop = bisect_right(same, end, lo=start, key=lambda row: row.obs_date)
-        future = same[start:stop]
-        days = list(dict.fromkeys(o.obs_date for o in future))
-        # Симметричное требование покрытия для обоих классов. Даже обнаруженная
-        # скидка не «закрывает» дырявое окно раньше, чем отрицательный пример.
-        if (len(days) < MIN_FUTURE_DAYS or (end - days[-1]).days > 1
-                or any((b - a).days > MAX_GAP_DAYS for a, b in zip([obs.obs_date] + days, days))):
-            continue
-        obs.subsequent_min = min(o.min_price for o in future)
-        obs.subsequent_last = future[-1].min_price
-        first = next((o.min_price for o in future
-                      if (obs.min_price - o.min_price) / obs.min_price >= PRICE_DROP_THRESHOLD), None)
-        obs.label = int(first is not None)
-        obs.purchase_price = first or obs.subsequent_last
-    return candidates
+def supported(q: Query) -> bool:
+    """История продавцов содержит итог за группу. Кэш API применим только к одному взрослому."""
+    return (type(q.adults) is int and 1 <= q.adults <= 9
+            and tp_recent.supported(replace(q, adults=1)))
 
 
-def _dataset(history: PriceHistory, today: date) -> list[Observation]:
-    history.rebuild_all_route_daily()
-    cutoff = datetime.combine(today, datetime.min.time()).timestamp()
-    rows = _searches(history, until=cutoff - 1e-6)
-    enrich(rows)
-    return _label(rows, today)
+def _duration(lead: int, horizon: int | None) -> int | None:
+    available = lead - 1
+    if available < MIN_FUTURE_DAYS:
+        return None
+    if horizon is None:
+        return available
+    # Последнюю неполную неделю рассматриваем отдельно от длинных окон.
+    if horizon == HORIZON_DAYS:
+        return min(horizon, available)
+    return horizon if horizon <= available else None
 
 
-def prepare_dataset(history: PriceHistory, today: date | None = None) -> list[Observation]:
-    """Размеченные поиски с завершённым окном, включая ещё не вылетевшие рейсы."""
-    return [o for o in _dataset(history, _normalize_date(today) or date.today()) if o.label is not None]
+class _SearchHistory:
+    """Один набор срезов и один индекс будущих цен на все сроки прогноза."""
+
+    def __init__(self, history: PriceHistory, today: date):
+        self.today = today
+        history.rebuild_all_route_daily()
+        cutoff = datetime.combine(today, datetime.min.time()).timestamp()
+        rows = _searches(history, until=cutoff - 1e-6)
+        enrich(rows)
+        self.candidates = _cheapest(rows)
+        self.series = defaultdict(list)
+        for row in rows:
+            self.series[row.flight_key, row.baggage, row.sites].append(row)
+        recent = defaultdict(deque)
+        for obs in self.candidates:
+            searches = recent[obs.flight_key]
+            searches.append(obs.observed_at)
+            while searches[0] < obs.observed_at - 30 * 86400:
+                searches.popleft()
+            obs.recent_searches = len(searches)
+
+    def labelled(self, horizon: int | None) -> list[Observation]:
+        if horizon not in HORIZONS:
+            raise ValueError("Неизвестный срок прогноза")
+        rows = []
+        for obs in self.candidates:
+            duration = _duration((obs.depart - obs.obs_date).days, horizon)
+            if duration is None:
+                continue
+            end = obs.obs_date + timedelta(days=duration)
+            if end >= self.today:
+                continue
+            same = self.series[obs.flight_key, obs.baggage, obs.sites]
+            start = bisect_right(same, obs.obs_date, key=lambda row: row.obs_date)
+            stop = bisect_right(same, end, lo=start, key=lambda row: row.obs_date)
+            if stop - start < MIN_FUTURE_DAYS or (end - same[stop - 1].obs_date).days > 1:
+                continue
+            future = same[start:stop]
+            days = list(dict.fromkeys(o.obs_date for o in future))
+            # Найденная скидка не закрывает окно с большими пробелами в наблюдениях.
+            if (len(days) < MIN_FUTURE_DAYS or
+                    any((b - a).days > MAX_GAP_DAYS for a, b in zip([obs.obs_date] + days, days))):
+                continue
+            first = next((o.min_price for o in future
+                          if (obs.min_price - o.min_price) / obs.min_price >= PRICE_DROP_THRESHOLD), None)
+            # Метки и будущие цены разных горизонтов никогда не меняют исходную точку.
+            rows.append(replace(
+                obs, window_end=end, label=int(first is not None),
+                subsequent_min=min(o.min_price for o in future), subsequent_last=future[-1].min_price,
+                purchase_price=first or future[-1].min_price,
+            ))
+        return rows
+
+
+def prepare_dataset(
+    history: PriceHistory, today: date | None = None, *, horizon_days: int | None = HORIZON_DAYS,
+) -> list[Observation]:
+    """Завершённые наблюдения. При horizon_days=None ждём весь период до вылета."""
+    return _SearchHistory(history, _normalize_date(today) or date.today()).labelled(horizon_days)
 
 
 def _partition(rows: list[Observation], check: list[Observation], *, min_rows=1, min_flights=1):
     """На момент первого прогноза должны быть известны все обучающие исходы."""
     cutoff = min(o.obs_date for o in check)
     earlier = [o for o in rows if o.window_end < cutoff]
-    held_out = {o.flight_key for o in check}
+    held_out = {o.departure_key for o in check}
     # Иначе из обучения пропадают почти все дальние вылеты, ещё наблюдаемые
     # в период проверки. Делим такие вылеты целиком, не глядя на исходы.
-    overlap = held_out.intersection(o.flight_key for o in earlier)
+    overlap = held_out.intersection(o.departure_key for o in earlier)
     keep = set(sorted(overlap, key=lambda k: (k[2], k))[1::2])
-    reduced = [o for o in check if o.flight_key not in keep]
+    reduced = [o for o in check if o.departure_key not in keep]
     if len(reduced) >= min_rows and len(held_out - keep) >= min_flights:
         check = reduced
         held_out -= keep
-    return [o for o in earlier if o.flight_key not in held_out], check
+    return [o for o in earlier if o.departure_key not in held_out], check
 
 
 def _forward_split(rows: list[Observation]) -> tuple[list[Observation], list[Observation]]:
     ordered = sorted(rows, key=lambda x: x.obs_date, reverse=True)
     flights = set()
     for i, row in enumerate(ordered, 1):
-        flights.add(row.flight_key)
+        flights.add(row.departure_key)
         if i >= MIN_TEST_ROWS and len(flights) >= MIN_TEST_FLIGHTS:
             first = min(row.obs_date, ordered[0].obs_date - timedelta(days=6))
             check = [o for o in rows if o.obs_date >= first]
@@ -152,7 +191,7 @@ def _forward_split(rows: list[Observation]) -> tuple[list[Observation], list[Obs
     return rows, []
 
 
-def _folds(rows: list[Observation]) -> list[tuple[list[Observation], list[Observation]]]:
+def _folds(rows: list[Observation], *, require_drop_classes=True) -> list[tuple[list[Observation], list[Observation]]]:
     """Расширяющееся окно внутри обучения. Финальная проверка сюда не попадает."""
     days = sorted({o.obs_date for o in rows})
     blocks = [days[i * len(days) // 5:(i + 1) * len(days) // 5] for i in range(1, 5)]
@@ -162,7 +201,7 @@ def _folds(rows: list[Observation]) -> list[tuple[list[Observation], list[Observ
             continue
         val = [o for o in rows if block[0] <= o.obs_date <= block[-1]]
         train, val = _partition(rows, val)
-        if len(train) >= MIN_FOLD_ROWS and len({o.label for o in train}) == 2:
+        if len(train) >= MIN_FOLD_ROWS and (not require_drop_classes or len({o.label for o in train}) == 2):
             folds.append((train, val))
     return folds
 
@@ -204,8 +243,8 @@ def _compare_api(directory, base, train, test):
     matched = [o for o in train if id(o) in extra]
     check = [o for o in test if id(o) in extra]
     summary.update(train_rows=len(matched), test_rows=len(check),
-                   train_flights=len({o.flight_key for o in matched}),
-                   test_flights=len({o.flight_key for o in check}))
+                   train_flights=len({o.departure_key for o in matched}),
+                   test_flights=len({o.departure_key for o in check}))
     folds = _folds(matched)
     if (len(matched) < MIN_API_TRAIN or len(check) < MIN_API_TEST
             or min(summary["train_flights"], summary["test_flights"]) < MIN_API_FLIGHTS
@@ -240,28 +279,55 @@ def _lead_band(days: int) -> str:
     return "211+"
 
 
-def _eligible(train, test, candidate, extra=None, base=None):
-    """Отдельная проверка в доступных диапазонах с историей как у пользователей."""
-    def band(o):
-        return _lead_band((o.depart - o.obs_date).days)
+def _segment(q: Query) -> str:
+    return f"{q.adults}-{'round' if q.return_date else 'oneway'}"
 
-    coverage = defaultdict(set)
-    for row in train:
-        coverage[band(row)].add(row.flight_key)
-    warm = [o for o in test if o.recent_searches >= MIN_RECENT_SEARCHES]
-    checked = defaultdict(set)
-    for row in warm:
-        checked[band(row)].add(row.flight_key)
-    allowed = sorted((k for k in coverage if len(coverage[k]) >= 10 and len(checked[k]) >= 5),
-                     key=lambda k: int(k.rstrip("+").split("-")[0]))
-    low, high = _leads(train)
-    rows = [o for o in warm if band(o) in allowed and low <= (o.depart - o.obs_date).days <= high]
-    flights = len({o.flight_key for o in rows})
-    result = {
-        "test_rows": len(rows), "test_flights": flights, "bands": allowed, "passed": False,
-        "coverage": {k: {"train_flights": len(coverage[k]), "test_flights": len(checked[k])}
-                     for k in sorted(coverage.keys() | checked.keys())},
-    }
+
+def _segments(train, test):
+    """Допуск по числу пассажиров, типу поездки и наблюдавшемуся сроку до вылета."""
+    groups = defaultdict(list)
+    for o in train:
+        groups[_segment(o.query)].append(o)
+    warm = defaultdict(list)
+    for o in test:
+        if o.recent_searches >= MIN_RECENT_SEARCHES:
+            warm[_segment(o.query)].append(o)
+    for key, train_rows in groups.items():
+        low, high = _leads(train_rows)
+        coverage = defaultdict(set)
+        checked = defaultdict(set)
+        for o in train_rows:
+            coverage[_lead_band((o.depart - o.obs_date).days)].add(o.departure_key)
+        candidates = [o for o in warm[key] if low <= (o.depart - o.obs_date).days <= high]
+        for o in candidates:
+            checked[_lead_band((o.depart - o.obs_date).days)].add(o.departure_key)
+        bands = [k for k in coverage if len(coverage[k]) >= 10 and len(checked[k]) >= 5]
+        rows = [o for o in candidates if _lead_band((o.depart - o.obs_date).days) in bands]
+        yield key, rows, {
+            "bands": sorted(bands), "lead_days": [low, high],
+            "train_flights": len({o.departure_key for o in train_rows}),
+            "coverage": {k: {"train_flights": len(coverage[k]), "test_flights": len(checked[k])}
+                         for k in sorted(coverage.keys() | checked.keys())},
+        }
+
+
+def _eligible(train, test, candidate, extra=None, base=None):
+    """Частые проверки одного рейса не дают права показывать прогноз всей группе."""
+    results = {}
+    cohort = []
+    for key, rows, limits in _segments(train, test):
+        score = _check_decisions(rows, candidate, extra, base)
+        results[key] = {**limits, **score}
+        cohort.extend(rows)
+    check = _check_decisions(cohort, candidate, extra, base)
+    passed = [item for item in results.values() if item["passed"]]
+    return {**check, "passed": check["passed"] and bool(passed), "segments": results,
+            "bands": sorted({b for item in passed for b in item["bands"]})}
+
+
+def _check_decisions(rows, candidate, extra, base):
+    flights = len({o.departure_key for o in rows})
+    result = {"test_rows": len(rows), "test_flights": flights, "passed": False}
     if not rows:
         return result
     model = candidate.evaluate(rows, extra)
@@ -277,6 +343,17 @@ def _eligible(train, test, candidate, extra=None, base=None):
     return result
 
 
+def _check_outcomes(train, test, folds):
+    model, summary = train_outcomes(train, test, folds)
+    summary["segments"] = {}
+    for key, rows, limits in _segments(train, test):
+        scores = model.evaluate(rows)
+        scores["passed"] = [name for name in scores["passed"] if name in model.passed]
+        summary["segments"][key] = {**limits, **scores}
+    summary["active"] = any(item["passed"] for item in summary["segments"].values())
+    return summary, model if summary["active"] else None
+
+
 def _evaluate(report, train, test, folds, directory, use_tp):
     # Выбор алгоритма и порогов полностью завершается до расчёта метрик на тесте.
     candidates = {name: train_candidate(name, train, folds) for name in ("logistic", "boosting")}
@@ -289,7 +366,8 @@ def _evaluate(report, train, test, folds, directory, use_tp):
     eligible = _eligible(train, test, base)
     better = eligible["passed"] and is_model_better(score, buy, rules)
     report.update(
-        algorithm=name, threshold=base.threshold, lead_days=_leads(train), eligible=eligible,
+        algorithm=name, boosting_iterations=candidates["boosting"][0].model["clf"].n_iter_,
+        threshold=base.threshold, lead_days=_leads(train), eligible=eligible,
         validation={k: m for k, (_, m) in candidates.items()},
         metrics={**metrics, "model": score, "baseline_always_buy": buy, "baseline_rules": rules},
         verdict="лучше правил" if better else "не лучше правил",
@@ -304,6 +382,36 @@ def _evaluate(report, train, test, folds, directory, use_tp):
     return base, api
 
 
+def _key(horizon: int | None) -> str:
+    return str(horizon) if horizon else "departure"
+
+
+def _model_dir(directory: Path, horizon: int | None) -> Path:
+    return directory if horizon == HORIZON_DAYS else directory / _key(horizon)
+
+
+def _split_horizon(rows, today, horizon):
+    if horizon is not None:
+        # Неполную последнюю неделю нельзя проверять на более свежих данных,
+        # чем остальные примеры. Иначе в конце теста останутся только близкие вылеты.
+        return _forward_split([o for o in rows if (today - o.obs_date).days > horizon])
+
+    # Для переменного окна подбираем срок по покрытию, не заглядывая в исходы.
+    # Конец теста должен отстоять от сегодня хотя бы на максимальную длину
+    # окна. Иначе дальние вылеты не попадут в проверку даже через год сбора.
+    max_days = max(((o.window_end - o.obs_date).days for o in rows), default=0)
+    train, test = [], []
+    for days in sorted({7, 14, 30, 60, 90, 120, 150, 210, max_days}, reverse=True):
+        if days > max_days:
+            continue
+        mature = [o for o in rows if (o.window_end - o.obs_date).days <= days < (today - o.obs_date).days]
+        train, test = _forward_split(mature)
+        if (len(train) >= MIN_TRAIN_ROWS and len(test) >= MIN_TEST_ROWS
+                and len({o.departure_key for o in train}) >= MIN_TRAIN_ROUTES):
+            return train, test
+    return train, test
+
+
 def train_and_eval(
     history: PriceHistory,
     forecast_dir: Path | str,
@@ -311,29 +419,47 @@ def train_and_eval(
     *,
     use_tp: bool = False,
 ) -> dict[str, Any]:
-    """Обучение на сопоставимых ценах продавцов и независимая проверка на последних датах."""
+    """Общая история, независимые обучение, калибровка и допуск каждого горизонта."""
     directory = Path(forecast_dir)
     directory.mkdir(parents=True, exist_ok=True)
     today = _normalize_date(today) or date.today()
-    # Для показа и проверки используем одну аудиторию. Групповые поиски
-    # участвуют в расчёте контекста направления на одного пассажира.
-    raw = [o for o in _dataset(history, today) if o.adults == 1]
-    rows = [o for o in raw if o.label is not None]
-    # Ближе к сегодняшней дате ответ известен только у скорых вылетов.
-    mature = [o for o in rows if (today - o.obs_date).days > HORIZON_DAYS]
-    train, test = _forward_split(mature)
-    folds = _folds(train)
-    n_flights = len({o.flight_key for o in train})
+    searches = _SearchHistory(history, today)
+    run_id = uuid.uuid4().hex
+    reports, artifacts = {}, {}
+    for horizon in HORIZONS:
+        reports[_key(horizon)], artifacts[horizon] = _train_horizon(searches, horizon, directory, use_tp)
+    # Верхние поля недельного отчёта сохраняем для имеющихся читателей и CLI.
     report = {
+        **reports["7"], "horizons": reports, "version": MODEL_VERSION, "run_id": run_id,
         "trained_at": datetime.now().isoformat(timespec="seconds"),
-        "version": MODEL_VERSION, "run_id": uuid.uuid4().hex,
-        "horizon_days": HORIZON_DAYS, "features": ["origin", "destination", *FEATURE_NAMES],
-        "samples_total": len(rows), "unconfirmed": len(raw) - len(rows),
+        "features": ["origin", "destination", *FEATURE_NAMES],
+        "departed_flights_count": history.count_departed_flights(today),
+    }
+    # Не подменяем недельную модель, пока ещё учатся длинные горизонты.
+    for horizon, (base, api, shadow, outcomes) in artifacts.items():
+        folder = _model_dir(directory, horizon)
+        folder.mkdir(exist_ok=True)
+        _write_models(folder / "model.pkl", run_id, base, api, horizon=horizon)
+        _write_models(folder / "shadow.pkl", run_id, shadow, horizon=horizon)
+        _write_models(folder / "outcomes.pkl", run_id, outcomes, horizon=horizon)
+    _save_report(report, directory)
+    return report
+
+
+def _train_horizon(searches, horizon, directory, use_tp):
+    rows = searches.labelled(horizon)
+    train, test = _split_horizon(rows, searches.today, horizon)
+    all_folds = _folds(train, require_drop_classes=False)
+    folds = [(a, b) for a, b in all_folds if len({o.label for o in a}) == 2]
+    n_flights = len({o.departure_key for o in train})
+    report = {
+        "horizon_days": horizon, "samples_total": len(rows),
+        "unconfirmed": len(searches.candidates) - len(rows),
         "train_rows": len(train), "test_rows": len(test),
         "excluded_from_split": len(rows) - len(train) - len(test),
-        "train_routes": n_flights, "test_routes": len({o.flight_key for o in test}),
+        "train_routes": n_flights, "test_routes": len({o.departure_key for o in test}),
         "routes_count": len({(o.origin, o.destination) for o in rows}),
-        "departed_flights_count": history.count_departed_flights(today),
+        "segments": dict(Counter(_segment(o.query) for o in rows)),
         "test_from": min((o.obs_date.isoformat() for o in test), default=None),
         "train_last_depart": max((o.depart.isoformat() for o in train), default=None),
         "train_last_outcome": max((o.window_end.isoformat() for o in train), default=None),
@@ -346,7 +472,7 @@ def train_and_eval(
     }
     if use_tp:
         report["api"] = {"active": False, "status": "накопление"}
-    base = api = None
+    base = api = outcomes = None
     if len(train) < MIN_TRAIN_ROWS:
         report["verdict"] = f"рано: нужно ещё {MIN_TRAIN_ROWS - len(train)} ответов"
     elif n_flights < MIN_TRAIN_ROUTES:
@@ -361,20 +487,203 @@ def train_and_eval(
             report["verdict"] = "sklearn не установлен"
         else:
             report["sklearn"] = sklearn.__version__
-            if len({o.label for o in train}) < 2:
-                report["verdict"] = "не лучше правил"
-            elif len(folds) < 2 or len({o.label for _, block in folds for o in block}) < 2:
-                report["verdict"] = "рано: мало периодов с подтверждёнными исходами для калибровки"
-            else:
-                with threadpool_limits(limits=1):
+            report["lead_days"] = _leads(train)
+            with threadpool_limits(limits=1):
+                if len({o.label for o in train}) < 2:
+                    report["verdict"] = "не лучше правил"
+                elif len(folds) < 2 or len({o.label for _, block in folds for o in block}) < 2:
+                    report["verdict"] = "рано: мало периодов с подтверждёнными исходами для калибровки"
+                else:
                     base, api = _evaluate(report, train, test, folds, directory, use_tp)
+                # Ожидаемые цены и риск роста имеют собственные цели и допуск.
+                report["outcomes"], outcomes = _check_outcomes(train, test, all_folds)
     accepted = report["verdict"] == "лучше правил"
     report["shadow_only"] = base is not None and not accepted
-    # В основном файле никогда нет кандидата, не прошедшего проверку.
-    _write_models(directory / "model.pkl", report["run_id"], base if accepted else None, api)
-    _write_models(directory / "shadow.pkl", report["run_id"], base if report["shadow_only"] else None)
-    _save_report(report, directory)
-    return report
+    return report, (base if accepted else None, api, base if report["shadow_only"] else None, outcomes)
+
+
+@dataclass(frozen=True)
+class PriceForecast:
+    days: int
+    drop_prob: float | None
+    outcomes: dict[str, int | float]
+
+
+def _allowed(section, segment, lead):
+    limits = section.get("segments", {}).get(segment)
+    if not limits or _lead_band(lead) not in limits["bands"]:
+        return None
+    low, high = limits["lead_days"]
+    return limits["passed"] if low <= lead <= high else None
+
+
+def _read_model(path, run_id, horizon):
+    try:
+        with path.open("rb") as f:
+            model = pickle.load(f)
+        if (model.get("version") == MODEL_VERSION and model["run_id"] == run_id
+                and model["file"] == path.name and model["horizon_days"] == horizon):
+            return model
+    except FileNotFoundError:
+        pass
+    except (OSError, EOFError, pickle.UnpicklingError, ImportError, AttributeError, KeyError, TypeError, ValueError) as exc:
+        log.warning("Модель недоступна (%s)", type(exc).__name__)
+    return None
+
+
+def _tp_extra(directory, obs, now):
+    try:
+        with ObservationArchive.reader(directory) as db:
+            data = read_features(db, obs.query, obs.as_of, valid_at=now)
+        if data:
+            return {id(obs): _api_vector(data, obs.min_price)}
+    except (sqlite3.Error, OSError, KeyError, ValueError, TypeError, RuntimeError, IndexError):
+        log.warning("Признаки API недоступны, использую обычный прогноз")
+    return None
+
+
+def _predict_horizon(directory, horizon, run_id, checks, obs, extra):
+    base_ok, api_ok, shadow_only, allowed = checks
+    folder = _model_dir(directory, horizon)
+    prob, outcomes = None, {}
+    if api_ok or base_ok:
+        model = _read_model(folder / "model.pkl", run_id, horizon)
+        if model and api_ok and extra and model["tp"] is not None:
+            prob = float(model["tp"].probabilities([obs], extra)[0])
+        if prob is None and model and base_ok and model["base"] is not None:
+            prob = float(model["base"].probabilities([obs])[0])
+    if prob is None and shadow_only:
+        model = _read_model(folder / "shadow.pkl", run_id, horizon)
+        if model:
+            prob = float(model["base"].probabilities([obs])[0])
+    if allowed:
+        model = _read_model(folder / "outcomes.pkl", run_id, horizon)
+        if model:
+            outcomes = model["base"].predict(obs, allowed=allowed)
+    return prob, outcomes
+
+
+def _consistent(points: list[PriceForecast], price: int) -> list[PriceForecast]:
+    """Не публикуем противоречивые оценки вложенных окон и не правим вероятности вручную."""
+    # Когда канун вылета совпадает с концом фиксированного окна, сохраняем
+    # его оценки и дополняем их проверенными показателями второй модели.
+    by_day = {}
+    for point in points:
+        prior = by_day.get(point.days)
+        if prior is not None:
+            point = PriceForecast(point.days, prior.drop_prob if prior.drop_prob is not None else point.drop_prob,
+                                  {**point.outcomes, **prior.outcomes})
+        by_day[point.days] = point
+    result = []
+    previous_min = {}
+    previous_drop = 0.0
+    discount = price * (1 - PRICE_DROP_THRESHOLD)
+    for point in sorted(by_day.values(), key=lambda x: x.days):
+        prob = point.drop_prob
+        if prob is not None and previous_drop <= prob <= 1:
+            previous_drop = prob
+        else:
+            prob = None
+        values = {}
+        for key, value in point.outcomes.items():
+            if key in QUANTILES:
+                # Если вероятность скидки выше 50%, медиана минимума не может
+                # быть выше цены со скидкой. Учитываем округление до рубля.
+                level = QUANTILES[key]
+                if previous_drop >= level and value > discount + 0.5:
+                    continue
+                if prob is not None and prob < level and value < discount - 0.5:
+                    continue
+            if key == "min_p25_rub" and value > min(point.outcomes.get("min_p50_rub", float("inf")),
+                                                    previous_min.get("min_p50_rub", float("inf"))):
+                continue
+            if key == "rise_pct" and value < RISE_THRESHOLD_PCT * point.outcomes.get("rise_prob", 0):
+                continue
+            if key in MINIMUMS:
+                if value > previous_min.get(key, float("inf")):
+                    continue
+                previous_min[key] = value
+            values[key] = value
+        if prob is not None or values:
+            result.append(PriceForecast(point.days, prob, values))
+    return result
+
+
+def predict_prices(
+    history: PriceHistory,
+    q: Query,
+    stats: dict | None = None,
+    forecast_dir: Path | str | None = None,
+    now: float | None = None,
+    *,
+    use_tp: bool = False,
+    shadow: bool = False,
+    horizons: tuple[int | None, ...] = HORIZONS,
+) -> list[PriceForecast]:
+    """Один срез цен для всех сроков. Каждую оценку допускаем отдельно."""
+    now = time.time() if now is None else float(now)
+    today = datetime.fromtimestamp(now).date()
+    if not forecast_dir or not supported(q):
+        return []
+    lead = (q.depart - today).days
+    directory = Path(forecast_dir)
+    report = load_report(directory)
+    if not report or report.get("version") != MODEL_VERSION:
+        return []
+    try:
+        import sklearn
+        from threadpoolctl import threadpool_limits
+
+        plans = []
+        segment = _segment(q)
+        for horizon in HORIZONS:
+            days = _duration(lead, horizon)
+            if horizon not in horizons or days is None:
+                continue
+            entry = report["horizons"].get(_key(horizon), {})
+            if entry.get("sklearn") != sklearn.__version__ or entry["horizon_days"] != horizon:
+                continue
+            api = entry.get("api") or {}
+            base_ok = entry["verdict"] == "лучше правил" and _allowed(entry["eligible"], segment, lead)
+            api_ok = (use_tp and tp_recent.supported(q) and api.get("active")
+                      and _allowed(api["eligible"], segment, lead))
+            low, high = entry["lead_days"]
+            shadow_only = shadow and entry.get("shadow_only") and low <= lead <= high
+            amounts = entry.get("outcomes") or {}
+            allowed = amounts.get("active") and _allowed(amounts, segment, lead)
+            if base_ok or api_ok or shadow_only or allowed:
+                plans.append((horizon, days, (base_ok, api_ok, shadow_only, allowed)))
+        if not plans:
+            return []
+
+        rows = _searches(history, since=today - timedelta(days=LOOKBACK_DAYS), until=now)
+        relevant = [o for o in rows if o.obs_date == today and o.query == q]
+        if not relevant:
+            return []
+        obs = _cheapest(relevant)[-1]
+        recent = {o.search_id for o in rows if o.flight_key == obs.flight_key and o.search_id
+                  and obs.observed_at - 30 * 86400 <= o.observed_at <= obs.observed_at}
+        if len(recent) < MIN_RECENT_SEARCHES:
+            return []
+        if stats is not None and (stats.get("last_price") != obs.min_price
+                                  or stats.get("observed_at", obs.observed_at) != obs.observed_at):
+            return []
+        enrich(rows, target=obs)
+        extra = _tp_extra(directory, obs, now) if any(checks[1] for _, _, checks in plans) else None
+        points = []
+        with threadpool_limits(limits=1):
+            for horizon, days, checks in plans:
+                try:
+                    prob, amounts = _predict_horizon(directory, horizon, report["run_id"], checks, obs, extra)
+                    points.append(PriceForecast(days, prob, amounts))
+                except Exception as exc:  # noqa: BLE001 — сохраняем результаты остальных горизонтов.
+                    log.warning("Прогноз %s недоступен (%s)", _key(horizon), type(exc).__name__)
+        return _consistent(points, obs.min_price)
+    except ImportError:
+        return []
+    except Exception:
+        log.exception("Ошибка прогноза по истории цен")
+        return []
 
 
 def predict_drop_prob(
@@ -386,72 +695,12 @@ def predict_drop_prob(
     *,
     use_tp: bool = False,
     shadow: bool = False,
+    horizon_days: int | None = HORIZON_DAYS,
 ) -> float | None:
-    """Прогноз от фактического замера. Непроверенные модели и старый формат не используем."""
-    now = time.time() if now is None else float(now)
-    today = datetime.fromtimestamp(now).date()
-    if not forecast_dir or not tp_recent.supported(q):
-        return None
-    lead = (q.depart - today).days
-    if lead <= MIN_FUTURE_DAYS:
-        return None
-    directory = Path(forecast_dir)
-    report = load_report(directory)
-    if not report or report.get("version") != MODEL_VERSION:
-        return None
-    api = report.get("api") or {}
-    band = _lead_band(lead)
-    base_ok = report.get("verdict") == "лучше правил" and band in report.get("eligible", {}).get("bands", [])
-    api_ok = use_tp and api.get("active") and band in api.get("eligible", {}).get("bands", [])
-    shadow_only = shadow and report.get("shadow_only")
-    if not base_ok and not api_ok and not shadow_only:
-        return None
-    path = directory / ("shadow.pkl" if shadow_only else "model.pkl")
-    if not path.is_file():
-        return None
-
-    try:
-        import sklearn
-        from threadpoolctl import threadpool_limits
-
-        if report.get("sklearn") != sklearn.__version__:
-            return None
-        with path.open("rb") as f:
-            model = pickle.load(f)
-        if (model.get("version") != MODEL_VERSION or model["run_id"] != report["run_id"]
-                or model["file"] != path.name):
-            return None
-        low, high = report["lead_days"]
-        if not low <= lead <= high:
-            return None
-        rows = _searches(history, since=today - timedelta(days=LOOKBACK_DAYS), until=now)
-        relevant = [o for o in rows if o.obs_date == today and o.query == q]
-        if not relevant:
-            return None
-        obs = _cheapest(relevant)[-1]
-        if stats is not None and (stats.get("last_price") != obs.min_price
-                                  or stats.get("observed_at", obs.observed_at) != obs.observed_at):
-            return None
-        enrich(rows, target=obs)
-        with threadpool_limits(limits=1):
-            if api_ok and model["tp"] is not None:
-                try:
-                    low, high = api["lead_days"]
-                    if low <= lead <= high:
-                        with ObservationArchive.reader(directory) as db:
-                            data = read_features(db, q, obs.as_of, valid_at=now)
-                        if data:
-                            extra = {id(obs): _api_vector(data, obs.min_price)}
-                            return float(model["tp"].probabilities([obs], extra)[0])
-                except (sqlite3.Error, OSError, KeyError, ValueError, TypeError, RuntimeError, IndexError):
-                    log.warning("Признаки API недоступны, использую обычный прогноз")
-            if (base_ok or shadow_only) and model["base"] is not None:
-                return float(model["base"].probabilities([obs])[0])
-    except ImportError:
-        return None
-    except Exception:
-        log.exception("Ошибка прогноза по истории цен")
-    return None
+    """Вероятность скидки на один срок. По умолчанию сохраняется недельный прогноз."""
+    points = predict_prices(history, q, stats, forecast_dir, now, use_tp=use_tp, shadow=shadow,
+                            horizons=(horizon_days,))
+    return points[0].drop_prob if points else None
 
 
 def load_report(forecast_dir: Path | str | None) -> dict[str, Any] | None:
@@ -486,9 +735,10 @@ def _save_report(report: dict[str, Any], forecast_dir: Path) -> None:
     _atomic_write(forecast_dir / "report.json", json.dumps(report, indent=2, ensure_ascii=False).encode())
 
 
-def _write_models(path: Path, run_id: str, base, api=None) -> None:
+def _write_models(path: Path, run_id: str, base, api=None, *, horizon: int | None) -> None:
     if base is not None or api is not None:
-        bundle = {"version": MODEL_VERSION, "run_id": run_id, "file": path.name, "base": base, "tp": api}
+        bundle = {"version": MODEL_VERSION, "run_id": run_id, "file": path.name,
+                  "horizon_days": horizon, "base": base, "tp": api}
         _atomic_write(path, pickle.dumps(bundle))
         return
     try:

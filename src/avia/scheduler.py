@@ -14,8 +14,8 @@ from .clouds.tracking import Notice, flight_filter, make_notice
 from .config import Settings
 from .filters import apply_criteria
 from .formatting import date_ru, money, site_label
-from .history import PriceHistory
-from .history_forecast import checked_probability
+from .history import CACHED_PRICE_SITES, PriceHistory, matches_forecast_trip
+from .history_forecast import checked_forecasts
 from .models import Offer, Query, SiteResult
 from .offers import assign_ids, filter_by_baggage
 from .parsing import city_name
@@ -406,15 +406,19 @@ class Scheduler:
             price = min((
                 offer.price for result in results
                 if result.ok and not result.cached and result.cached_age is None and not result.partial
-                for offer in result.offers if offer.currency == query.currency and offer.site != "aviasales_cache"
+                and result.site not in CACHED_PRICE_SITES
+                for offer in result.offers if offer.currency == query.currency
+                and matches_forecast_trip(query.depart, query.return_date, offer)
             ), default=None)
             if price is None:
                 return
-            prob = checked_probability(
+            points = checked_forecasts(
                 self.history, self.forecast_settings, query, (observed_at, price), self.clock(), shadow=True,
             )
-            if prob is not None:
-                log.info("Теневой прогноз по подпискам, вероятность снижения %.3f", prob)
+            for point in points:
+                if point.drop_prob is not None:
+                    log.info("Теневой прогноз по подпискам на %d дн., вероятность снижения %.3f",
+                             point.days, point.drop_prob)
         except Exception as exc:  # noqa: BLE001 — сбои модели не должны влиять на подписки.
             log.warning("Теневой прогноз недоступен (%s)", type(exc).__name__)
 

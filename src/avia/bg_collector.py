@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date
 import logging
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import date
+from typing import Any
 
 from .config import Settings
-from .history import PriceHistory, parse_seed_routes
+from .history import PriceHistory, matches_forecast_trip, parse_seed_routes
 from .models import Query
 from .offers import assign_ids
 
@@ -36,10 +38,11 @@ class BackgroundCollector:
         self._today = today
         self._cur_date: date = self._today()
         self._done_today: int = 0
+        self._selection_lock = asyncio.Lock()
         self._slots: dict[tuple[str, str, int], date] = {}
-        self._last_attempt_at: dict[tuple[str, str, date], float] = {}
         if isinstance(self.history, PriceHistory):
             try:
+                self._done_today = self.history.bg_attempts(self._cur_date)
                 self._sync_slots()
             except Exception:
                 log.exception("ошибка первичной синхронизации слотов")
@@ -114,8 +117,7 @@ class BackgroundCollector:
                 seed_routes=self.s.bg_collect_seed_routes,
                 horizons_days=self.s.bg_collect_horizons_days,
                 slots=self._slots,
-                # копия: выбор идёт в потоке, а цикл событий тем временем дописывает попытки
-                last_checked=dict(self._last_attempt_at),
+                mixed_trips=self.s.bg_collect_mixed_trips,
             )
 
         return self.history.collect_candidates(
@@ -129,36 +131,41 @@ class BackgroundCollector:
         """Алиас для get_candidates."""
         return self.get_candidates(limit=limit)
 
-    async def run_once(self) -> bool:
-        """Один шаг фонового сбора: ищет билет по популярному маршруту при условии простоя."""
-        if self.done_today >= self.s.bg_collect_max_per_day:
-            return False
-        if not self.is_idle():
-            return False
-
-        now = self._clock()
-        try:
-            # выбор кандидатов читает историю цен (популярные маршруты, последние замеры) — в потоке
-            candidates = await asyncio.to_thread(self.get_candidates, limit=1)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception("ошибка получения кандидатов фонового сбора")
-            return False
-
+    def _reserve_next(self) -> Query | None:
+        candidates = self.get_candidates(limit=1)
         if not candidates:
-            return False
-
+            return None
         q = candidates[0]
-        # Фиксируем факт проверки слота независимо от наличия билетов в выдаче
-        self._last_attempt_at[(q.origin.upper(), q.destination.upper(), q.depart)] = now
-        if hasattr(self.history, "mark_bg_slot_checked"):
+        if isinstance(self.history, PriceHistory):
+            # Попытка списывается до запроса независимо от ответа продавцов.
+            self._check_date()
+            used = self.history.mark_bg_slot_checked(
+                q.origin, q.destination, q.depart, self._clock(),
+                adults=q.adults, return_date=q.return_date,
+                day=self._cur_date, budget=self.s.bg_collect_max_per_day,
+                recheck_seconds=self.s.bg_collect_recheck_hours * 3600,
+            )
+            if used is None:
+                return None
+            self._done_today = used
+        return q
+
+    async def run_once(self) -> bool:
+        """Один шаг фонового сбора в часы простоя."""
+        # Одновременные вызовы выбирают разные слоты. Сеть и запись результатов
+        # остаются за пределами блокировки, SQLite не занимает цикл событий.
+        async with self._selection_lock:
+            if self.done_today >= self.s.bg_collect_max_per_day or not self.is_idle():
+                return False
             try:
-                await asyncio.to_thread(self.history.mark_bg_slot_checked, q.origin, q.destination, q.depart, now)
+                q = await asyncio.to_thread(self._reserve_next)
             except asyncio.CancelledError:
                 raise
             except Exception:
-                pass
+                log.exception("ошибка выбора или резервирования фонового поиска")
+                return False
+            if q is None:
+                return False
 
         try:
             results = await self.search_fn(q)
@@ -172,6 +179,11 @@ class BackgroundCollector:
         observed_at = self._clock()
         try:
             if results:
+                results = [
+                    replace(r, offers=[o for o in r.offers if o.currency == q.currency
+                                       and matches_forecast_trip(q.depart, q.return_date, o)])
+                    for r in results
+                ]
                 assign_ids(results, now=observed_at)
             await asyncio.to_thread(self.history.annotate, q, results, observed_at)
         except asyncio.CancelledError:
@@ -179,8 +191,9 @@ class BackgroundCollector:
         except Exception:
             log.exception("ошибка записи результатов фонового поиска")
 
-        self._check_date()
-        self._done_today += 1
+        if not isinstance(self.history, PriceHistory):
+            self._check_date()
+            self._done_today += 1
         return True
 
     async def run_forever(self) -> None:

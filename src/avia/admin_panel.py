@@ -928,6 +928,33 @@ def format_forecast_block(fc: dict[str, Any] | None) -> list[str]:
                 f"правила {scores['baseline_rules']['risk_pct']:.1f}%, "
                 f"покупка сразу {scores['baseline_always_buy']['risk_pct']:.1f}%"
             )
+    horizons = fc.get("horizons")
+    if horizons:
+        lines.extend(["", "<b>Сроки прогноза</b>"])
+        for key, entry in horizons.items():
+            label = "До вылета" if key == "departure" else f"{escape(key)} дн."
+            if entry.get("verdict") == "лучше правил" or (entry.get("api") or {}).get("active"):
+                status = "скидка"
+            else:
+                status = "теневой режим" if entry.get("shadow_only") else "сбор данных"
+            passed = {metric for v in entry.get("outcomes", {}).get("segments", {}).values()
+                      for metric in v["passed"]}
+            amounts = []
+            if any(name.startswith("min_") for name in passed):
+                amounts.append("минимум")
+            if "rise_prob" in passed:
+                amounts.append("риск роста")
+            if "rise_pct" in passed:
+                amounts.append("переплата")
+            if amounts:
+                status += " · доступны " + ", ".join(amounts)
+            lines.append(f"• {label} · {entry['samples_total']} примеров · {status}")
+        segments = fc.get("segments", {})
+        groups = sum(n for k, n in segments.items() if not k.startswith("1-"))
+        returns = sum(n for k, n in segments.items() if k.endswith("-round"))
+        lines.append(f"• За 7 дней с несколькими пассажирами — {groups}, туда-обратно — {returns}")
+        if fc.get("boosting_iterations"):
+            lines.append(f"• Деревьев в недельной модели бустинга — {fc['boosting_iterations']}")
     return lines
 
 

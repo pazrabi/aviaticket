@@ -26,7 +26,7 @@ def vector(obs):
 
 
 def test_measurement_prices_and_continuous_trends():
-    rows = [point(-7, 10000), point(-4, 8000), point(-1, 12000), point(0, 9000, sites="b", second_price=9900)]
+    rows = [point(-7, 10000), point(-4, 8000), point(-1, 12000), point(0, 9000, sites="b", second_price=9900, third_price=10800)]
     enrich(rows)
     last = rows[-1]
     result = vector(last)
@@ -41,6 +41,7 @@ def test_measurement_prices_and_continuous_trends():
     assert result["volatility_pct"] == pytest.approx(100 * stdev([10, 8, 12, 9]) / mean([10, 8, 12, 9]))
     assert result["site_count"] == 1 and result["site_coverage"] == 0.5
     assert result["second_gap_pct"] == 10 and vector(rows[0])["second_gap_pct"] == -1
+    assert result["third_gap_pct"] == 20 and vector(rows[0])["third_gap_pct"] == -1
     assert result["new_year_period"] == 1 and result["may_period"] == 0
     assert vector(replace(last, depart=date(2027, 5, 1)))["may_period"] == 1
     assert result["baggage_without"] == 1 and result["baggage_with"] == 0

@@ -7,14 +7,14 @@ from datetime import datetime, timedelta, timezone
 
 from . import forecast
 from .config import Settings
-from .history import PriceHistory
+from .formatting import money
+from .history import CACHED_PRICE_SITES, PriceHistory
 from .models import Query
-from .tp_recent import supported
 
 log = logging.getLogger(__name__)
 
 
-def checked_probability(
+def checked_forecasts(
     history: PriceHistory,
     settings: Settings,
     q: Query,
@@ -22,41 +22,71 @@ def checked_probability(
     now: float,
     *,
     shadow: bool = False,
-) -> float | None:
+) -> list[forecast.PriceForecast]:
     """Общие проверки для истории и теневого прогноза по свежему поиску."""
     observed_at, price = last
     today = datetime.fromtimestamp(now).date()
-    if not settings.forecast_enabled or not supported(q) or (q.depart - today).days <= forecast.MIN_FUTURE_DAYS:
-        return None
+    if not settings.forecast_enabled or not forecast.supported(q) or (q.depart - today).days <= forecast.MIN_FUTURE_DAYS:
+        return []
     if price <= 0 or not 0 <= now - observed_at < 86400 or datetime.fromtimestamp(observed_at).date() != today:
-        return None
+        return []
 
     try:
         # У графика есть и восстановленные дневные точки. Проверяем число реальных
         # поисков и последнюю точку. route_stats объединяет все валюты маршрута.
         with closing(history._connect()) as db:
             samples, latest, rub_only = db.execute(
-                """SELECT count(DISTINCT CASE WHEN observed_at >= ? THEN NULLIF(search_id, '') END),
-                          max(observed_at), min(currency = 'RUB' AND site != 'aviasales_cache')
+                """SELECT count(DISTINCT CASE WHEN observed_at >= ? AND forecast_eligible IS NOT 0
+                                           THEN NULLIF(search_id, '') END),
+                          max(observed_at), min(currency = 'RUB' AND site NOT IN (?, ?))
                    FROM price_history
                    WHERE origin=? AND destination=? AND depart=? AND return_date IS ?
                      AND adults=? AND observed_at <= ?""",
-                (now - 30 * 86400, q.origin, q.destination, q.depart.isoformat(),
+                (now - 30 * 86400, *CACHED_PRICE_SITES, q.origin, q.destination, q.depart.isoformat(),
                  q.return_date.isoformat() if q.return_date else None, q.adults, now),
             ).fetchone()
         if samples < forecast.MIN_RECENT_SEARCHES or latest != observed_at or not rub_only:
-            return None
+            return []
         stats = history.route_stats(q, now=now)
         if not stats or stats.get("last_price") != price:
-            return None
-        prob = forecast.predict_drop_prob(
+            return []
+        points = forecast.predict_prices(
             history, q, stats={**stats, "observed_at": observed_at}, forecast_dir=settings.forecast_dir, now=now,
             use_tp=getattr(settings, "forecast_tp", False), shadow=shadow,
         )
-        return prob if prob is not None and 0 <= prob <= 1 else None
+        return [point for point in points if (point.drop_prob is not None and 0 <= point.drop_prob <= 1)
+                or (point.drop_prob is None and point.outcomes)]
     except Exception as exc:  # noqa: BLE001 — прогноз не должен прерывать показ истории.
         log.warning("Прогноз цены недоступен (%s)", type(exc).__name__)
-        return None
+        return []
+
+
+def _chance(prob: float) -> str:
+    pct = round(100 * prob)
+    return "менее 1%" if pct == 0 else "более 99%" if pct == 100 else f"{pct}%"
+
+
+def _period(days: int, today, depart) -> str:
+    end = today + timedelta(days=days)
+    if days > forecast.HORIZON_DAYS and end == depart - timedelta(days=1):
+        return f"до вылета (по {end:%d.%m} включительно)"
+    unit = "дня" if 2 <= days <= 4 else "дней"
+    return f"за следующие {days} {unit} (по {end:%d.%m} включительно)"
+
+
+def _details(values: dict) -> list[str]:
+    lines = []
+    if "min_mean_rub" in values:
+        lines.append(f"Ожидаемый минимум ≈ {money(values['min_mean_rub'], 'RUB')}")
+    if "min_p50_rub" in values:
+        lines.append(f"Типичный минимум ≈ {money(values['min_p50_rub'], 'RUB')}")
+    if "min_p25_rub" in values:
+        lines.append(f"Нижняя оценка минимума (25-й процентиль) ≈ {money(values['min_p25_rub'], 'RUB')}")
+    if "rise_prob" in values:
+        lines.append(f"Риск роста на 5% или больше к концу срока — {_chance(values['rise_prob'])}")
+    if "rise_pct" in values:
+        lines.append(f"Ожидаемая переплата при ожидании до конца срока — {values['rise_pct']:.1f}%")
+    return lines
 
 
 def forecast_line(
@@ -65,20 +95,28 @@ def forecast_line(
     q: Query,
     last: tuple[float, int],
     now: float,
+    *,
+    fallback: str = "",
 ) -> str | None:
     """Если сравнение ненадёжно, остаётся совет по правилам."""
-    prob = checked_probability(history, settings, q, last, now)
-    if prob is None:
+    points = checked_forecasts(history, settings, q, last, now)
+    if not points:
         return None
-    pct = round(100 * prob)
-    chance = "менее 1%" if pct == 0 else "более 99%" if pct == 100 else f"{pct}%"
     when = datetime.fromtimestamp(last[0], timezone.utc).strftime("%d.%m %H:%M UTC")
     today = datetime.fromtimestamp(now).date()
-    days = min(forecast.HORIZON_DAYS, (q.depart - today).days - 1)
-    end = today + timedelta(days=days)
-    period = f"за следующие {days} {'дня' if days < 5 else 'дней'} (по {end:%d.%m} включительно)"
-    return (
-        "🔮 <b>Прогноз модели</b>\n"
-        f"С вероятностью <b>{chance}</b> сопоставимый тариф подешевеет на 5% или больше {period}.\n"
-        f"Сравниваем с последним замером ({when})."
-    )
+    lines = ["🔮 <b>Прогноз модели</b>"]
+    if q.adults > 1:
+        lines.append(f"Общая стоимость за {q.adults} пасс.")
+    for point in points:
+        period = _period(point.days, today, q.depart)
+        if point.drop_prob is not None:
+            lines.append(f"Шанс снижения на 5% или больше {period} — <b>{_chance(point.drop_prob)}</b>")
+        else:
+            lines.append(f"<b>{period.capitalize()}</b>")
+        lines.extend(_details(point.outcomes))
+    lines.append(f"Сравниваем с последним замером ({when}).")
+    if any("rise_pct" in p.outcomes for p in points):
+        lines.append("При снижении цены переплату считаем равной нулю.")
+    if fallback and not any(p.drop_prob is not None for p in points):
+        lines.extend(["", fallback])
+    return "\n".join(lines)

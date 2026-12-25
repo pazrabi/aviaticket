@@ -4,8 +4,9 @@ from datetime import date, datetime, timedelta
 
 import pytest
 
+from avia import forecast
 from avia.history import PriceHistory
-from avia.models import Offer, Query, SiteResult
+from avia.models import Leg, Offer, Query, SiteResult
 
 DAY = date(2026, 11, 1)
 NOW = datetime(2026, 11, 1, 10).timestamp()
@@ -105,3 +106,52 @@ def test_prune_does_not_delete_raw_searches_on_failed_rollup(tmp_path):
         db.execute("DROP TRIGGER fail_write")
     assert history.prune(keep_days=45, now=AFTER_PRUNE) == 1
     assert history.get_forecast_searches()[0]["price"] == 5000
+
+
+def test_third_price_backfill_survives_prune_and_upgrade(tmp_path):
+    history = PriceHistory(tmp_path / "h.sqlite")
+    history.annotate(Q, [SiteResult("a", True, [
+        Offer("a", n, offer_id=str(n)) for n in (6200, 6700, 5000, 5700)
+    ])], now=NOW, search_id="first")
+    assert history.get_forecast_searches()[0]["third_price"] == 6200
+    with history._connect() as db:
+        db.execute("ALTER TABLE forecast_searches DROP COLUMN third_price")
+    upgraded = PriceHistory(history.path)
+    upgraded.prune(keep_days=45, now=AFTER_PRUNE)
+    [row] = upgraded.get_forecast_searches()
+    assert (row["price"], row["second_price"], row["third_price"]) == (5000, 5700, 6200)
+
+
+def test_unconfirmed_return_leg_and_partial_results_stay_out_of_training(tmp_path):
+    history = PriceHistory(tmp_path / "h.sqlite")
+    q = Query("MOW", "AER", date(2027, 1, 10), adults=2, return_date=date(2027, 1, 16))
+    history.annotate(q, [
+        SiteResult("a", True, [
+            Offer("a", 22000, back=Leg(), offer_id="ok"),
+            Offer("a", 12000, offer_id="only-outbound"),
+            Offer("a", 13000, back=Leg(depart_at="2027-01-17T17:15"), offer_id="wrong-date"),
+        ]),
+        SiteResult("b", True, [Offer("b", 20000, back=Leg(), offer_id="partial")], partial=True),
+    ], now=NOW)
+    [row] = history.get_forecast_searches()
+    assert row["price"] == 22000 and row["offers"] == 1 and row["sites"] == "a"
+    with history._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM price_history").fetchone()[0] == 4
+        db.execute("DELETE FROM forecast_searches")
+    history.rebuild_all_route_daily()
+    assert history.get_forecast_searches() == [row]
+
+
+def test_cached_aviasales_aliases_never_count_as_live_fares(tmp_path):
+    history = PriceHistory(tmp_path / "h.sqlite")
+    history.annotate(Q, [
+        SiteResult("aviasales_cache", True, [Offer("aviasales (кэш)", 3000, offer_id="cache")]),
+        SiteResult("aviasales_cache", True, [Offer("alias", 3200, offer_id="alias")]),
+        SiteResult("a", True, [Offer("a", 4800, offer_id="ok")]),
+    ], now=NOW)
+    history.rebuild_all_route_daily()
+    [row] = forecast._searches(history, until=NOW)
+    assert row.sites == "a" and row.min_price == 4800
+    with history._connect() as db:
+        db.execute("UPDATE forecast_searches SET sites='a,aviasales (кэш)'")
+    assert not forecast._searches(history, until=NOW)

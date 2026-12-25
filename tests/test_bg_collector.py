@@ -41,6 +41,7 @@ def test_settings_bg_collect_defaults_and_env(monkeypatch):
     assert s_def.bg_collect_max_per_day == 120
     assert s_def.bg_collect_recheck_hours == 24
     assert s_def.bg_collect_top_routes == 12
+    assert s_def.bg_collect_mixed_trips is True
     assert "MOW-LED" in s_def.bg_collect_seed_routes
     assert s_def.bg_collect_horizons_days == [7, 14, 28, 56, 90, 120, 190]
     monkeypatch.setattr("dotenv.load_dotenv", lambda _: None)
@@ -53,6 +54,7 @@ def test_settings_bg_collect_defaults_and_env(monkeypatch):
     monkeypatch.setenv("BG_COLLECT_MAX_PER_DAY", "100")
     monkeypatch.setenv("BG_COLLECT_RECHECK_HOURS", "8")
     monkeypatch.setenv("BG_COLLECT_TOP_ROUTES", "15")
+    monkeypatch.setenv("BG_COLLECT_MIXED_TRIPS", "0")
     monkeypatch.setenv("BG_COLLECT_SEED_ROUTES", "MOW-LED,KUF-EVN")
     monkeypatch.setenv("BG_COLLECT_HORIZONS_DAYS", "3,10,30")
     monkeypatch.setenv("TG_BOT_TOKEN", "dummy_token")
@@ -64,6 +66,7 @@ def test_settings_bg_collect_defaults_and_env(monkeypatch):
     assert s.bg_collect_max_per_day == 100
     assert s.bg_collect_recheck_hours == 8
     assert s.bg_collect_top_routes == 15
+    assert s.bg_collect_mixed_trips is False
     assert s.bg_collect_seed_routes == ["MOW-LED", "KUF-EVN"]
     assert s.bg_collect_horizons_days == [3, 10, 30]
 
@@ -210,7 +213,7 @@ async def test_run_once_with_real_price_history_saves_offers_without_initial_id(
     site_res = [SiteResult("aviasales", True, [raw_offer])]
     search_fn = AsyncMock(return_value=site_res)
     is_idle = MagicMock(return_value=True)
-    settings = _make_settings()
+    settings = _make_settings(bg_collect_mixed_trips=False)
 
     collector = BackgroundCollector(
         history,
@@ -252,7 +255,8 @@ async def test_observation_uses_search_completion_time(tmp_path):
 
     collector = BackgroundCollector(
         history, search_fn, lambda: True,
-        _make_settings(bg_collect_top_routes=0, bg_collect_seed_routes=["MOW-LED"], bg_collect_horizons_days=[190]),
+        _make_settings(bg_collect_top_routes=0, bg_collect_seed_routes=["MOW-LED"],
+                       bg_collect_horizons_days=[190], bg_collect_mixed_trips=False),
         clock=lambda: now, today=lambda: datetime.fromtimestamp(now).date(),
     )
     assert await collector.run_once()

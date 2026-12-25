@@ -12,6 +12,7 @@ from operator import attrgetter
 from statistics import median
 
 from . import advice
+from .forecast_calendar import CALENDAR_FEATURE_NAMES, calendar_features
 from .history import PriceHistory
 from .models import Query
 
@@ -25,8 +26,8 @@ FEATURE_NAMES = [
     "trend_3d_known", "trend_7d_known", "percentile_of_last", "volatility_pct",
     "price_rel_min", "price_rel_max", "days_since_min", "price_rel_direction",
     "curve_ratio", "curve_closer_rel", "site_count", "site_coverage", "offer_count",
-    "second_gap_pct", "adults", "baggage_with", "baggage_without",
-    "new_year_period", "may_period",
+    "second_gap_pct", "third_gap_pct", "adults", "baggage_with", "baggage_without",
+    "new_year_period", "may_period", *CALENDAR_FEATURE_NAMES,
 ]
 
 
@@ -56,6 +57,12 @@ class Observation:
     purchase_price: int | None = None
     stats: dict | None = None
     curve: dict | None = None
+    third_price: int | None = None
+
+    @property
+    def departure_key(self) -> tuple[str, str, date]:
+        """Один вылет целиком остаётся в одной части временного разбиения."""
+        return self.origin, self.destination, self.depart
 
     @property
     def flight_key(self) -> tuple[str, str, str, str, int]:
@@ -250,7 +257,9 @@ def extract_features(
         *_curve_ratios(obs.curve or {}, days),
         obs.sites.count(",") + 1 if obs.sites else 0, stats.get("site_coverage"), obs.offers,
         100 * (obs.second_price - price) / price if obs.second_price and price else -1,
+        100 * (obs.third_price - price) / price if obs.third_price and price else -1,
         obs.adults, obs.baggage == "with", obs.baggage == "without",
         mmdd >= 1225 or mmdd <= 110, 428 <= mmdd <= 511,
+        *calendar_features(obs.obs_date, depart, obs.return_date),
     ]
     return [float(v) if v is not None else -1.0 for v in values]

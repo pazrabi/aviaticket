@@ -676,9 +676,10 @@ async def test_shadow_forecast_once_per_search_after_notifications(
         calls.append((db, query, stats["last_price"], forecast_dir, now, use_tp, len(sent), threading.get_ident()))
         if scenario == "error":
             raise ValueError("private details")
-        return 0.72
+        from avia.forecast import PriceForecast
+        return [PriceForecast(7, 0.72, {})]
 
-    monkeypatch.setattr("avia.forecast.predict_drop_prob", predict)
+    monkeypatch.setattr("avia.forecast.predict_prices", predict)
     sched = Scheduler(
         store, search_fn, notify_fn, history=history, clock=clock, today=today, forecast_settings=settings,
     )

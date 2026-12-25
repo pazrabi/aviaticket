@@ -20,6 +20,8 @@ from .offers import baggage_state
 
 # Если цена билета не изменилась и последняя запись свежее этого срока, новую строку не пишем
 SAME_PRICE_TTL = 600.0
+# Техническое имя SiteResult и подпись Offer в парсере Travelpayouts.
+CACHED_PRICE_SITES = ("aviasales_cache", "aviasales (кэш)")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS price_history (
@@ -39,7 +41,8 @@ CREATE TABLE IF NOT EXISTS price_history (
     airline           TEXT,
     flight_numbers    TEXT,
     depart_at         TEXT,
-    search_id         TEXT
+    search_id         TEXT,
+    forecast_eligible INTEGER
 );
 CREATE INDEX IF NOT EXISTS ix_price_offer ON price_history (offer_id, observed_at);
 CREATE INDEX IF NOT EXISTS ix_price_route ON price_history (origin, destination, depart, return_date);
@@ -75,6 +78,7 @@ CREATE TABLE IF NOT EXISTS forecast_searches (
     price        INTEGER NOT NULL,
     second_price INTEGER,
     offers       INTEGER NOT NULL,
+    third_price  INTEGER,
     PRIMARY KEY (origin, destination, depart, return_date, adults, day, search_id, currency, baggage)
 );
 CREATE INDEX IF NOT EXISTS ix_forecast_observed_at ON forecast_searches (observed_at);
@@ -90,12 +94,29 @@ CREATE TABLE IF NOT EXISTS bg_collect_slots (
     horizon         INTEGER NOT NULL,
     depart          TEXT NOT NULL,
     last_checked_at REAL,
+    adults          INTEGER NOT NULL DEFAULT 1,
+    return_date     TEXT,
     PRIMARY KEY (origin, destination, horizon)
+);
+CREATE TABLE IF NOT EXISTS bg_collect_daily (
+    day      TEXT PRIMARY KEY,
+    attempts INTEGER NOT NULL
 );
 """
 
 
 _ForecastSearches = dict[tuple, list[tuple[str, int, float]]]
+
+
+def matches_forecast_trip(depart: date, back: date | None, offer: Offer) -> bool:
+    """Записываем итог продавца за весь запрос, только если есть все нужные плечи."""
+    if offer.site in CACHED_PRICE_SITES or offer.price <= 0 or bool(back) != bool(offer.back):
+        return False
+    if offer.depart_at and offer.depart_at[:10] != depart.isoformat():
+        return False
+    if back and offer.back and offer.back.depart_at:
+        return offer.back.depart_at[:10] == back.isoformat()
+    return True
 
 
 def _save_forecast_searches(db: sqlite3.Connection, searches: _ForecastSearches) -> None:
@@ -106,21 +127,23 @@ def _save_forecast_searches(db: sqlite3.Connection, searches: _ForecastSearches)
             prices = sorted(price for _, price, _ in offers)
             # Сводка доступна только после поступления последнего оффера.
             observed_at = max(ts for _, _, ts in offers)
-            yield (*key, observed_at, sites, prices[0], prices[1] if len(prices) > 1 else None, len(prices))
+            yield (*key, observed_at, sites, prices[0], prices[1] if len(prices) > 1 else None,
+                   len(prices), prices[2] if len(prices) > 2 else None)
 
     # При backfill сырые строки могут быть неполными из-за SAME_PRICE_TTL.
     # Не заменяем ими более полную выдачу, записанную в annotate.
     db.executemany(
         """INSERT INTO forecast_searches
              (origin, destination, depart, return_date, adults, day, search_id, currency, baggage,
-              observed_at, sites, price, second_price, offers)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              observed_at, sites, price, second_price, offers, third_price)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT DO UPDATE SET
                observed_at = excluded.observed_at, sites = excluded.sites, price = excluded.price,
-               second_price = excluded.second_price, offers = excluded.offers
+               second_price = excluded.second_price, offers = excluded.offers, third_price = excluded.third_price
            WHERE excluded.offers >= offers AND
-               (observed_at, sites, price, second_price, offers) IS NOT
-               (excluded.observed_at, excluded.sites, excluded.price, excluded.second_price, excluded.offers)""",
+               (observed_at, sites, price, second_price, offers, third_price) IS NOT
+               (excluded.observed_at, excluded.sites, excluded.price, excluded.second_price, excluded.offers,
+                excluded.third_price)""",
         rows(),
     )
 
@@ -263,6 +286,8 @@ class PriceHistory:
 
     def _migrate(self, db: sqlite3.Connection) -> None:
         """Идемпотентно добавляет недостающие колонки и индексы к price_history."""
+        if "third_price" not in {col[1] for col in db.execute("PRAGMA table_info(forecast_searches)")}:
+            db.execute("ALTER TABLE forecast_searches ADD COLUMN third_price INTEGER")
         info = db.execute("PRAGMA table_info(price_history)").fetchall()
         existing_cols = {col[1] for col in info}
         expected_cols = [
@@ -272,6 +297,7 @@ class PriceHistory:
             ("flight_numbers", "TEXT"),
             ("depart_at", "TEXT"),
             ("search_id", "TEXT"),
+            ("forecast_eligible", "INTEGER"),
         ]
         for col_name, col_type in expected_cols:
             if col_name not in existing_cols:
@@ -292,6 +318,10 @@ class PriceHistory:
         existing_slot_cols = {col[1] for col in info_slots}
         if "last_checked_at" not in existing_slot_cols:
             db.execute("ALTER TABLE bg_collect_slots ADD COLUMN last_checked_at REAL")
+        if "adults" not in existing_slot_cols:
+            db.execute("ALTER TABLE bg_collect_slots ADD COLUMN adults INTEGER NOT NULL DEFAULT 1")
+        if "return_date" not in existing_slot_cols:
+            db.execute("ALTER TABLE bg_collect_slots ADD COLUMN return_date TEXT")
 
     def annotate(
         self,
@@ -328,6 +358,7 @@ class PriceHistory:
 
         # Отбираем самые дешёвые билеты по каждому сайту (SiteResult.site) для записи в историю
         to_record_ids: set[int] = set()
+        excluded_ids = {id(o) for r in res_list if r.partial or r.site in CACHED_PRICE_SITES for o in r.offers}
         by_site: dict[str, list[Offer]] = {}
         for r in res_list:
             if not r.ok or getattr(r, "cached", False) or getattr(r, "cached_age", None) is not None:
@@ -377,7 +408,8 @@ class PriceHistory:
 
                 # TTL может скрыть неизменившийся минимум одного из продавцов,
                 # даже когда у других продавцов появились новые предложения.
-                if o.site and o.site != "aviasales_cache" and o.price > 0 and o.currency:
+                eligible = id(o) not in excluded_ids and matches_forecast_trip(depart_date, ret_date, o)
+                if eligible and o.site and o.currency:
                     searches[(*search_key, o.currency, baggage or "")].append((o.site, o.price, now))
 
                 fresh_same = last is not None and int(last[0]) == o.price and now - float(last[1]) < SAME_PRICE_TTL
@@ -396,12 +428,12 @@ class PriceHistory:
                 db.execute(
                     "INSERT INTO price_history "
                     "(offer_id, site, origin, destination, depart, return_date, adults, price, currency, observed_at, "
-                    "days_to_departure, baggage, airline, flight_numbers, depart_at, search_id) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "days_to_departure, baggage, airline, flight_numbers, depart_at, search_id, forecast_eligible) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         o.offer_id, o.site, q.origin, q.destination, depart_date.isoformat(),
                         ret, q.adults, o.price, o.currency, now,
-                        days_to_dep, baggage, airline, flight_numbers, depart_at, search_id,
+                        days_to_dep, baggage, airline, flight_numbers, depart_at, search_id, int(eligible),
                     ),
                 )
             if db.total_changes and searches:
@@ -444,7 +476,7 @@ class PriceHistory:
                 end_ts = datetime.combine(d + timedelta(days=1), dt_time.min).timestamp()
                 rows = db.execute(
                     "SELECT origin, destination, depart, COALESCE(return_date, ''), adults, "
-                    "price, search_id, observed_at, site, currency, COALESCE(baggage, '') "
+                    "price, search_id, observed_at, site, currency, COALESCE(baggage, ''), forecast_eligible "
                     "FROM price_history "
                     "WHERE observed_at >= ? AND observed_at < ?",
                     (start_ts, end_ts),
@@ -454,7 +486,7 @@ class PriceHistory:
 
                 routes: dict[tuple, dict[str, list[int]]] = {}
                 searches: _ForecastSearches = defaultdict(list)
-                for origin, destination, depart, ret, adults, price, s_id, obs_at, site, currency, baggage in rows:
+                for origin, destination, depart, ret, adults, price, s_id, obs_at, site, currency, baggage, valid in rows:
                     route_key = (origin, destination, depart, ret, adults)
                     if route_key not in routes:
                         routes[route_key] = {}
@@ -462,7 +494,8 @@ class PriceHistory:
                     if sample_key not in routes[route_key]:
                         routes[route_key][sample_key] = []
                     routes[route_key][sample_key].append(int(price))
-                    if site and site != "aviasales_cache" and price > 0 and currency:
+                    # NULL у старых записей, где полнота маршрута не сохранялась.
+                    if valid != 0 and site and site not in CACHED_PRICE_SITES and price > 0 and currency:
                         key = (*route_key, day_str, sample_key, currency, baggage)
                         searches[key].append((site, price, obs_at))
 
@@ -1184,9 +1217,24 @@ class PriceHistory:
                 "VALUES (?, ?, ?, ?, ?) "
                 "ON CONFLICT(origin, destination, horizon) DO UPDATE SET "
                 "depart = excluded.depart, "
-                "last_checked_at = excluded.last_checked_at",
+                "last_checked_at = excluded.last_checked_at, adults = 1, return_date = NULL",
                 (origin.upper(), destination.upper(), int(horizon), depart.isoformat(), last_checked_at),
             )
+
+    @staticmethod
+    def _bg_attempts(db: sqlite3.Connection, day: date) -> int:
+        """При первом запуске после обновления учитываем уже проверенные сегодня пары."""
+        row = db.execute("SELECT attempts FROM bg_collect_daily WHERE day = ?", (day.isoformat(),)).fetchone()
+        if row:
+            return int(row[0])
+        return db.execute(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT origin, destination, depart FROM bg_collect_slots "
+            "WHERE date(last_checked_at, 'unixepoch', 'localtime') = ?)", (day.isoformat(),),
+        ).fetchone()[0]
+
+    def bg_attempts(self, day: date) -> int:
+        with self._connect() as db:
+            return self._bg_attempts(db, day)
 
     def mark_bg_slot_checked(
         self,
@@ -1194,18 +1242,44 @@ class PriceHistory:
         destination: str,
         depart: date | datetime | str,
         checked_at: float | None = None,
-    ) -> None:
-        """Отмечает время последней проверки слота (даже если билетов не найдено)."""
+        *,
+        adults: int = 1,
+        return_date: date | None = None,
+        day: date | None = None,
+        budget: int | None = None,
+        recheck_seconds: float = 0.0,
+    ) -> int | None:
+        """Закрепляем состав поездки и расходуем одну попытку до обращения к продавцам."""
         dep_d = _normalize_date(depart)
         if not dep_d:
-            return
+            return None
         now_ts = time.time() if checked_at is None else float(checked_at)
+        used = None
         with self._connect() as db:
-            db.execute(
-                "UPDATE bg_collect_slots SET last_checked_at = ? "
+            if day is not None and budget is not None:
+                db.execute("BEGIN IMMEDIATE")
+                used = self._bg_attempts(db, day)
+                if used >= budget:
+                    return None
+                # Пока выбирали кандидата, его уже мог забрать другой экземпляр бота.
+                if db.execute(
+                    "SELECT 1 FROM bg_collect_slots WHERE origin = ? AND destination = ? AND depart = ? "
+                    "AND last_checked_at > ? LIMIT 1",
+                    (origin.upper(), destination.upper(), dep_d.isoformat(), now_ts - recheck_seconds),
+                ).fetchone():
+                    return None
+            updated = db.execute(
+                "UPDATE bg_collect_slots SET last_checked_at = ?, adults = ?, return_date = ? "
                 "WHERE origin = ? AND destination = ? AND depart = ?",
-                (now_ts, origin.upper(), destination.upper(), dep_d.isoformat()),
+                (now_ts, adults, return_date.isoformat() if return_date else None,
+                 origin.upper(), destination.upper(), dep_d.isoformat()),
             )
+            if not updated.rowcount:
+                return None
+            if used is not None:
+                used += 1
+                db.execute("INSERT OR REPLACE INTO bg_collect_daily VALUES (?, ?)", (day.isoformat(), used))
+        return used
 
     def get_bg_routes(
         self,
@@ -1282,16 +1356,9 @@ class PriceHistory:
                 cur_date = target_slots.get(key)
                 if cur_date is None or cur_date < today_date:
                     cur_date = today_date + timedelta(days=h)
-                    target_slots[key] = cur_date
-                    try:
-                        self.set_bg_slot(orig, dest, h, cur_date)
-                    except Exception:
-                        pass
-                elif key not in db_slots:
-                    try:
-                        self.set_bg_slot(orig, dest, h, cur_date)
-                    except Exception:
-                        pass
+                if db_slots.get(key) != cur_date:
+                    self.set_bg_slot(orig, dest, h, cur_date)
+                target_slots[key] = cur_date
                 pair = (orig, dest, cur_date)
                 if pair not in seen_pairs:
                     seen_pairs.add(pair)
@@ -1310,6 +1377,7 @@ class PriceHistory:
         horizons_days: list[int] | None = None,
         slots: dict[tuple[str, str, int], date] | None = None,
         last_checked: dict[tuple[str, str, date], float] | None = None,
+        mixed_trips: bool = False,
     ) -> list[Query]:
         """Кандидаты для фонового сбора по фиксированным слотам (маршрут, горизонт)."""
         if limit <= 0:
@@ -1335,79 +1403,72 @@ class PriceHistory:
         if not active_pairs:
             return []
 
-        # 4. Проверяем историю: когда пара проверялась в последний раз (в одну сторону)
+        # Разные группы и даты возврата должны иметь независимые часы повтора.
         with self._connect() as db:
             rows = db.execute(
-                "SELECT origin, destination, depart, MAX(observed_at) "
-                "FROM price_history "
-                "WHERE depart >= ? AND (return_date IS NULL OR return_date = '') "
-                "GROUP BY origin, destination, depart",
+                "SELECT origin, destination, depart, adults, return_date, MAX(observed_at) "
+                "FROM price_history WHERE depart >= ? AND currency = 'RUB' "
+                "GROUP BY origin, destination, depart, adults, return_date",
                 (today_date.isoformat(),),
             ).fetchall()
+            slots_checked = db.execute(
+                "SELECT origin, destination, depart, adults, return_date, last_checked_at "
+                "FROM bg_collect_slots WHERE depart >= ? AND last_checked_at IS NOT NULL "
+                "ORDER BY last_checked_at", (today_date.isoformat(),),
+            ).fetchall()
 
-        last_seen_map: dict[tuple[str, str, date], float] = {}
-        for o, d, dep, obs in rows:
-            dep_d = _normalize_date(dep)
-            if dep_d and obs is not None:
-                last_seen_map[(o.upper(), d.upper(), dep_d)] = max(
-                    last_seen_map.get((o.upper(), d.upper(), dep_d), 0.0),
-                    float(obs),
-                )
+        last_seen = {Query(o.upper(), d.upper(), dep): ts for (o, d, dep), ts in (last_checked or {}).items()
+                     if ts is not None}
+        for origin, destination, dep, adults, ret, ts in rows:
+            q = Query(origin.upper(), destination.upper(), date.fromisoformat(dep),
+                      adults=adults, return_date=_normalize_date(ret))
+            last_seen[q] = max(last_seen.get(q, 0), ts)
+        fixed = {}
+        for origin, destination, dep, adults, ret, ts in slots_checked:
+            q = Query(origin.upper(), destination.upper(), date.fromisoformat(dep),
+                      adults=adults, return_date=_normalize_date(ret))
+            fixed[q.origin, q.destination, q.depart] = q
+            last_seen[q] = max(last_seen.get(q, 0), ts)
 
-        # Учитываем проверки слотов без найденных рейсов (из таблицы слотов)
-        slot_checks = self.get_bg_slot_last_checks()
-        for key, ts in slot_checks.items():
-            last_seen_map[key] = max(last_seen_map.get(key, 0.0), float(ts))
-
-        # Учитываем проверки из локального кэша попыток (если передан)
-        if last_checked:
-            for (o, d, dep_d), ts in last_checked.items():
-                if ts is not None:
-                    k = (o.upper(), d.upper(), dep_d)
-                    last_seen_map[k] = max(last_seen_map.get(k, 0.0), float(ts))
-
-        # Приоритет задаёт исходный горизонт, даже когда до дальнего вылета осталось мало дней.
-        # При совпадении дат достаточно одного активного короткого слота.
         horizons = DEFAULT_BG_HORIZONS_DAYS if horizons_days is None else horizons_days
-        primary_horizons = [int(h) for h in horizons if int(h) <= 90]
-        candidates: list[dict] = []
-        for orig, dest, dep_date in active_pairs:
-            obs_at = last_seen_map.get((orig.upper(), dest.upper(), dep_date), 0.0)
-            if obs_at > 0.0 and (now_ts - obs_at) < float(recheck_seconds):
+        routes = sorted({(o, d) for o, d, _ in active_pairs})
+        rank = {route: i for i, route in enumerate(routes)}
+        candidates = []
+        for orig, dest, dep in active_pairs:
+            # При совпадении дат продолжаем начатую серию, с приоритетом ближнего слота.
+            horizon = min(h for h in horizons if target_slots.get((orig, dest, h)) == dep)
+            q = fixed.get((orig, dest, dep))
+            if q is None:
+                q = Query(orig, dest, dep)
+                if mixed_trips and horizon > 0:
+                    q = self._new_bg_query(q, horizon, rank[orig, dest])
+            checked = last_seen.get(q, 0.0)
+            if checked > 0 and now_ts - checked < recheck_seconds:
                 continue
-            candidates.append({
-                "origin": orig,
-                "destination": dest,
-                "depart": dep_date,
-                "low_priority": not any(
-                    target_slots.get((orig, dest, h)) == dep_date for h in primary_horizons
-                ),
-                "days_to_departure": (dep_date - today_date).days,
-                "last_observed_at": obs_at,
-            })
+            lead = (dep - today_date).days
+            # При загруженной очереди не оставляем дальние вылеты без наблюдений.
+            # На следующий день новый дальний слот встаёт в общую очередь. Повторный
+            # опрос получает тот же приоритет после шести часов просрочки.
+            overdue = now_ts - checked >= recheck_seconds + 6 * 3600 if checked else lead < horizon
+            low_priority = horizon > 90 and not (mixed_trips and overdue)
+            candidates.append(((low_priority, checked, lead, orig, dest), q))
 
-        # Дальние слоты получают только остаток общего бюджета после всех готовых основных.
-        candidates.sort(
-            key=lambda c: (
-                c["low_priority"],
-                c["last_observed_at"],           # наименьший ts (0.0 — никогда не проверяли)
-                c["days_to_departure"],          # меньше дней до вылета
-                c["origin"],
-                c["destination"],
-            )
+        candidates.sort(key=lambda item: item[0])
+        return [q for _, q in candidates[:limit]]
+
+    @staticmethod
+    def _new_bg_query(q: Query, horizon: int, rank: int) -> Query:
+        """У каждого вылета один состав поездки. При замене слота смещаем выбор на один."""
+        # Половина поисков по-прежнему в одну сторону для одного пассажира.
+        # Индекс маршрута распределяет типы внутри каждого горизонта.
+        profiles = (
+            (1, 0), (1, 7), (1, 0), (2, 0), (1, 0), (2, 7),
+            (1, 0), (3, 0), (1, 0), (1, 3), (1, 0), (3, 7),
         )
-
-        return [
-            Query(
-                origin=c["origin"],
-                destination=c["destination"],
-                depart=c["depart"],
-                adults=1,
-                currency="RUB",
-                return_date=None,
-            )
-            for c in candidates[:limit]
-        ]
+        cycle = q.depart.toordinal() // (horizon + 1)
+        adults, nights = profiles[(rank + horizon + cycle) % len(profiles)]
+        return Query(q.origin, q.destination, q.depart, adults=adults,
+                     return_date=q.depart + timedelta(days=nights) if nights else None)
 
     def collect_candidates(
         self,
