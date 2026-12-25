@@ -66,9 +66,9 @@ def test_wal_version_and_busy_timeout(state):
         assert db.execute("PRAGMA user_version").fetchone()[0] == statedb.SCHEMA_VERSION
     with statedb.connect(path) as db:
         assert db.execute("PRAGMA busy_timeout").fetchone()[0] == statedb.BUSY_TIMEOUT_MS
-    # сторы владельца открывают ту же базу с timeout=10: это и есть busy_timeout 10 000 мс
+    # UserStore на проде ждёт освобождения SQLite до 20 секунд.
     with UserStore(path)._connect() as db:
-        assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 10_000
+        assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 20_000
 
 
 def test_old_files_untouched(state):
