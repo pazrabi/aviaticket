@@ -108,3 +108,5 @@
 - В `backup_all` включена база `state/forecast/aviasales_observations.sqlite`.
 - Добавлен внешний heartbeat-мониторинг (`src/avia/heartbeat.py`, `HEALTHCHECK_URL`): пинг уходит только если `getUpdates` успешно отвечал недавно.
 - Обновлён `deploy/botctl.sh` (основной сервер по умолчанию — Москва `31.57.19.206`, исключены `._*`, `.DS_Store`, `.backups`, `.env*`) и `.gitignore`.
+- Добавлен независимый watchdog Болгария → Москва (`deploy/watchdog/avia-health-probe`, `deploy/watchdog/avia-watchdog.py`): проверяет SSH, `avia-bot`, пульс `scheduler_heartbeat`, диск, свежесть бэкапа, сокеты (`droidhub`, `chrome:bulgaria`, `chrome:nj`) и здоровье активных телефонов за 2 ч.
+- Исправлены 3 устаревших теста (`test_adaptive_orchestrator.py`, `test_city_travel.py`, `test_patience.py`), выровнен `pyproject.toml`, добавлен CI (`.github/workflows/tests.yml`), добавлено правило единого источника истины в `AGENTS.md`, а в `price_timeline.py` добавлено более жёсткое прореживание префиксов (> 1 МБ → до 6 точек) для снижения таймаутов на тяжёлых ответах Яндекса.

@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Read-only probe executed via forced SSH command by the Bulgaria watchdog."""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import shutil
+import sqlite3
+import stat
+import subprocess
+import time
+
+SOCKETS = {
+    "droidhub": "/run/avia-droidhub/hub.sock",
+    "chrome:bulgaria": "/run/avia-chrome-bulgaria/worker.sock",
+    "chrome:nj": "/run/avia-chrome-nj/worker.sock",
+}
+PHONE_WINDOW_SECONDS = 2 * 3600.0
+
+
+def _check_socket(path: str) -> bool:
+    try:
+        return stat.S_ISSOCK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def main() -> int:
+    now = time.time()
+    out: dict = {"ts": round(now, 1)}
+
+    try:
+        res = subprocess.run(
+            ["systemctl", "is-active", "avia-bot"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        out["active"] = res.stdout.strip() == "active"
+        out["state"] = res.stdout.strip() or "unknown"
+    except Exception as exc:
+        out["active"] = False
+        out["state"] = type(exc).__name__
+
+    try:
+        du = shutil.disk_usage("/")
+        out["disk_pct"] = round(du.used * 100.0 / du.total, 1)
+        out["disk_free_gb"] = round(du.free / (1024 ** 3), 1)
+    except Exception:
+        out["disk_pct"] = None
+
+    try:
+        conn = sqlite3.connect("file:/home/avia/avia-bot/state/history.sqlite?mode=ro", uri=True, timeout=3)
+        row = conn.execute("SELECT MAX(ts) FROM scheduler_heartbeat").fetchone()
+        conn.close()
+        out["heartbeat_age_s"] = round(now - float(row[0]), 1) if row and row[0] else None
+    except Exception:
+        out["heartbeat_age_s"] = None
+
+    try:
+        files = glob.glob("/home/avia/avia-bot/state/backups/users-*.sqlite.gz")
+        if files:
+            newest = max(os.path.getmtime(f) for f in files)
+            out["backup_age_h"] = round((now - newest) / 3600.0, 2)
+        else:
+            out["backup_age_h"] = None
+    except Exception:
+        out["backup_age_h"] = None
+
+    out["sockets"] = {name: _check_socket(path) for name, path in SOCKETS.items()}
+
+    # Статус активных телефонов и воркеров за последние 2 часа из metrics.sqlite (read-only)
+    active_phones: list[str] = []
+    try:
+        with open("/home/avia/avia-bot/state/phones.json", encoding="utf-8") as fh:
+            reg = json.load(fh)
+        if isinstance(reg, dict):
+            active_phones = sorted(
+                dev for dev, info in reg.items()
+                if isinstance(info, dict) and info.get("status") == "active"
+            )
+    except Exception:
+        pass
+    out["active_phones"] = active_phones
+
+    phone_stats: dict[str, dict[str, int]] = {}
+    try:
+        conn = sqlite3.connect("file:/home/avia/avia-bot/state/metrics.sqlite?mode=ro", uri=True, timeout=3)
+        rows = conn.execute(
+            "SELECT device, COUNT(*), SUM(CASE WHEN ok=1 THEN 1 ELSE 0 END), "
+            "SUM(CASE WHEN captcha=1 THEN 1 ELSE 0 END) "
+            "FROM site_runs WHERE ts >= ? AND device IS NOT NULL AND device != '' GROUP BY device",
+            (now - PHONE_WINDOW_SECONDS,),
+        ).fetchall()
+        conn.close()
+        for dev, total, ok_cnt, cap_cnt in rows:
+            phone_stats[str(dev)] = {
+                "runs": int(total or 0),
+                "ok": int(ok_cnt or 0),
+                "captcha": int(cap_cnt or 0),
+            }
+    except Exception:
+        pass
+    out["devices_2h"] = phone_stats
+
+    print(json.dumps(out))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

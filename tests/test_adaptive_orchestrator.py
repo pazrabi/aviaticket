@@ -122,9 +122,9 @@ def test_plan_live_assignment_does_not_steal_phone_for_healthy_server_site():
     assert assigned["kupibilet"][0] != assigned["tutu"][0]
 
 
-def test_mixed_order_pushes_awaiting_trial_last_for_live_users(tmp_path):
-    """После карантина узел с awaiting_trial идёт в конец для живых пользователей (priority=0),
-    но первым для фоновой проверки (priority=2).
+def test_mixed_order_defers_awaiting_trial_for_live_users(tmp_path):
+    """После карантина узел с awaiting_trial не отдаётся живым пользователям (priority=0),
+    пока есть здоровый узел, используется только как последний резерв и идёт первым для фона (priority=2).
     """
     settings = Settings(sites=[], storage_dir=tmp_path)
     tbl = SpeedTable(metrics_path=tmp_path / "metrics.sqlite", settings=settings)
@@ -139,8 +139,10 @@ def test_mixed_order_pushes_awaiting_trial_last_for_live_users(tmp_path):
     tbl._pairs[("city_travel", "chrome:moscow")] = PairStatus(in_quarantine=False, awaiting_trial=True)
 
     live_order = tbl.mixed_order("city_travel", [], ["chrome:moscow", "chrome:nj"], priority=0)
+    fallback_order = tbl.mixed_order("city_travel", [], ["chrome:moscow"], priority=0)
     bg_order = tbl.mixed_order("city_travel", [], ["chrome:moscow", "chrome:nj"], priority=2)
-    assert live_order == ["chrome:nj", "chrome:moscow"]
+    assert live_order == ["chrome:nj"]
+    assert fallback_order == ["chrome:moscow"]
     assert bg_order[0] == "chrome:moscow"
 
 

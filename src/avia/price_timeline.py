@@ -55,10 +55,14 @@ def _compute_timeline(
         accumulated = accumulated + grp_payloads
         prefixes.append((t_val, accumulated))
 
-    # Для тяжёлых многомегабайтных ответов (Яндекс 1000+ офферов) равномерно прореживаем до 12 точек,
-    # чтобы не делать 40 квадратичных переразборов и не упираться в таймаут 5 с; для лёгких — до 40.
+    # Для тяжёлых многомегабайтных ответов (Яндекс 1000+ офферов) равномерно прореживаем префиксы,
+    # чтобы не делать десятки квадратичных переразборов и не упираться в таймаут 5 с; для лёгких — до 40.
     total_bytes = sum(len(body) for _, _, body in valid_items)
-    if total_bytes > 250_000 and len(prefixes) > 12:
+    if total_bytes > 1_000_000 and len(prefixes) > 6:
+        last_idx = len(prefixes) - 1
+        indices = sorted({round(i * last_idx / 5) for i in range(6)})
+        prefixes = [prefixes[i] for i in indices]
+    elif total_bytes > 250_000 and len(prefixes) > 12:
         last_idx = len(prefixes) - 1
         indices = sorted({round(i * last_idx / 11) for i in range(12)})
         prefixes = [prefixes[i] for i in indices]
