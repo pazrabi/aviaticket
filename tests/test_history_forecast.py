@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -14,6 +14,7 @@ from avia.config import Settings
 from avia.criteria import SearchCriteria
 from avia.dialog import HistoryRequest
 from avia.history import PriceHistory
+from avia.history_forecast import forecast_line
 from avia.models import Offer, Query, SiteResult
 
 pytestmark = pytest.mark.asyncio
@@ -29,7 +30,7 @@ def bot(tmp_path):
     )
 
 
-def fill(bot, *, age=60, days=8, count=10, mixed=False, **kwargs):
+def fill(bot, *, age=0, days=8, count=10, mixed=False, **kwargs):
     q = Query("MOW", "LED", date.today() + timedelta(days=days), **kwargs)
     now = time.time() - age
     for i in range(count):
@@ -50,7 +51,8 @@ async def test_history_uses_matching_price_in_worker_thread(bot, monkeypatch, ph
     monkeypatch.setattr("avia.charts.render_price_chart", lambda *a, **kw: b"chart")
     ui_thread = threading.get_ident()
 
-    def predict(history, query, *, stats, forecast_dir, now, use_tp):
+    def predict(history, query, *, stats, forecast_dir, now, use_tp, shadow):
+        assert shadow is False
         assert threading.get_ident() != ui_thread
         assert history is bot.history and query == q
         assert stats["last_price"] == 10_009 and stats["samples"] == 10
@@ -67,17 +69,18 @@ async def test_history_uses_matching_price_in_worker_thread(bot, monkeypatch, ph
     else:
         bot.send_photo.assert_not_awaited()
         text = bot.send.await_args.args[1]
-    assert "Прогноз модели" in text and "5% или больше до вылета" in text
+    assert "Прогноз модели" in text and "5% или больше" in text and "за следующие 7 дней" in text
+    assert "до вылета" not in text
     assert expected in text and "последним замером" in text and "Совет" not in text
 
 
 @pytest.mark.parametrize("scenario", [
-    "off", "compacted", "stale", "mixed", "group", "dollars", "today", "subscription", "price_changed",
+    "off", "compacted", "stale", "mixed", "group", "dollars", "today", "tomorrow", "subscription", "price_changed",
 ])
 async def test_history_suppresses_forecast_for_unmatched_data(bot, monkeypatch, scenario):
     options = {
         "group": {"adults": 2}, "dollars": {"currency": "USD"}, "today": {"days": 0},
-        "stale": {"age": 86400}, "mixed": {"mixed": True},
+        "tomorrow": {"days": 1}, "stale": {"age": 86400}, "mixed": {"mixed": True},
     }
     q = fill(bot, **options.get(scenario, {}))
     req = HistoryRequest(q)
@@ -123,3 +126,22 @@ async def test_history_keeps_forecast_if_chart_caption_would_overflow(bot, monke
     bot.send_photo.assert_not_awaited()
     text = bot.send.await_args.args[1]
     assert len(text) > 1024 and "Прогноз модели" in text and "30%" in text
+
+
+async def test_history_clips_forecast_to_day_before_departure(bot, monkeypatch):
+    q = fill(bot, days=4)
+    monkeypatch.setattr("avia.forecast.predict_drop_prob", lambda *a, **kw: 0.3)
+    await Bot._handle_history_request(bot, 1, HistoryRequest(q))
+    text = bot.send.await_args.args[1]
+    assert "за следующие 3 дня" in text
+    assert f"по {q.depart - timedelta(days=1):%d.%m} включительно" in text
+
+
+async def test_history_rejects_last_check_across_midnight(bot, monkeypatch):
+    now = datetime.combine(date.today(), datetime.min.time()).timestamp() + 300
+    monkeypatch.setattr(time, "time", lambda: now)
+    q = fill(bot, age=600)
+    predictor = Mock(return_value=0.3)
+    monkeypatch.setattr("avia.forecast.predict_drop_prob", predictor)
+    assert forecast_line(bot.history, bot.s, q, (now - 600, 10_009), now) is None
+    predictor.assert_not_called()

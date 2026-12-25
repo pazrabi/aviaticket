@@ -636,3 +636,62 @@ async def test_scheduler_run_once_advice_error_does_not_break_notification(store
     assert "Совет:" not in text
     assert "не откладывать" not in text
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["ok", "silent", "off", "cached", "error", "few"])
+async def test_shadow_forecast_once_per_search_after_notifications(
+    store, history, clock, today, tmp_path, monkeypatch, caplog, scenario,
+):
+    import logging
+    import threading
+    from datetime import datetime
+
+    from avia.config import Settings
+
+    clock.current = datetime(2026, 12, 1, 10).timestamp()
+    q = Query("MOW", "LED", date(2026, 12, 11))
+    price = 10000 if scenario == "silent" else 12500
+    expected_notifications = 0 if scenario == "silent" else 2
+    for chat_id in (101, 102):
+        sub = store.create(chat_id=chat_id, query=q, baggage_mode="any", criteria=SearchCriteria(), now=clock())
+        store.record_price(sub.id, 10000, "RUB", "o_init", clock() - 3600)
+
+    _seed_history_searches(history, q, [(10000, "aviasales")] * (3 if scenario == "few" else 12), clock())
+    settings = Settings(
+        sites=[], storage_dir=tmp_path, forecast_enabled=scenario != "off", forecast_tp=True,
+    )
+    sent = []
+
+    async def search_fn(query):
+        return [SiteResult("aviasales", True, [Offer("aviasales", price)], cached=scenario == "cached")]
+
+    async def notify_fn(chat_id, text, markup):
+        sent.append(text)
+
+    # Исключения из модели обрабатываются внутри планировщика. Проверяем аргументы в основном потоке.
+    calls = []
+
+    def predict(db, query, *, stats, forecast_dir, now, use_tp, shadow):
+        assert shadow is True
+        calls.append((db, query, stats["last_price"], forecast_dir, now, use_tp, len(sent), threading.get_ident()))
+        if scenario == "error":
+            raise ValueError("private details")
+        return 0.72
+
+    monkeypatch.setattr("avia.forecast.predict_drop_prob", predict)
+    sched = Scheduler(
+        store, search_fn, notify_fn, history=history, clock=clock, today=today, forecast_settings=settings,
+    )
+    with caplog.at_level(logging.INFO):
+        assert await sched.run_once() == expected_notifications
+
+    assert len(sent) == expected_notifications
+    assert all("Прогноз" not in text and "72%" not in text for text in sent)
+    if scenario in ("ok", "silent", "error"):
+        assert len(calls) == 1
+        assert calls[0][:-1] == (history, q, price, settings.forecast_dir, clock(), True, expected_notifications)
+        assert calls[0][-1] != threading.get_ident()
+    else:
+        assert not calls
+    assert ("вероятность снижения 0.720" in caplog.text) == (scenario in ("ok", "silent"))
+    assert "private details" not in caplog.text and "MOW" not in caplog.text and str(price) not in caplog.text

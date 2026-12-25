@@ -11,9 +11,11 @@ from typing import Any, Callable
 from . import advice
 from .clouds.content import Change
 from .clouds.tracking import Notice, flight_filter, make_notice
+from .config import Settings
 from .filters import apply_criteria
 from .formatting import date_ru, money, site_label
 from .history import PriceHistory
+from .history_forecast import checked_probability
 from .models import Offer, Query, SiteResult
 from .offers import assign_ids, filter_by_baggage
 from .parsing import city_name
@@ -106,6 +108,7 @@ class Scheduler:
         prefilter: Any | None = None,
         notify_card: Callable[[Subscription, Notice], Any] | None = None,
         billing: Any | None = None,
+        forecast_settings: Settings | None = None,
     ) -> None:
         self.store = store
         self.search_fn = search_fn
@@ -114,6 +117,7 @@ class Scheduler:
         self.group_check = getattr(notify_fn, "observe", None)
         self.notify_card = notify_card
         self.history = history
+        self.forecast_settings = forecast_settings
         self.rules = rules if rules is not None else NotifyRules()
         self.clock = clock
         self.today = today
@@ -238,10 +242,13 @@ class Scheduler:
                     log.warning("Ошибка проверки пустых результатов группы %s: %s", group_key, e)
 
                 assign_ids(results, now=self.clock())
+                observed_at = None
                 if self.history is not None:
                     try:
-                        await asyncio.to_thread(self.history.annotate, query, results, self.clock())
+                        observed_at = self.clock()
+                        await asyncio.to_thread(self.history.annotate, query, results, observed_at)
                     except Exception:
+                        observed_at = None
                         log.exception("Ошибка истории цен для группы %s", group_key)
 
                 for sub in group_subs:
@@ -383,10 +390,33 @@ class Scheduler:
                                 )
                     except Exception:
                         log.exception("Ошибка обработки подписки %s", sub.id)
+                # Один прогноз на весь поиск после отправки уведомлений, включая тихие проверки.
+                if observed_at is not None and self.forecast_settings and self.forecast_settings.forecast_enabled:
+                    await asyncio.to_thread(self._shadow_forecast, query, results, observed_at)
             except Exception:
                 log.exception("Ошибка обработки группы %s", group_key)
 
         return notifications_sent
+
+    def _shadow_forecast(self, query: Query, results: list[SiteResult], observed_at: float) -> None:
+        """Измеряем вероятность по маршруту независимо от фильтров отдельных подписок."""
+        if self.history is None or self.forecast_settings is None:
+            return
+        try:
+            price = min((
+                offer.price for result in results
+                if result.ok and not result.cached and result.cached_age is None and not result.partial
+                for offer in result.offers if offer.currency == query.currency and offer.site != "aviasales_cache"
+            ), default=None)
+            if price is None:
+                return
+            prob = checked_probability(
+                self.history, self.forecast_settings, query, (observed_at, price), self.clock(), shadow=True,
+            )
+            if prob is not None:
+                log.info("Теневой прогноз по подпискам, вероятность снижения %.3f", prob)
+        except Exception as exc:  # noqa: BLE001 — сбои модели не должны влиять на подписки.
+            log.warning("Теневой прогноз недоступен (%s)", type(exc).__name__)
 
     async def _prefilter_skips(self, group_subs: list[Subscription], today_val: date) -> bool:
         """Кэш изменения не показывает: сбор пропущен, срок подписок перенесён, как после обычной проверки."""

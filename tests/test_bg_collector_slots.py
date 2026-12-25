@@ -25,7 +25,6 @@ def _make_settings(**kwargs) -> Settings:
         "bg_collect_recheck_hours": 24,
         "bg_collect_top_routes": 12,
         "bg_collect_seed_routes": ["MOW-LED", "MOW-AER"],
-        "bg_collect_horizons_days": [7, 14, 28, 56, 90],
     }
     defaults.update(kwargs)
     return Settings(**defaults)
@@ -227,6 +226,40 @@ def test_priority_by_check_age_and_days_to_departure(tmp_path):
     seen_q1 = [c for c in candidates if c.origin == "MOW" and c.destination == "LED" and c.depart == date(2026, 11, 8)]
     seen_q2 = [c for c in candidates if c.origin == "MOW" and c.destination == "AER" and c.depart == date(2026, 11, 8)]
     assert candidates.index(seen_q1[0]) < candidates.index(seen_q2[0])
+
+
+def test_default_horizons_preserve_priority_even_when_long_slots_age(tmp_path):
+    history = PriceHistory(tmp_path / "prices.sqlite")
+    today = date(2026, 11, 1)
+    now = 1_000_000.0
+    overdue = today + timedelta(days=80)
+    aged_long = today + timedelta(days=2)
+    history.set_bg_slot("MOW", "LED", 90, overdue, last_checked_at=now - 25 * 3600)
+    history.set_bg_slot("MOW", "LED", 120, overdue)  # даты совпали, основной слот приоритетнее
+    history.set_bg_slot("MOW", "LED", 190, aged_long)
+
+    queries = history.collect_slot_candidates(
+        limit=20, today=today, now=now, seed_routes=["MOW-LED"], top_routes=0,
+    )
+    assert len(queries) == 13  # 7 горизонтов в двух направлениях, один дубль
+    assert queries[9] == Query("MOW", "LED", overdue)
+    assert queries[10] == Query("MOW", "LED", aged_long)
+    assert [q.depart for q in queries[11:]] == [today + timedelta(days=h) for h in (120, 190)]
+
+
+@pytest.mark.asyncio
+async def test_long_slots_share_existing_budget(tmp_path):
+    history = PriceHistory(tmp_path / "prices.sqlite")
+    today = date(2026, 11, 1)
+    search = AsyncMock(return_value=[])
+    settings = _make_settings(
+        bg_collect_top_routes=0, bg_collect_seed_routes=["MOW-LED"],
+        bg_collect_horizons_days=[190, 120, 7], bg_collect_max_per_day=3,
+    )
+    collector = BackgroundCollector(history, search, lambda: True, settings, today=lambda: today)
+    assert [await collector.run_once() for _ in range(4)] == [True, True, True, False]
+    assert [(call.args[0].depart - today).days for call in search.await_args_list] == [7, 7, 120]
+    assert collector.done_today == 3
 
 
 @pytest.mark.asyncio

@@ -2,8 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date
-import time
+from datetime import date, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -43,7 +42,10 @@ def test_settings_bg_collect_defaults_and_env(monkeypatch):
     assert s_def.bg_collect_recheck_hours == 24
     assert s_def.bg_collect_top_routes == 12
     assert "MOW-LED" in s_def.bg_collect_seed_routes
-    assert s_def.bg_collect_horizons_days == [7, 14, 28, 56, 90]
+    assert s_def.bg_collect_horizons_days == [7, 14, 28, 56, 90, 120, 190]
+    monkeypatch.setattr("dotenv.load_dotenv", lambda _: None)
+    monkeypatch.delenv("BG_COLLECT_HORIZONS_DAYS", raising=False)
+    assert load_settings().bg_collect_horizons_days == s_def.bg_collect_horizons_days
 
     # 2. Через load_settings с заданными переменными окружения
     monkeypatch.setenv("BG_COLLECT", "1")
@@ -67,8 +69,10 @@ def test_settings_bg_collect_defaults_and_env(monkeypatch):
 
     # Проверка пустого BG_COLLECT_SEED_ROUTES
     monkeypatch.setenv("BG_COLLECT_SEED_ROUTES", "")
+    monkeypatch.setenv("BG_COLLECT_HORIZONS_DAYS", "")
     s_empty = load_settings()
     assert s_empty.bg_collect_seed_routes == []
+    assert s_empty.bg_collect_horizons_days == []
 
 
 @pytest.mark.asyncio
@@ -231,6 +235,32 @@ async def test_run_once_with_real_price_history_saves_offers_without_initial_id(
         assert rows[0][0] == raw_offer.offer_id
         assert rows[0][1] == 4500
         assert rows[0][2] == fixed_now
+
+
+@pytest.mark.asyncio
+async def test_observation_uses_search_completion_time(tmp_path):
+    """Поиск начался до полуночи, но текущая цена стала доступна на следующий день."""
+    history = PriceHistory(tmp_path / "prices.sqlite")
+    started = datetime(2026, 12, 1, 23, 59, 55).timestamp()
+    now = started
+    offer = Offer("site", 5000)
+
+    async def search_fn(query):
+        nonlocal now
+        now += 20
+        return [SiteResult("site", True, [offer])]
+
+    collector = BackgroundCollector(
+        history, search_fn, lambda: True,
+        _make_settings(bg_collect_top_routes=0, bg_collect_seed_routes=["MOW-LED"], bg_collect_horizons_days=[190]),
+        clock=lambda: now, today=lambda: datetime.fromtimestamp(now).date(),
+    )
+    assert await collector.run_once()
+    assert list(history.get_bg_slot_last_checks().values()) == [started]
+    assert history.get_forecast_searches(until=started) == []
+    row, = history.get_forecast_searches(until=now)
+    assert offer.fetched_at == row["observed_at"] == now
+    assert row["day"] == "2026-12-02"
 
 
 @pytest.mark.asyncio

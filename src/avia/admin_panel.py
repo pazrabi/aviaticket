@@ -853,8 +853,14 @@ def format_forecast_block(fc: dict[str, Any] | None) -> list[str]:
     verdict = fc.get("verdict", "—")
 
     lines.append(f"• Обучение: {escape(str(trained_str))}")
+    if fc.get("horizon_days"):
+        lines.append(
+            f"• Снижение на 5% или больше за {escape(str(fc['horizon_days']))} дней, не позднее кануна вылета"
+        )
     lines.append(f"• Строк: обучение {train_rows:,} · проверка {test_rows:,}".replace(",", " "))
-    lines.append(f"• Маршрутов: {routes_cnt} · Вылетевших рейсов с ответами: {departed_flights}")
+    lines.append(f"• Маршрутов: {routes_cnt} · Вылетевших рейсов в истории: {departed_flights}")
+    if fc.get("cv_folds") is not None:
+        lines.append(f"• Периодов проверки по времени — {escape(str(fc['cv_folds']))}")
 
     v_raw = str(verdict)
     if v_raw in ("лучше правил", "модель лучше"):
@@ -895,6 +901,10 @@ def format_forecast_block(fc: dict[str, Any] | None) -> list[str]:
             lines.append(
                 f"• Модель: точность {acc}% · точность/полнота {prec}%/{rec}% · упущенная выгода {miss:.1f}%"
             )
+            if m.get("brier") is not None and m.get("log_loss") is not None:
+                lines.append(f"• Brier {m['brier']:.3f} · Log loss {m['log_loss']:.3f}")
+            if fc.get("threshold") is not None:
+                lines.append(f"• Порог для решения «ждать» — {fc['threshold']:.1%}")
         if b1 and b2:
             acc1 = round(b1.get("accuracy", 0.0) * 100)
             miss1 = b1.get("missed_opportunity_pct", 0.0)
@@ -904,6 +914,20 @@ def format_forecast_block(fc: dict[str, Any] | None) -> list[str]:
                 f"• Базовые: «всегда брать» {acc1}% (упущ. {miss1:.1f}%), правила {acc2}% (упущ. {miss2:.1f}%)"
             )
 
+    if fc.get("shadow_only"):
+        lines.append("• Обычная модель работает только в теневом режиме")
+    eligible = fc.get("eligible")
+    if eligible:
+        lines.append(
+            f"• При условиях показа — {eligible['test_rows']} примеров по {eligible['test_flights']} вылетам"
+        )
+        scores = eligible.get("metrics")
+        if scores:
+            lines.append(
+                f"• Потери с учётом риска переплаты — модель {scores['model']['risk_pct']:.1f}%, "
+                f"правила {scores['baseline_rules']['risk_pct']:.1f}%, "
+                f"покупка сразу {scores['baseline_always_buy']['risk_pct']:.1f}%"
+            )
     return lines
 
 

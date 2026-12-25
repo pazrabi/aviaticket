@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date, timedelta
+from datetime import date
 import logging
 import time
 from typing import Any, Callable
@@ -168,10 +168,12 @@ class BackgroundCollector:
             log.exception("ошибка фонового поиска")
             return False
 
+        # Наблюдение доступно с окончания поиска. До этого момента могли прийти и данные API.
+        observed_at = self._clock()
         try:
             if results:
-                assign_ids(results, now=now)
-            await asyncio.to_thread(self.history.annotate, q, results, now)
+                assign_ids(results, now=observed_at)
+            await asyncio.to_thread(self.history.annotate, q, results, observed_at)
         except asyncio.CancelledError:
             raise
         except Exception:

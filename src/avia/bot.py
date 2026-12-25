@@ -651,7 +651,7 @@ class Bot:
                 if best_site:
                     lines.extend(["", best_site])
                 prediction = None
-                if (len(observations) >= 10 and req.subscription_id is None and self.history
+                if (len(observations) >= forecast.MIN_RECENT_SEARCHES and req.subscription_id is None and self.history
                         and self.s.forecast_enabled):
                     from .history_forecast import forecast_line
 
@@ -2812,7 +2812,8 @@ class Bot:
             return (now - self._last_forecast_train) >= retrain_seconds
 
         report_path = self.s.forecast_dir / "report.json"
-        if not report_path.exists():
+        report = forecast.load_report(self.s.forecast_dir)
+        if not report or report.get("version") != forecast.MODEL_VERSION:
             return True
         try:
             mtime = report_path.stat().st_mtime
@@ -2849,6 +2850,7 @@ class Bot:
                 self._scheduler_notify,
                 history=self.history,
                 trial_sites=trial_sites,
+                forecast_settings=self.s,
                 prefilter=getattr(self, "sub_prefilter", None),
                 notify_card=self.cloud.notify if self.s.cloud_cards else None,
                 billing=self.billing,

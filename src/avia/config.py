@@ -17,6 +17,9 @@ log = logging.getLogger("avia.config")
 SPEED_PAIR_WINDOW_DEFAULT = 30
 SPEED_PAIR_WINDOW_MIN = 5
 
+# Дальнюю дату начинаем отслеживать заранее, чтобы к 180 дням до вылета уже накопить замеры.
+DEFAULT_BG_HORIZONS_DAYS = (7, 14, 28, 56, 90, 120, 190)
+
 
 SUB_NOTIFY_MIN_PCT_MAX = 50.0  # SUB_NOTIFY_MIN_PCT: процент падения от опоры, 0–50
 
@@ -227,7 +230,7 @@ class Settings:
         default_factory=lambda: ["MOW-LED", "MOW-AER", "MOW-KUF", "MOW-OVB", "MOW-SVX", "MOW-KZN"]
     )
     bg_collect_horizons_days: list[int] = field(
-        default_factory=lambda: [7, 14, 28, 56, 90]
+        default_factory=lambda: list(DEFAULT_BG_HORIZONS_DAYS)
     )
     backup_dir: Path | None = None
     backup_keep: int = 14
@@ -383,7 +386,7 @@ def load_settings(path: Path | None = None) -> Settings:
     if env_horizons is not None:
         bg_horizons = [int(x.strip()) for x in env_horizons.split(",") if x.strip()]
     else:
-        bg_horizons = [7, 14, 28, 56, 90]
+        bg_horizons = list(DEFAULT_BG_HORIZONS_DAYS)
 
     speed_routing_env = os.getenv("SPEED_ROUTING", "1").strip().lower()
     speed_routing = speed_routing_env not in ("0", "false", "False", "no", "off")

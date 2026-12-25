@@ -81,17 +81,52 @@ class ObservationArchive:
             return read_features(db, q, as_of)
 
 
-def read_features(db: sqlite3.Connection, q: Query, as_of: datetime) -> dict[str, int | float] | None:
+def read_features(
+    db: sqlite3.Connection, q: Query, as_of: datetime, *, valid_at: float | None = None,
+) -> dict[str, int | float] | None:
     """На момент прогноза должны быть известны и цена, и сам факт наблюдения."""
     if as_of.utcoffset() is None:
         raise ValueError("Момент прогноза должен содержать часовой пояс")
     t = as_of.timestamp()
+    valid = t if valid_at is None else max(t, valid_at)
     rows = db.execute("""
         SELECT price_rub, found_at FROM tp_observations
         WHERE origin=? AND destination=? AND depart=? AND back=?
           AND found_at>? AND found_at<=? AND received_at<=? AND valid_until>?
         ORDER BY found_at DESC, price_rub ASC
-    """, (*_key(q), t - tp_recent.FEATURE_AGE.total_seconds(), t, t, t)).fetchall()
+    """, (*_key(q), valid - tp_recent.FEATURE_AGE.total_seconds(), t, t, valid)).fetchall()
+    return _summarize(rows, t)
+
+
+def read_feature_batch(db: sqlite3.Connection, requests: list[tuple[Query, datetime]]) -> list[dict | None]:
+    """Те же ограничения по времени, что у read_features, за одно чтение архива."""
+    from bisect import bisect_right
+    from collections import defaultdict
+
+    if not requests:
+        return []
+    if any(at.utcoffset() is None for _, at in requests):
+        raise ValueError("Момент прогноза должен содержать часовой пояс")
+    age = tp_recent.FEATURE_AGE.total_seconds()
+    times = [at.timestamp() for _, at in requests]
+    series = defaultdict(list)
+    for *route, found, price, received, valid in db.execute("""
+        SELECT origin, destination, depart, back, found_at, price_rub, received_at, valid_until
+        FROM tp_observations WHERE found_at > ? AND found_at <= ?
+        ORDER BY found_at, price_rub DESC
+    """, (min(times) - age, max(times))):
+        series[tuple(route)].append((found, price, received, valid))
+    results = []
+    for (q, _), t in zip(requests, times):
+        items = series[_key(q)]
+        start = bisect_right(items, t - age, key=lambda x: x[0])
+        stop = bisect_right(items, t, lo=start, key=lambda x: x[0])
+        rows = [(p, found) for found, p, received, valid in reversed(items[start:stop]) if received <= t < valid]
+        results.append(_summarize(rows, t))
+    return results
+
+
+def _summarize(rows: list[tuple[int, float]], t: float) -> dict[str, int | float] | None:
     if not rows:
         return None
     return {"tp_last_rub": rows[0][0], "tp_min_rub": min(r[0] for r in rows),

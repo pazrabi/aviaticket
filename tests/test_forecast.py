@@ -1,45 +1,66 @@
 """Тесты модуля прогнозирования цен (src/avia/forecast.py)."""
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
 import json
-from pathlib import Path
 import sys
+from datetime import date, datetime, time, timedelta
+from unittest.mock import Mock
 
 import pytest
 
+from avia import cli, forecast
 from avia.advice import Advice, format_advice
-from avia import cli
-from avia import forecast
 from avia.history import PriceHistory
-from avia.models import Query
+from avia.models import Offer, Query, SiteResult
+
+TODAY = date(2026, 11, 4)
+BLOCKS = 9
+FLIGHTS_PER_BLOCK = 10
 
 
-def _insert_daily_row(
-    history: PriceHistory,
-    origin: str,
-    destination: str,
-    depart: str,
-    return_date: str,
-    adults: int,
-    day: str,
-    min_price: int,
-    p25: float | None = None,
-    median: float | None = None,
-    samples: int = 1,
-) -> None:
-    p25_val = float(p25 if p25 is not None else min_price)
-    med_val = float(median if median is not None else min_price)
+def _insert_searches(history, searches, *, sites="test_site", hours=(12,)):
     with history._connect() as db:
-        db.execute(
-            "INSERT INTO route_daily "
-            "(origin, destination, depart, return_date, adults, day, min_price, p25_price, median_price, samples) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(origin, destination, depart, return_date, adults, day) DO UPDATE SET "
-            "min_price = excluded.min_price, p25_price = excluded.p25_price, "
-            "median_price = excluded.median_price, samples = excluded.samples",
-            (origin, destination, depart, return_date, adults, day, min_price, p25_val, med_val, samples),
+        db.executemany(
+            """INSERT INTO forecast_searches
+                 (origin, destination, depart, return_date, adults, day, search_id, observed_at,
+                  currency, baggage, sites, price, second_price, offers)
+               VALUES ('MOW', ?, ?, '', 1, ?, ?, ?, 'RUB', '', ?, ?, NULL, 1)""",
+            [(dest, depart.isoformat(), day.isoformat(), f"{dest}-{depart}-{day}-{hour}",
+              datetime.combine(day, time(hour)).timestamp(), sites, price)
+             for dest, depart, day, price in searches for hour in hours],
         )
+
+
+def _populate(history, *, constant=False):
+    """В каждой партии два направления по пять дат вылета, по 10 известных исходов на вылет."""
+    previous, searches = [], []
+    for block in range(BLOCKS):
+        start = TODAY - timedelta(days=20 * (BLOCKS - block))
+        for dest in ("LED", "AER"):
+            for offset in range(5):
+                depart = start + timedelta(days=offset)
+                previous.append((dest, depart, depart - timedelta(days=13), 10000))
+                for lead in range(12, 0, -1):
+                    # Скидка за пять дней до вылета видна из всех окон с 6 по 12 день.
+                    price = 10000 if constant or lead > 5 else 5000
+                    searches.append((dest, depart, depart - timedelta(days=lead), price))
+    # Первая проверяемая точка — десятый поиск. Для другого продавца нет будущего покрытия.
+    _insert_searches(history, previous, sites="earlier_site", hours=range(9, 18))
+    _insert_searches(history, searches)
+
+
+def _predict_current(history, directory, *, shadow=False, days=8):
+    q = Query("MOW", "LED", TODAY + timedelta(days=days))
+    now = datetime.combine(TODAY, time(12)).timestamp()
+    for hour in range(9, 18):
+        ts = datetime.combine(TODAY - timedelta(days=1), time(hour)).timestamp()
+        previous = Offer("earlier_site", 10000, offer_id=f"previous-{hour}")
+        history.annotate(q, [SiteResult(previous.site, True, [previous])], now=ts, search_id=f"s-{hour}")
+    offer = Offer("test_site", 10000, offer_id="current")
+    history.annotate(q, [SiteResult(offer.site, True, [offer])], now=now)
+    return forecast.predict_drop_prob(
+        history, q, history.route_stats(q, now=now), forecast_dir=directory, now=now, shadow=shadow,
+    )
 
 
 def _insert_price_raw(
@@ -63,106 +84,55 @@ def _insert_price_raw(
 
 
 class TestForecastDatasetAndLabels:
-    def test_calculate_labels_and_departed_flights_filter(self, tmp_path):
-        """Проверка расчёта ответов: label=1 при падении >= 5%, только depart < today."""
+    def test_calculate_labels_for_observed_price_changes(self, tmp_path):
         hist = PriceHistory(tmp_path / "history.sqlite")
-        today = date(2026, 11, 4)
-
-        # Рейс 1: вылетел в прошлом (2026-10-10 < today), цена упала с 10000 до 9000 (10% >= 5%)
-        _insert_daily_row(hist, "MOW", "LED", "2026-10-10", "", 1, "2026-10-01", 10000)
-        _insert_daily_row(hist, "MOW", "LED", "2026-10-10", "", 1, "2026-10-03", 9000)
-        _insert_daily_row(hist, "MOW", "LED", "2026-10-10", "", 1, "2026-10-06", 12000)
-
-        # Рейс 2: вылетел в прошлом (2026-10-15 < today), цена упала только на 3% (10000 -> 9700)
-        _insert_daily_row(hist, "MOW", "AER", "2026-10-15", "", 1, "2026-10-01", 10000)
-        _insert_daily_row(hist, "MOW", "AER", "2026-10-15", "", 1, "2026-10-05", 9700)
-
-        # Рейс 3: будущий рейс (2026-12-01 >= today) — не должен попасть в обучение
-        _insert_daily_row(hist, "MOW", "SVX", "2026-12-01", "", 1, "2026-10-01", 10000)
-        _insert_daily_row(hist, "MOW", "SVX", "2026-12-01", "", 1, "2026-10-05", 5000)
-
-        obs_list = forecast.prepare_dataset(hist, today=today)
-
-        # Проверяем, что будущий рейс не попал в датасет
-        assert not any(obs.destination == "SVX" for obs in obs_list)
-
-        # Рейс 1:
-        r1_obs = [o for o in obs_list if o.destination == "LED"]
-        assert len(r1_obs) == 3
-        # Замер 1: min_price 10000, последующий min 9000 -> label=1
-        assert r1_obs[0].obs_date == date(2026, 10, 1)
-        assert r1_obs[0].label == 1
-        assert r1_obs[0].subsequent_min == 9000
-        # Замер 2: min_price 9000, последующий 12000 -> label=0
-        assert r1_obs[1].obs_date == date(2026, 10, 3)
-        assert r1_obs[1].label == 0
-        # Замер 3: последний замер перед вылетом -> label=0
-        assert r1_obs[2].obs_date == date(2026, 10, 6)
-        assert r1_obs[2].label == 0
-
-        # Рейс 2:
-        r2_obs = [o for o in obs_list if o.destination == "AER"]
-        assert len(r2_obs) == 2
-        # Замер 1: 10000 -> 9700 (3% < 5%) -> label=0
-        assert r2_obs[0].label == 0
-        assert r2_obs[1].label == 0
+        depart = date(2026, 10, 10)
+        _insert_searches(hist, [
+            ("LED", depart, date(2026, 10, 1), 10000),
+            ("LED", depart, date(2026, 10, 3), 9000),
+            ("LED", depart, date(2026, 10, 7), 12000),
+            ("LED", depart, date(2026, 10, 9), 12000),
+            ("AER", depart, date(2026, 10, 1), 10000),
+            ("AER", depart, date(2026, 10, 5), 9700),
+            ("AER", depart, date(2026, 10, 8), 9900),
+        ])
+        rows = forecast.prepare_dataset(hist, today=TODAY)
+        assert {(r.destination, r.obs_date.day): (r.label, r.subsequent_min) for r in rows} == {
+            ("LED", 1): (1, 9000), ("LED", 3): (0, 12000), ("AER", 1): (0, 9700),
+        }
 
     def test_prepare_dataset_rebuilds_unrolled_price_history_when_route_daily_not_empty(self, tmp_path):
-        """Если route_daily не пуст, prepare_dataset всё равно сворачивает неагрегированные дни из price_history."""
+        """Старые сводки без валюты и тарифа не заменяют реальные поиски."""
         hist = PriceHistory(tmp_path / "history.sqlite")
-        today = date(2026, 11, 4)
+        with hist._connect() as db:
+            db.executemany(
+                """INSERT INTO route_daily VALUES
+                   ('MOW', 'AER', '2026-10-10', '', 1, ?, 5000, 5000, 5000, 1)""",
+                [("2026-10-01",), ("2026-10-04",), ("2026-10-08",)],
+            )
+        for day, price in [(1, 7000), (4, 6000), (8, 6500)]:
+            ts = datetime(2026, 10, day, 10).timestamp()
+            _insert_price_raw(hist, "MOW", "LED", "2026-10-10", None, 1, price, ts, f"s{day}")
 
-        # 1. В route_daily уже есть строка по рейсу A (2026-10-01)
-        _insert_daily_row(hist, "MOW", "AER", "2026-10-01", "", 1, "2026-09-20", 5000)
-
-        # 2. В price_history накопились замеры по рейсу B (2026-10-10), которые ещё не сворачивались в route_daily
-        ts1 = datetime(2026, 9, 21, 10, 0).timestamp()
-        ts2 = datetime(2026, 9, 22, 10, 0).timestamp()
-        _insert_price_raw(hist, "MOW", "LED", "2026-10-10", None, 1, 7000, ts1, "s1")
-        _insert_price_raw(hist, "MOW", "LED", "2026-10-10", None, 1, 6000, ts2, "s2")
-
-        # 3. Вызываем prepare_dataset
-        obs = forecast.prepare_dataset(hist, today=today)
-        # Рейс B должен попасть в выборку, так как rebuild_all_route_daily() свернул его дни
-        destinations = {o.destination for o in obs}
-        assert "AER" in destinations
-        assert "LED" in destinations
+        [row] = forecast.prepare_dataset(hist, today=TODAY)
+        assert row.destination == "LED" and row.min_price == 7000 and row.label == 1
+        assert len(hist.get_forecast_searches()) == 3
 
     def test_no_future_leakage_in_features(self, tmp_path):
-        """Отсутствие утечки будущего: признаки замера зависят только от данных до замера."""
+        """Будущий замер меняет ответ, но не признаки уже сделанного прогноза."""
         hist = PriceHistory(tmp_path / "history.sqlite")
-        dep_str = "2026-10-20"
-        d_dep = date(2026, 10, 20)
-
-        # День 1 (2026-10-01)
-        ts1 = datetime(2026, 10, 1, 12, 0).timestamp()
-        _insert_price_raw(hist, "MOW", "LED", dep_str, None, 1, 5000, ts1, "s1")
-        _insert_daily_row(hist, "MOW", "LED", dep_str, "", 1, "2026-10-01", 5000)
-
-        obs1 = forecast.Observation(
-            origin="MOW",
-            destination="LED",
-            depart=d_dep,
-            return_date=None,
-            adults=1,
-            obs_date=date(2026, 10, 1),
-            min_price=5000,
-            p25_price=5000.0,
-            median_price=5000.0,
-            samples=1,
-        )
-
-        feat_before = forecast.extract_features(obs1, history=hist)
-
-        # Теперь добавляем будущие данные на день 2 (2026-10-05) с огромной ценой
-        ts2 = datetime(2026, 10, 5, 12, 0).timestamp()
-        _insert_price_raw(hist, "MOW", "LED", dep_str, None, 1, 50000, ts2, "s2")
-        _insert_daily_row(hist, "MOW", "LED", dep_str, "", 1, "2026-10-05", 50000)
-
-        feat_after = forecast.extract_features(obs1, history=hist)
-
-        # Признаки для замера obs1 (день 1) должны быть абсолютно идентичны!
-        assert feat_before == feat_after
+        depart = date(2026, 10, 10)
+        _insert_searches(hist, [
+            ("LED", depart, date(2026, 10, 1), 5000),
+            ("LED", depart, date(2026, 10, 4), 5500),
+            ("LED", depart, date(2026, 10, 8), 6000),
+        ])
+        before = forecast.prepare_dataset(hist, today=TODAY)[0]
+        _insert_searches(hist, [("LED", depart, date(2026, 10, 5), 1000)])
+        after = forecast.prepare_dataset(hist, today=TODAY)[0]
+        assert before.label == 0 and after.label == 1
+        assert before.observed_at == after.observed_at
+        assert forecast.extract_features(before) == forecast.extract_features(after)
 
     def test_extract_features_uses_stats_consistently(self):
         """Проверка согласованности признаков: extract_features использует stats для spread и samples."""
@@ -186,53 +156,40 @@ class TestForecastDatasetAndLabels:
             "trend_7d": "down",
         }
         feat = forecast.extract_features(obs, precomputed_stats=stats)
-        # FEATURE_NAMES:
-        # 7: price_rel_median -> 5000 / 10000 = 0.5
-        # 8: trend_3d -> 1.0
-        # 9: trend_7d -> -1.0
-        # 10: spread_p25_median -> 8000 / 10000 = 0.8
-        # 11: samples -> 45.0
-        assert feat[7] == 0.5
-        assert feat[8] == 1.0
-        assert feat[9] == -1.0
-        assert feat[10] == 0.8
-        assert feat[11] == 45.0
+        features = dict(zip(forecast.FEATURE_NAMES, feat, strict=True))
+        assert features["price_rel_median"] == 0.5
+        assert features["trend_3d"] == 1.0
+        assert features["trend_7d"] == -1.0
+        assert features["spread_p25_median"] == 0.8
+        assert features["samples"] == 45.0
 
 
 class TestForecastSplit:
     def test_split_no_flight_leakage_and_temporal_order(self, tmp_path):
-        """Разбивка без пересечения маршрутов+вылетов, в валидации более поздние вылеты."""
         hist = PriceHistory(tmp_path / "history.sqlite")
-        today = date(2026, 11, 4)
+        _populate(hist)
+        rows = forecast.prepare_dataset(hist, today=TODAY)
+        assert len(rows) == BLOCKS * FLIGHTS_PER_BLOCK * 10
 
-        # Создаём 24 различных рейса с вылетами от 2026-08-01 до 2026-10-24
-        for i in range(24):
-            dep_date = date(2026, 8, 1) + timedelta(days=i * 3)
-            dep_str = dep_date.isoformat()
-            dest = f"D{i:02d}"
-            # 3 замера на рейс
-            for d_offset in (10, 5, 2):
-                obs_d = dep_date - timedelta(days=d_offset)
-                _insert_daily_row(
-                    hist, "MOW", dest, dep_str, "", 1, obs_d.isoformat(), 5000 + i * 100
-                )
+        def check_split(earlier, later):
+            flights = {o.flight_key for o in earlier}
+            assert flights.isdisjoint(o.flight_key for o in later)
+            assert max(o.window_end for o in earlier) < min(o.obs_date for o in later)
+            assert {o.label for o in earlier} == {o.label for o in later} == {0, 1}
 
-        obs_list = forecast.prepare_dataset(hist, today=today)
-        assert len(obs_list) == 24 * 3
+        train, holdout = forecast._forward_split(rows)
+        check_split(train, holdout)
+        assert len({o.flight_key for o in train}) == (BLOCKS - 1) * FLIGHTS_PER_BLOCK
+        assert len({o.flight_key for o in holdout}) == FLIGHTS_PER_BLOCK
 
-        train_obs, val_obs = forecast.split_train_val(obs_list, train_ratio=0.75)
-
-        train_flights = {o.flight_key for o in train_obs}
-        val_flights = {o.flight_key for o in val_obs}
-
-        # 1. Ни один рейс не пересекается
-        assert train_flights.isdisjoint(val_flights)
-        assert len(train_flights) + len(val_flights) == 24
-
-        # 2. Вылеты в train строго не позже вылетов в val
-        max_train_depart = max(o.depart for o in train_obs)
-        min_val_depart = min(o.depart for o in val_obs)
-        assert max_train_depart <= min_val_depart
+        folds = forecast._folds(train)
+        assert len(folds) >= 2
+        previous_end = date.min
+        for earlier, later in folds:
+            check_split(earlier, later)
+            assert max(o.window_end for o in earlier) > previous_end
+            previous_end = max(o.window_end for o in earlier)
+            assert max(o.window_end for o in later) < min(o.obs_date for o in holdout)
 
 
 class TestForecastVerdictAndSmallData:
@@ -248,13 +205,14 @@ class TestForecastVerdictAndSmallData:
         assert not (f_dir / "model.pkl").exists()
         assert (f_dir / "report.json").exists()
 
-        # Мало строк (3 строки)
-        today = date(2026, 11, 4)
-        _insert_daily_row(hist, "MOW", "LED", "2026-10-10", "", 1, "2026-10-01", 10000)
-        _insert_daily_row(hist, "MOW", "LED", "2026-10-10", "", 1, "2026-10-03", 9000)
-        _insert_daily_row(hist, "MOW", "LED", "2026-10-10", "", 1, "2026-10-06", 12000)
-
-        rep_small = forecast.train_and_eval(hist, f_dir, today=today)
+        depart = date(2026, 10, 10)
+        _insert_searches(hist, [
+            ("LED", depart, date(2026, 10, 1), 10000),
+            ("LED", depart, date(2026, 10, 4), 9000),
+            ("LED", depart, date(2026, 10, 8), 12000),
+        ])
+        rep_small = forecast.train_and_eval(hist, f_dir, today=TODAY)
+        assert rep_small["samples_total"] == 1
         assert rep_small["verdict"].startswith("рано")
         assert "нужно ещё" in rep_small["verdict"]
         assert rep_small["train_rows"] < forecast.MIN_TRAIN_ROWS
@@ -264,23 +222,16 @@ class TestForecastVerdictAndSmallData:
         """Если строк достаточно, но уникальных маршрутов+вылетов меньше 20 -> вердикт о маршрутах, а не 0 ответов."""
         hist = PriceHistory(tmp_path / "history.sqlite")
         f_dir = tmp_path / "forecast"
-        today = date(2026, 11, 4)
-
-        # Создаём только 10 рейсов, но с большим числом замеров (70 замеров на рейс = 700 замеров)
-        for i in range(10):
-            dep_date = date(2026, 8, 1) + timedelta(days=i * 3)
-            dep_str = dep_date.isoformat()
-            dest = f"R{i:02d}"
-            for d_offset in range(70, 0, -1):
-                obs_d = dep_date - timedelta(days=d_offset)
-                _insert_daily_row(
-                    hist, "MOW", dest, dep_str, "", 1, obs_d.isoformat(), 5000 + i * 10
-                )
-
-        rep = forecast.train_and_eval(hist, f_dir, today=today)
+        # Девяти вылетов хватает на 612 ответов, но не на независимую проверку.
+        _insert_searches(hist, [
+            ("LED", depart, depart - timedelta(days=lead), 10000 if lead > 5 else 5000)
+            for depart in (TODAY - timedelta(days=i) for i in range(1, 10))
+            for lead in range(70, 0, -1)
+        ])
+        rep = forecast.train_and_eval(hist, f_dir, today=TODAY)
         assert rep["train_rows"] >= forecast.MIN_TRAIN_ROWS
-        assert rep["test_rows"] >= forecast.MIN_TEST_ROWS
-        assert rep["train_routes"] < forecast.MIN_TRAIN_ROUTES
+        assert rep["test_rows"] == 0
+        assert rep["train_routes"] == 9 < forecast.MIN_TRAIN_ROUTES
         assert "0 ответов" not in rep["verdict"]
         assert "маршрутов+вылетов" in rep["verdict"]
         assert f"нужно ещё {forecast.MIN_TRAIN_ROUTES - rep['train_routes']} маршрутов+вылетов" in rep["verdict"]
@@ -289,35 +240,17 @@ class TestForecastVerdictAndSmallData:
         """Без scikit-learn модуль не падает и возвращает статус «sklearn не установлен» при достаточном объёме данных."""
         hist = PriceHistory(tmp_path / "history.sqlite")
         f_dir = tmp_path / "forecast"
-        today = date(2026, 11, 4)
-
-        # Создаём достаточную выборку (30 рейсов по 25 замеров = 750 строк)
-        for i in range(30):
-            dep_date = date(2026, 8, 1) + timedelta(days=i * 3)
-            dep_str = dep_date.isoformat()
-            dest = f"NOSK{i:02d}"
-            for d_left in range(25, 0, -1):
-                obs_d = dep_date - timedelta(days=d_left)
-                _insert_daily_row(
-                    hist, "MOW", dest, dep_str, "", 1, obs_d.isoformat(), 10000
-                )
+        _populate(hist)
 
         # Симулируем отсутствие sklearn
         monkeypatch.setitem(sys.modules, "sklearn", None)
         monkeypatch.setitem(sys.modules, "sklearn.ensemble", None)
 
-        rep = forecast.train_and_eval(hist, f_dir, today=today)
+        rep = forecast.train_and_eval(hist, f_dir, today=TODAY)
         assert rep["verdict"] == "sklearn не установлен"
         assert rep["train_rows"] >= forecast.MIN_TRAIN_ROWS
         assert rep["metrics"] is None
-
-        # Прогноз также возвращает None без падений
-        prob = forecast.predict_drop_prob(
-            hist,
-            Query(origin="MOW", destination="NOSK01", depart=date(2026, 11, 20)),
-            forecast_dir=f_dir,
-        )
-        assert prob is None
+        assert _predict_current(hist, f_dir) is None
 
     def test_predict_drop_prob_depart_today_or_past(self, tmp_path):
         """Рейсы с вылетом сегодня или в прошлом возвращают None (не прогнозируются)."""
@@ -344,31 +277,19 @@ class TestForecastTrainingAndEvaluation:
         pytest.importorskip("sklearn")
         hist = PriceHistory(tmp_path / "history.sqlite")
         f_dir = tmp_path / "forecast"
-        today = date(2026, 11, 4)
-
-        # Генерируем синтетическую историю: 30 рейсов, по 25 замеров каждый (750 строк)
-        # Сигнал: если days_to_departure <= 8, цена гарантированно падает на 40% (label=1).
-        # Если days_to_departure > 8, цена стабильна или растёт (label=0).
-        for i in range(30):
-            dep_date = date(2026, 8, 1) + timedelta(days=i * 3)
-            dep_str = dep_date.isoformat()
-            dest = f"CIT{i:02d}"
-
-            # Замеры от 25 дней до 1 дня до вылета
-            for d_left in range(25, 0, -1):
-                obs_d = dep_date - timedelta(days=d_left)
-                # До 8 дней цена 10000, после 8 дней падает до 5000
-                price = 10000 if d_left > 8 else 5000
-                _insert_daily_row(
-                    hist, "MOW", dest, dep_str, "", 1, obs_d.isoformat(), price, median=10000
-                )
-
-        rep = forecast.train_and_eval(hist, f_dir, today=today)
+        _populate(hist)
+        rep = forecast.train_and_eval(hist, f_dir, today=TODAY)
 
         # Выборка достаточна: >= 500 train, >= 20 routes, >= 100 test
         assert rep["train_rows"] >= forecast.MIN_TRAIN_ROWS
         assert rep["train_routes"] >= forecast.MIN_TRAIN_ROUTES
         assert rep["test_rows"] >= forecast.MIN_TEST_ROWS
+        assert rep["eligible"]["test_rows"] > 0
+        assert rep["train_last_outcome"] < rep["test_from"]
+        assert rep["cv_folds"] >= 2
+        assert all(f["train_last_outcome"] < f["validation_from"] for f in rep["folds"])
+        assert set(rep["validation"]) == {"logistic", "boosting"}
+        assert 0 < rep["threshold"] <= 1
 
         # Модель должна легко уловить чёткий порог days_to_departure
         assert rep["verdict"] in ("лучше правил", "модель лучше")
@@ -377,89 +298,84 @@ class TestForecastTrainingAndEvaluation:
 
         m = rep["metrics"]["model"]
         b1 = rep["metrics"]["baseline_always_buy"]
+        assert m == rep["metrics"][rep["algorithm"]]
         assert m["accuracy"] > b1["accuracy"]
 
-        # Проверяем predict_drop_prob: модель загружается и выдаёт вероятность
-        q = Query(origin="MOW", destination="CIT01", depart=date(2026, 11, 10))
-        stats = {"last_price": 10000, "median": 10000, "samples": 20, "p25": 9000}
-        now = datetime.combine(today, datetime.min.time()).timestamp()
-        prob = forecast.predict_drop_prob(hist, q, stats, forecast_dir=f_dir, now=now)
+        assert m["risk_pct"] < b1["risk_pct"]
+        assert m["risk_pct"] < rep["metrics"]["baseline_rules"]["risk_pct"]
+        assert 0 <= m["brier"] < 0.25
+        assert m["roc_auc"] > 0.9 and m["average_precision"] > 0.9
+        assert m["log_loss"] >= 0
+
+        prob = _predict_current(hist, f_dir)
         assert prob is not None
         assert 0.0 <= prob <= 1.0
 
         # Проверяем формат совета людям: появляется строка с вероятностью
         adv = Advice(verdict="buy", text="Тест", confidence="высокая", model_prob=prob)
         lines = format_advice(adv)
-        pct = int(round(prob * 100))
+        pct = round(prob * 100)
         assert f"Модель: вероятность, что подешевеет, {pct}%" in lines
+
+    def test_weekly_forecast_for_departure_in_six_months(self, tmp_path):
+        pytest.importorskip("sklearn")
+        hist = PriceHistory(tmp_path / "history.sqlite")
+        directory = tmp_path / "forecast"
+        previous, searches = [], []
+        for block in range(BLOCKS):
+            for i in range(FLIGHTS_PER_BLOCK):
+                start = TODAY - timedelta(days=25 * (BLOCKS - block) + i)
+                depart = start + timedelta(days=185)
+                previous.append(("LED", depart, start - timedelta(days=1), 5000))
+                for day in range(16):
+                    searches.append(("LED", depart, start + timedelta(days=day), 10000 if day < 7 else 5000))
+        _insert_searches(hist, previous, sites="earlier_site", hours=range(9, 18))
+        _insert_searches(hist, searches)
+        report = forecast.train_and_eval(hist, directory, today=TODAY)
+        assert report["horizon_days"] == 7
+        assert report["eligible"]["bands"] == ["151-210"]
+        assert report["train_last_depart"] > report["test_from"] > report["train_last_outcome"]
+        assert _predict_current(hist, directory, days=180) is not None
+        assert _predict_current(hist, directory, days=90) is None
+
+    def test_rejected_candidate_is_only_used_in_shadow_mode(self, tmp_path, monkeypatch):
+        pytest.importorskip("sklearn")
+        hist = PriceHistory(tmp_path / "history.sqlite")
+        directory = tmp_path / "forecast"
+        _populate(hist)
+        monkeypatch.setattr(forecast, "is_model_better", lambda *_: False)
+        report = forecast.train_and_eval(hist, directory, today=TODAY)
+        assert report["shadow_only"] and not (directory / "model.pkl").exists()
+        assert _predict_current(hist, directory) is None
+        assert _predict_current(hist, directory, shadow=True) is not None
+        report["run_id"] = "different-model"
+        forecast._save_report(report, directory)
+        assert _predict_current(hist, directory, shadow=True) is None
 
     def test_model_not_better_on_constant_data(self, tmp_path):
         """Когда сигнал отсутствует (цена никогда не падает), модель не обыгрывает «всегда брать»."""
         pytest.importorskip("sklearn")
         hist = PriceHistory(tmp_path / "history.sqlite")
         f_dir = tmp_path / "forecast"
-        today = date(2026, 11, 4)
-
-        # 30 рейсов по 25 замеров: цена везде строго постоянна (10000), label всегда 0
-        for i in range(30):
-            dep_date = date(2026, 8, 1) + timedelta(days=i * 3)
-            dep_str = dep_date.isoformat()
-            dest = f"CON{i:02d}"
-            for d_left in range(25, 0, -1):
-                obs_d = dep_date - timedelta(days=d_left)
-                _insert_daily_row(hist, "MOW", dest, dep_str, "", 1, obs_d.isoformat(), 10000)
-
-        rep = forecast.train_and_eval(hist, f_dir, today=today)
-
-        # Базовая стратегия 1 имеет 100% точность, модель не может быть строго лучше
+        _populate(hist, constant=True)
+        rep = forecast.train_and_eval(hist, f_dir, today=TODAY)
+        assert rep["train_rows"] >= forecast.MIN_TRAIN_ROWS
         assert rep["verdict"] in ("не лучше правил", "модель не лучше правил")
         assert not (f_dir / "model.pkl").exists()
-
-        # predict_drop_prob возвращает None
-        q = Query(origin="MOW", destination="CON01", depart=date(2026, 11, 10))
-        stats = {"last_price": 10000, "median": 10000, "samples": 20}
-        now = datetime.combine(today, datetime.min.time()).timestamp()
-        prob = forecast.predict_drop_prob(hist, q, stats, forecast_dir=f_dir, now=now)
-        assert prob is None
+        assert _predict_current(hist, f_dir) is None
 
     def test_report_routes_count_and_no_duplicate_db_queries(self, tmp_path, monkeypatch):
-        """Проверка ключа routes_count (уникальные origin, destination) и отсутствия повторных запросов stats."""
+        """Все срезы берём из одного пакета поисков, без вызова route_stats на каждую строку."""
         pytest.importorskip("sklearn")
         hist = PriceHistory(tmp_path / "history.sqlite")
-        f_dir = tmp_path / "forecast"
-        today = date(2026, 11, 4)
-
-        # 32 рейса по 2 направлениям (MOW-LED и MOW-AER), по 25 замеров каждый = 800 строк
-        for i in range(32):
-            dep_date = date(2026, 8, 1) + timedelta(days=i * 3)
-            dep_str = dep_date.isoformat()
-            dest = "LED" if i % 2 == 0 else "AER"
-            for d_left in range(25, 0, -1):
-                obs_d = dep_date - timedelta(days=d_left)
-                price = 10000 if d_left > 8 else 5000
-                _insert_daily_row(
-                    hist, "MOW", dest, dep_str, "", 1, obs_d.isoformat(), price, median=10000
-                )
-
-        call_count = 0
-        real_route_stats = hist.route_stats
-
-        def spied_route_stats(*args, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            return real_route_stats(*args, **kwargs)
-
-        monkeypatch.setattr(hist, "route_stats", spied_route_stats)
-
-        rep = forecast.train_and_eval(hist, f_dir, today=today)
-        # Число рейсов (train_routes + test_routes) = 32, но число маршрутов (origin, destination) = 2!
+        _populate(hist)
+        route_stats = Mock(wraps=hist.route_stats)
+        monkeypatch.setattr(hist, "route_stats", route_stats)
+        rep = forecast.train_and_eval(hist, tmp_path / "forecast", today=TODAY)
+        assert rep["metrics"] is not None
         assert rep["routes_count"] == 2
-        assert rep["train_routes"] + rep["test_routes"] == 32
-
-        # Количество вызовов route_stats должно быть ровно по 1 на замер (train_rows + val_rows),
-        # а не дублироваться для val_rows в advice.build_advice
-        total_obs = rep["train_rows"] + rep["test_rows"]
-        assert call_count == total_obs
+        assert rep["train_routes"] + rep["test_routes"] == BLOCKS * FLIGHTS_PER_BLOCK
+        route_stats.assert_not_called()
 
     def test_rebuild_all_route_daily_localtime(self, tmp_path):
         """rebuild_all_route_daily использует локальное время для группировки по суткам."""
@@ -510,6 +426,9 @@ class TestForecastBotIntegration:
         report_file = f_dir / "report.json"
         report_file.write_text("{}", encoding="utf-8")
 
+        # После смены цели старый отчёт не должен задержать обучение.
+        assert bot._should_run_forecast_training() is True
+        report_file.write_text(json.dumps({"version": forecast.MODEL_VERSION}), encoding="utf-8")
         # Отчёт свежий (< 7 дней) -> не запускаем
         assert bot._should_run_forecast_training() is False
 

@@ -34,7 +34,7 @@ def test_format_forecast_block_early():
     assert "<b>Прогноз:</b>" in text
     assert "04.11 12:30" in text
     assert "Строк: обучение 15 · проверка 3" in text
-    assert "Вылетевших рейсов с ответами: 5" in text
+    assert "Вылетевших рейсов в истории: 5" in text
     assert "Вердикт: рано: нужно ещё 485 ответов" in text
 
 
@@ -72,7 +72,7 @@ def test_format_forecast_block_with_metrics_and_escaping():
     text = "\n".join(lines)
     assert "<b>Прогноз:</b>" in text
     assert "Строк: обучение 600 · проверка 150" in text
-    assert "Маршрутов: 25 · Вылетевших рейсов с ответами: 30" in text
+    assert "Маршрутов: 25 · Вылетевших рейсов в истории: 30" in text
     assert "точность 88%" in text
     assert "упущенная выгода 2.4%" in text
     assert "«всегда брать» 65%" in text
@@ -139,5 +139,24 @@ def test_build_forecast_section_uninitialized_fallback():
     assert "🔮 <b>Прогноз</b>" in txt
     assert "• Обучение: —" in txt
     assert "• Строк: обучение 0 · проверка 0" in txt
-    assert "Вылетевших рейсов с ответами: 3" in txt
+    assert "Вылетевших рейсов в истории: 3" in txt
     assert "• Вердикт: рано: нужно ещё 500 ответов" in txt
+
+
+def test_forecast_validation_and_probability_metrics():
+    report = {
+        "horizon_days": 7, "cv_folds": 3, "threshold": 0.65,
+        "eligible": {
+            "test_rows": 145, "test_flights": 44,
+            "metrics": {"model": {"risk_pct": 5.2}, "baseline_rules": {"risk_pct": 6.5},
+                        "baseline_always_buy": {"risk_pct": 6.8}},
+        },
+        "metrics": {"model": {"brier": 0.189, "log_loss": 0.4511}},
+    }
+    text = admin_panel.build_forecast(report)
+    assert "за 7 дней" in text and "не позднее кануна вылета" in text
+    assert "Периодов проверки по времени — 3" in text
+    assert "Brier 0.189 · Log loss 0.451" in text
+    assert "Порог для решения «ждать» — 65.0%" in text
+    assert "145 примеров по 44 вылетам" in text
+    assert "модель 5.2%, правила 6.5%, покупка сразу 6.8%" in text
