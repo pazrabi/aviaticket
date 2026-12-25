@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 from playwright.async_api import Error as BrowserError
 from playwright.async_api import TimeoutError as BrowserTimeout
 
-from .collector import Snapshot, fetch_snapshot, is_blocked
+from .collector import Snapshot, UpstreamUnreachableError, fetch_snapshot, is_blocked
 from .config import ChromeWorker, SiteConfig, load_sites
 from .models import Query
 from .sites import build_url
@@ -29,6 +29,8 @@ _JOB_ERRORS = {
     "browser_timeout": "Истекло время ожидания страницы Chromium",
     "browser_error": "Ошибка Chromium при загрузке страницы",
     "snapshot_rejected": "Сборщик отклонил полученную страницу",
+    "upstream_unreachable": "API сайта недоступен с сервера сбора",
+    "page_unexpected": "Страница сборщика не загрузилась в ожидаемом формате",
     "reply_too_large": "Ответ сборщика превысил допустимый размер",
 }
 
@@ -101,11 +103,17 @@ def _decode_request(line: bytes, sites: list[SiteConfig], allowed: set[str]) -> 
     return site, _desktop_url(site, q, extra)
 
 
+def job_timeout(site: SiteConfig) -> int:
+    """Адаптивный таймаут серверного Chromium под settle_ms конкретного сайта."""
+    settle_sec = int(max(0, getattr(site, "settle_ms", 0) or 0) / 1000)
+    return max(JOB_TIMEOUT, settle_sec + 18)
+
+
 async def _collect(site: SiteConfig, url: str) -> Snapshot:
     # Не сохраняем браузерные профили и не повторяем запросы страницы.
     snap = await asyncio.wait_for(
         fetch_snapshot(url, replace(site, replay_post=None), headless=True, desktop=True),
-        timeout=JOB_TIMEOUT,
+        timeout=job_timeout(site),
     )
     return checked_snapshot(site, url, snap)
 
@@ -161,7 +169,7 @@ def _decode_reply(line: bytes, url: str) -> Snapshot:
                     blocked=is_blocked(data["text"]), desktop=True)
 
 
-async def _remote(target: str, request: bytes, url: str) -> Snapshot:
+async def _remote(target: str, request: bytes, url: str, timeout: int = JOB_TIMEOUT) -> Snapshot:
     # Сначала ждём готовности. Если SSH не подключился, можно отдать задачу другому узлу.
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -181,7 +189,7 @@ async def _remote(target: str, request: bytes, url: str) -> Snapshot:
         proc.stdin.write(request)
         await proc.stdin.drain()
         proc.stdin.close()
-        line = await asyncio.wait_for(proc.stdout.readline(), JOB_TIMEOUT + 5)
+        line = await asyncio.wait_for(proc.stdout.readline(), timeout + 5)
         if await asyncio.wait_for(proc.wait(), 3) != 0:
             raise WorkerError("Сборщик завершился с ошибкой")
         return _decode_reply(line, url)
@@ -195,7 +203,7 @@ async def _remote(target: str, request: bytes, url: str) -> Snapshot:
             await proc.communicate()
 
 
-async def _via_socket(path: str, request: bytes, url: str) -> Snapshot:
+async def _via_socket(path: str, request: bytes, url: str, timeout: int = JOB_TIMEOUT) -> Snapshot:
     """По одному соединению на задание. Повтор на другом узле безопасен только до записи."""
     writer = None
     try:
@@ -212,7 +220,7 @@ async def _via_socket(path: str, request: bytes, url: str) -> Snapshot:
         writer.write(request)
         await asyncio.wait_for(writer.drain(), 3)
         # Сборщик читает одну строку и возвращает одну строку с завершающим LF.
-        line = await asyncio.wait_for(reader.readline(), JOB_TIMEOUT + 5)
+        line = await asyncio.wait_for(reader.readline(), timeout + 5)
         if not line.endswith(b"\n"):
             raise WorkerError("Сборщик не закончил ответ")
         return _decode_reply(line, url)
@@ -231,13 +239,26 @@ async def collect(worker: ChromeWorker, site: SiteConfig, q: Query, extra: dict[
         if worker.target == "local":
             return await _collect(site, url)
         request = _request(site, q, extra)
+        timeout = job_timeout(site)
         if worker.socket_path:
+            if timeout != JOB_TIMEOUT:
+                return await _via_socket(worker.socket_path, request, url, timeout=timeout)
             return await _via_socket(worker.socket_path, request, url)
+        if timeout != JOB_TIMEOUT:
+            return await _remote(worker.target, request, url, timeout=timeout)
         return await _remote(worker.target, request, url)
     except (Unavailable, WorkerError):
         raise
     except asyncio.TimeoutError as exc:
         raise WorkerError("Истекло время ожидания сборщика") from exc
+    except BrowserTimeout as exc:
+        raise WorkerError(_JOB_ERRORS["browser_timeout"]) from exc
+    except BrowserError as exc:
+        raise WorkerError(_JOB_ERRORS["browser_error"]) from exc
+    except UpstreamUnreachableError as exc:
+        raise WorkerError(_JOB_ERRORS["upstream_unreachable"]) from exc
+    except ValueError as exc:
+        raise WorkerError(_JOB_ERRORS["page_unexpected"]) from exc
     except Exception as exc:
         raise WorkerError("Сбой серверного браузера") from exc
 
@@ -258,6 +279,10 @@ def _job_reply(site: SiteConfig, url: str) -> bytes:
         return _encode({"error": "browser_error"})
     except WorkerError:
         return _encode({"error": "snapshot_rejected"})
+    except UpstreamUnreachableError:
+        return _encode({"error": "upstream_unreachable"})
+    except ValueError:
+        return _encode({"error": "page_unexpected"})
 
 
 def main() -> None:

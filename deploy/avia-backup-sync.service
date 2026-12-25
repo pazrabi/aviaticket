@@ -1,0 +1,13 @@
+[Unit]
+Description=Выгрузка резервных копий avia-bot на второй сервер
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=avia
+Group=avia
+EnvironmentFile=-/etc/default/avia-backup-sync
+ExecStart=/home/avia/avia-bot/scripts/sync_backups_remote.sh
+Nice=10
+IOSchedulingClass=idle

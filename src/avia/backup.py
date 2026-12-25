@@ -55,17 +55,21 @@ def backup_all(
     created: list[Path] = []
 
     # Находим все *.sqlite файлы в корне каталога state_path (игнорируя backups и profiles)
-    sqlite_files = [
-        f for f in sorted(state_path.iterdir())
+    targets: list[tuple[Path, str]] = [
+        (f, f.stem)
+        for f in sorted(state_path.iterdir())
         if f.is_file() and f.suffix == ".sqlite" and not f.name.startswith(".")
     ]
     if db_single_enabled():
         # DB_SINGLE=1: живая база одна (вместе с WAL — через backup API); четыре старых файла после переноса
         # не меняются, их копии уже есть в бэкапах до включения флага
-        sqlite_files = [f for f in sqlite_files if f.name == SINGLE_DB_NAME]
+        targets = [(f, name) for f, name in targets if f.name == SINGLE_DB_NAME]
+    else:
+        obs_db = state_path / "forecast" / "aviasales_observations.sqlite"
+        if obs_db.is_file():
+            targets.append((obs_db, "forecast_observations"))
 
-    for src_file in sqlite_files:
-        base_name = src_file.stem
+    for src_file, base_name in targets:
         # 1. Создание временной копии через sqlite3 Connection.backup()
         tmp_fd, tmp_file_name = tempfile.mkstemp(suffix=".sqlite")
         os.close(tmp_fd)

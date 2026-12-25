@@ -19,7 +19,9 @@ import httpx
 
 from . import admin_panel, advice, analytics, charts, forecast
 from .backup import backup_all, list_backups
+from .backup_send import BackupSender
 from .bg_collector import BackgroundCollector
+from .heartbeat import HeartbeatPinger
 from .card_early import (
     CompactView,
     EarlyCard,
@@ -401,6 +403,38 @@ class Bot:
             self.fresh_cache = None
         self._backup_in_progress: bool = False
         self._last_manual_backup_at: float = 0.0
+        self._last_poll_ok_at: float = self.started_at
+        backup_chat_id = getattr(settings, "backup_send_chat_id", None)
+        if backup_chat_id is None and settings.tg_allowed_ids:
+            backup_chat_id = min(settings.tg_allowed_ids)
+        backup_dir = settings.backup_dir or (settings.storage_dir / "backups")
+        self.backup_sender = BackupSender(
+            storage_dir=settings.storage_dir,
+            backup_dir=backup_dir,
+            chat_id=backup_chat_id,
+            call_api=self.call,
+            create_backup=self.backup_now,
+            public_key=getattr(settings, "backup_public_key", ""),
+            allow_plain=getattr(settings, "backup_send_allow_plain", False),
+            interval_days=getattr(settings, "backup_send_interval_days", 3.5),
+            max_mb=getattr(settings, "backup_send_max_mb", 45),
+            dbs=getattr(settings, "backup_send_dbs", ""),
+            enabled=getattr(settings, "backup_send_enabled", True),
+            notify_admins=self._notify_admins,
+        )
+        if self.backup_sender.enabled:
+            log.info("backup_send enabled mode=%s interval_days=%s", self.backup_sender.mode, self.backup_sender.interval_days)
+        else:
+            log.info("backup_send disabled: %s", self.backup_sender.disable_reason)
+        self.heartbeat = HeartbeatPinger(
+            url=getattr(settings, "healthcheck_url", ""),
+            http_client=self.http,
+            interval_seconds=getattr(settings, "healthcheck_interval_seconds", 300.0),
+            max_poll_lag_seconds=getattr(settings, "healthcheck_max_poll_lag_seconds", 300.0),
+            last_poll_ok=lambda: self._last_poll_ok_at,
+        )
+        if self.heartbeat.enabled:
+            log.info("heartbeat enabled interval_s=%s", int(self.heartbeat.interval_seconds))
         self._last_parser_watch: float = 0.0
         self._last_samples_check: float = 0.0
         self._last_soft_allow: float = 0.0
@@ -1631,6 +1665,10 @@ class Bot:
             if msg.get("from", {}).get("id") in self.s.tg_allowed_ids:
                 await self._phone_command(chat_id, text)
             return
+        if cmd == "/backupnow":
+            if msg.get("from", {}).get("id") in self.s.tg_allowed_ids:
+                await self._backupnow_command(chat_id)
+            return
         if text.startswith(("/stats", "/block", "/unblock")):
             if msg.get("from", {}).get("id") in self.s.tg_allowed_ids:
                 await self._admin_command(chat_id, text)
@@ -2486,6 +2524,20 @@ class Bot:
         self.last_backup_at = self._find_last_backup_time()
         return files
 
+    async def _backupnow_command(self, chat_id: int) -> None:
+        """Создаёт свежую копию и отправляет её в Telegram вне расписания (/backupnow)."""
+        if not self.backup_sender.enabled:
+            await self.send(chat_id, f"Отправка бэкапов в Telegram выключена: {escape(self.backup_sender.disable_reason or '')}")
+            return
+        await self.send(chat_id, "Готовлю резервную копию и отправляю в Telegram…")
+        res = await self.backup_sender.deliver(record_state=False)
+        status = res.get("status")
+        if status == "ok":
+            extra = f"\nНе поместились: {', '.join(res['skipped'])}" if res.get("skipped") else ""
+            await self.send(chat_id, f"✅ Отправлено файлов: {len(res['sent'])}.{extra}")
+        else:
+            await self.send(chat_id, f"⚠️ Не удалось отправить бэкап: {escape(str(status))}")
+
     def _is_idle(self) -> bool:
         return not self.busy and self._active_searches == 0
 
@@ -2683,6 +2735,18 @@ class Bot:
                         await asyncio.to_thread(self.backup_now)
                     except Exception:
                         log.exception("ошибка ежедневного бэкапа")
+
+                if self.backup_sender.enabled:
+                    try:
+                        await self.backup_sender.run_if_due()
+                    except Exception:
+                        log.exception("ошибка отправки бэкапа в Telegram")
+
+                if self.heartbeat.enabled:
+                    try:
+                        await self.heartbeat.ping_if_due()
+                    except Exception:
+                        log.exception("ошибка heartbeat ping")
 
                 if self.s.forecast_enabled and self.history:
                     if self._should_run_forecast_training():
@@ -2902,6 +2966,7 @@ class Bot:
                 log.exception("getUpdates")
                 await asyncio.sleep(5)
                 continue
+            self._last_poll_ok_at = time.time()
             for u in updates:
                 offset = u["update_id"] + 1
                 if "message" in u:

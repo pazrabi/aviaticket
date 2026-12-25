@@ -3,7 +3,7 @@
 # Бот работает на сервере (служба avia-bot). На Маке бота НЕ запускать: два бота на один токен мешают друг другу.
 set -euo pipefail
 
-HOST="${AVIA_HOST:-root@193.41.86.92}"
+HOST="${AVIA_HOST:-root@31.57.19.206}"
 KEY="${AVIA_KEY:-$HOME/.ssh/aeza_pool}"
 DIR="/home/avia/avia-bot"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -26,8 +26,9 @@ case "${1:-}" in
     (cd "$ROOT" && .venv/bin/python -m pytest -q 2>&1 | tail -2)
     echo "Копирую код на сервер…"
     rsync -a --delete \
-      --exclude .venv --exclude state --exclude debug --exclude .env \
-      --exclude .git --exclude .pytest_cache --exclude __pycache__ \
+      --exclude .venv --exclude state --exclude debug --exclude '.env*' \
+      --exclude .backups --exclude .git --exclude .pytest_cache --exclude __pycache__ \
+      --exclude '.DS_Store' --exclude '._*' --exclude '*.egg-info' \
       -e "ssh ${SSH_OPTS[*]}" "$ROOT"/ "$HOST:$DIR/"
     remote "chown -R avia:avia $DIR && chmod 600 $DIR/.env && systemctl restart avia-bot && sleep 5 && systemctl is-active avia-bot && journalctl -u avia-bot -n 3 --no-pager"
     ;;

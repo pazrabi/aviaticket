@@ -24,7 +24,7 @@ sites:
     source: browser
     parser: aviasales
     enabled: true
-    phone: "redmi,realme"   # сначала redmi, чтобы realme оставался для tutu и Яндекса
+    phone: "auto"
     phone_patience_seconds: 10
     phone_capture_json: ["/search/v3.2/results"]
     phone_wait_seconds: 45
@@ -40,7 +40,7 @@ sites:
     source: browser
     parser: kupibilet
     enabled: true
-    phone: "redmi,realme"   # сначала redmi, чтобы realme оставался для tutu и Яндекса
+    phone: "auto"
     phone_patience_seconds: 15
     phone_wait_seconds: 30
     phone_capture_json: ["/frontend_search"]
@@ -56,7 +56,7 @@ sites:
     parser: tutu
     id_resolver: tutu
     enabled: true
-    phone: "realme,redmi"   # realme первым; redmi подхватывает, когда realme занят (замеры 2026-11-04)
+    phone: "auto"
     phone_patience_seconds: 5
     phone_wait_seconds: 25
     phone_capture_json: ["/avia/offers/v2"]
@@ -77,7 +77,7 @@ sites:
     parser: yandex_travel
     id_resolver: yandex
     enabled: true
-    phone: "realme,redmi"
+    phone: "auto"
     phone_patience_seconds: 5
     phone_wait_seconds: 30
     phone_full_wait_seconds: 45
@@ -94,7 +94,7 @@ sites:
     source: browser
     parser: ozon_travel
     enabled: true
-    phone: "redmi,realme"   # сначала redmi, чтобы realme оставался для tutu и Яндекса
+    phone: "auto"
     phone_patience_seconds: 10
     phone_wait_seconds: 30
     phone_capture_json: ["aviaSearchResult"]
@@ -103,14 +103,14 @@ sites:
     settle_ms: 30000
     scrolls: 1
 
-  # Т-Путешествия: новый агрегатор, в боевом режиме с 2026-11-07 по решению владельца.
+  # Т-Путешествия: новый агрегатор (шаг 14 PLAN_SPEED.md), в боевом режиме с 2026-11-07 по решению владельца.
   - name: ttravel
     airports: false   # Туту и Т-Путешествия ищут только по городу, отдельный аэропорт не поддерживают
     source: browser
     parser: ttravel
     enabled: true
     # 2026-11-09: хаб снова отдаёт startStreaming (проверено на redmi9t), сайт опять в боевом режиме
-    phone: "redmi9t,huawei2,galaxya12"
+    phone: "auto"
     phone_patience_seconds: 10
     phone_capture_json: ["startStreaming"]
     phone_wait_seconds: 30
@@ -126,7 +126,7 @@ sites:
     parser: city_travel
     enabled: true
     stage: live
-    phone: "galaxya12,huawei2"
+    phone: "auto"
     phone_patience_seconds: 10
     phone_wait_seconds: 25
     url_template: "https://city.travel/avia/search/{origin}/{destination}/E/{dd_mm_yyyy}/0/{adults}-0-0/0/0/0/00000000000000000000000000000000"
@@ -134,3 +134,25 @@ sites:
     settle_ms: 15000
     scrolls: 2
 
+  # Google Flights через SerpApi: только при наличии SERPAPI_KEY, по умолчанию только живые зарубежные поиски.
+  - name: google_flights
+    source: api
+    parser: google_flights
+    enabled: true
+    url_template: "https://www.google.com/travel/flights"
+    url_template_rt: "https://www.google.com/travel/flights"
+    note: "живые зарубежные цены через SerpApi без браузера и телефонов"
+
+  # Авиакасса: серверный сбор через Chromium (chrome:moscow), чистый JSON get-recommendations без капчи.
+  - name: aviakassa
+    source: browser
+    parser: aviakassa
+    enabled: true
+    stage: live
+    phone: ""
+    phone_wait_seconds: 55
+    phone_capture_json: ["get-recommendations"]
+    url_template: "https://www.aviakassa.com/avia/search?adt={adults}&chd=0&inf=0&class=e&is_direct_only=0&segments[0][0][from]={origin}&segments[0][0][to]={destination}&segments[0][0][date]={dd_mm_yyyy}&sort[by]=price&sort[direction]=asc&page[number]=1&page[limit]=100"
+    url_template_rt: "https://www.aviakassa.com/avia/search?adt={adults}&chd=0&inf=0&class=e&is_direct_only=0&segments[0][0][from]={origin}&segments[0][0][to]={destination}&segments[0][0][date]={dd_mm_yyyy}&segments[0][1][from]={destination}&segments[0][1][to]={origin}&segments[0][1][date]={dd_mm_yyyy_ret}&sort[by]=price&sort[direction]=asc&page[number]=1&page[limit]=100"
+    settle_ms: 52000
+    scrolls: 0

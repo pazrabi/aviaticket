@@ -101,3 +101,10 @@
 ### 2026-11-11
 - Перевод City Travel в боевой режим (`stage: live`) в `config/sites.yaml`. Результаты суточной проверки в trial: 240 успешных сборов из 241 (240/241), контрольный живой поиск вернул 10 предложений; содержимое каждого предложения отдельно не проверялось.
 - Консолидация планов: старые файлы `ROADMAP.md`, `PLAN_SPEED.md`, `HUB_TASKS.md` удалены по решению владельца. Создан единый журнал проекта `JOURNAL.md`. Устаревшие ссылки на удалённые файлы планов в комментариях рабочего кода и тестов очищены без изменения поведения.
+
+### 2026-12-25
+- Синхронизация боевого кода с московского сервера (`31.57.19.206`) в git: добавлены `aviakassa`, `google_flights` (SerpApi), самоадаптивный оркестратор флота (`release_4`), `docs/INFRASTRUCTURE.md` и сопутствующие тесты. Устаревшие копии `README.md`, `pyproject.toml` и старых тестов с сервера не перетирали `origin/main`.
+- Добавлена отправка резервных копий в Telegram (`backup_send.py`, `backup_crypto.py`, команда `/backupnow`) по схеме `roulette`: по умолчанию 2 раза в неделю (`BACKUP_SEND_INTERVAL_DAYS=3.5`), шифрование открытым ключом `AVBK1` (`PyNaCl SealedBox`) либо явный `BACKUP_SEND_ALLOW_PLAIN=1`, лимит 45 МБ на файл (крупный `history.sqlite.gz` выносится скриптом `scripts/sync_backups_remote.sh` и таймером `deploy/avia-backup-sync.timer` на второй сервер).
+- В `backup_all` включена база `state/forecast/aviasales_observations.sqlite`.
+- Добавлен внешний heartbeat-мониторинг (`src/avia/heartbeat.py`, `HEALTHCHECK_URL`): пинг уходит только если `getUpdates` успешно отвечал недавно.
+- Обновлён `deploy/botctl.sh` (основной сервер по умолчанию — Москва `31.57.19.206`, исключены `._*`, `.DS_Store`, `.backups`, `.env*`) и `.gitignore`.

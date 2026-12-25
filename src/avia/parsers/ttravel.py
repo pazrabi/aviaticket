@@ -457,4 +457,12 @@ def parse_ttravel(snapshot: Snapshot, query: Query) -> list[Offer]:
     return ParsedOffers(offers, total=total, skipped=total - len(offers))
 
 
+def results_pending(snapshot: Snapshot | None) -> bool:
+    """True, если страница Т-Путешествий ещё крутит спиннер и startStreaming не успел прийти."""
+    if not snapshot or snapshot.blocked or results_complete(snapshot):
+        return False
+    return "ищем лучшие предложения" in (snapshot.text or "").lower()
+
+
 parse_ttravel.results_complete = results_complete  # type: ignore[attr-defined]
+parse_ttravel.results_pending = results_pending  # type: ignore[attr-defined]

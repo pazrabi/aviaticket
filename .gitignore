@@ -1,7 +1,12 @@
 .env
+.env.*
+!.env.example
+.backups/
 state/
 debug/
 .venv/
 __pycache__/
 *.egg-info/
 .pytest_cache/
+.DS_Store
+._*

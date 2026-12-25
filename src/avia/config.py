@@ -19,7 +19,7 @@ SPEED_PAIR_WINDOW_MIN = 5
 
 # Дальнюю дату начинаем отслеживать заранее, чтобы к 180 дням до вылета уже накопить замеры.
 DEFAULT_BG_HORIZONS_DAYS = (7, 14, 28, 56, 90, 120, 190)
-# Профиль быстрого набора статистической массы для 1-oneway (Фаза 3 мастер-плана).
+# Профиль быстрого набора статистической массы для 1-oneway.
 HIGH_TURNOVER_BG_HORIZONS_DAYS = (7, 14, 28, 45)
 
 
@@ -184,6 +184,9 @@ class Settings:
     sites: list[SiteConfig]
     tp_token: str = ""            # Travelpayouts API token
     tp_marker: str = ""           # партнёрский marker для ссылок
+    serpapi_key: str = ""         # SerpApi key для Google Flights (source: api)
+    serpapi_intl_only: bool = True  # запрашивать Google Flights только на зарубежных маршрутах
+    serpapi_live_only: bool = True  # не расходовать лимит SerpApi на фон и подписки
     droidhub_url: str = ""        # адрес сервиса droidhub (HTTP API)
     droidhub_token: str = ""      # токен авторизации droidhub
     droidhub_devices: list[str] = field(default_factory=list)  # пул телефонов droidhub
@@ -220,8 +223,9 @@ class Settings:
     daily_search_limit: int = 40   # поисков в сутки на человека (0 = без лимита)
     search_budget_per_hour: int = 0  # поисков на весь бот за скользящий час, админы не в счёт (0 = выключено)
     new_users_per_day: int = 0     # новых людей в сутки при TG_OPEN=1, админы не в счёт (0 = выключено)
-    search_parallel_live: int = 6  # сайтов одного живого поиска одновременно
+    search_parallel_live: int = 12  # сайтов одного живого поиска одновременно
     search_parallel_bg: int = 2  # сайтов одного фонового/подписочного поиска одновременно
+    deep_reuse_complete: bool = True  # в углублённом поиске брать свежие полные (не partial) ответы из FreshCache
     max_parallel_searches: int = 2  # одновременных поисков во всём боте (телефоны одни на всех)
     bg_collect: bool = False       # фоновый сбор цен по популярным маршрутам
     bg_collect_interval_minutes: int = 11  # 1440 / 11 ≈ 130 запусков/сут, чтобы реально выбирать max_per_day=120
@@ -238,6 +242,16 @@ class Settings:
     backup_dir: Path | None = None
     backup_keep: int = 14
     backup_hour: int = 4
+    backup_send_enabled: bool = True
+    backup_send_chat_id: int | None = None
+    backup_public_key: str = ""
+    backup_send_allow_plain: bool = False
+    backup_send_interval_days: float = 3.5
+    backup_send_max_mb: int = 45
+    backup_send_dbs: str = ""
+    healthcheck_url: str = ""
+    healthcheck_interval_seconds: float = 300.0
+    healthcheck_max_poll_lag_seconds: float = 300.0
     forecast_enabled: bool = True
     forecast_tp: bool = False  # отдельные признаки Aviasales за 48 часов
     forecast_retrain_days: int = 7
@@ -626,6 +640,9 @@ def load_settings(path: Path | None = None) -> Settings:
         sites=sites,
         tp_token=os.getenv("TP_TOKEN", ""),
         tp_marker=os.getenv("TP_MARKER", ""),
+        serpapi_key=os.getenv("SERPAPI_KEY", "").strip(),
+        serpapi_intl_only=os.getenv("SERPAPI_INTL_ONLY", "1").strip().lower() not in ("0", "false", "no", "off"),
+        serpapi_live_only=os.getenv("SERPAPI_LIVE_ONLY", "1").strip().lower() not in ("0", "false", "no", "off"),
         droidhub_url=os.getenv("DROIDHUB_URL", ""),
         droidhub_uds=os.getenv("DROIDHUB_UDS", "").strip(),
         droidhub_token=os.getenv("DROIDHUB_TOKEN", ""),
@@ -675,8 +692,9 @@ def load_settings(path: Path | None = None) -> Settings:
         daily_search_limit=int(os.getenv("DAILY_SEARCH_LIMIT", "40")),
         search_budget_per_hour=search_budget_per_hour,
         new_users_per_day=new_users_per_day,
-        search_parallel_live=max(1, int(os.getenv("SEARCH_PARALLEL_LIVE", "6"))),
+        search_parallel_live=max(1, int(os.getenv("SEARCH_PARALLEL_LIVE", "12"))),
         search_parallel_bg=max(1, int(os.getenv("SEARCH_PARALLEL_BG", "2"))),
+        deep_reuse_complete=os.getenv("DEEP_REUSE_COMPLETE", "1").strip().lower() not in ("0", "false", "no", "off"),
         max_parallel_searches=max(1, int(os.getenv("MAX_PARALLEL_SEARCHES", "2"))),
         bg_collect=os.getenv("BG_COLLECT", "0") == "1",
         bg_collect_interval_minutes=int(os.getenv("BG_COLLECT_INTERVAL_MIN", "11")),
@@ -689,6 +707,20 @@ def load_settings(path: Path | None = None) -> Settings:
         backup_dir=Path(os.environ["BACKUP_DIR"]) if os.getenv("BACKUP_DIR") else None,
         backup_keep=int(os.getenv("BACKUP_KEEP", "14")),
         backup_hour=int(os.getenv("BACKUP_HOUR", "4")),
+        backup_send_enabled=os.getenv("BACKUP_SEND_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off"),
+        backup_send_chat_id=(
+            int(os.environ["BACKUP_SEND_CHAT_ID"].strip())
+            if (os.getenv("BACKUP_SEND_CHAT_ID", "").strip().lstrip("-").isdigit())
+            else None
+        ),
+        backup_public_key=os.getenv("BACKUP_PUBLIC_KEY", "").strip(),
+        backup_send_allow_plain=os.getenv("BACKUP_SEND_ALLOW_PLAIN", "0").strip().lower() in ("1", "true", "yes", "on"),
+        backup_send_interval_days=max(0.5, float(os.getenv("BACKUP_SEND_INTERVAL_DAYS", "3.5"))),
+        backup_send_max_mb=max(1, min(49, int(os.getenv("BACKUP_SEND_MAX_MB", "45")))),
+        backup_send_dbs=os.getenv("BACKUP_SEND_DBS", "").strip(),
+        healthcheck_url=os.getenv("HEALTHCHECK_URL", "").strip(),
+        healthcheck_interval_seconds=max(30.0, float(os.getenv("HEALTHCHECK_INTERVAL_SECONDS", "300"))),
+        healthcheck_max_poll_lag_seconds=max(60.0, float(os.getenv("HEALTHCHECK_MAX_POLL_LAG_SECONDS", "300"))),
         forecast_enabled=os.getenv("FORECAST_ENABLED", "1") != "0",
         forecast_tp=os.getenv("FORECAST_TP", "0").strip() == "1",
         forecast_retrain_days=int(os.getenv("FORECAST_RETRAIN_DAYS", "7")),

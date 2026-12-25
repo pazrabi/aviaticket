@@ -399,7 +399,9 @@ class PriceHistory:
         self._max_offers_per_site = int(val)
 
     def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self.path, timeout=10)
+        conn = sqlite3.connect(self.path, timeout=20)
+        conn.execute("PRAGMA busy_timeout = 20000")
+        return conn
 
     def _migrate(self, db: sqlite3.Connection) -> None:
         """Идемпотентно добавляет недостающие колонки и индексы к price_history."""
