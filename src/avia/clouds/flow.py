@@ -84,14 +84,21 @@ class CloudUI:
         self, chat: int, sid: str, mid: int | None, *, photo: bool = False, pending: int = 0, page: int = 0
     ) -> tuple[bool, object]:
         snap = self._last(chat, sid)
-        if not snap or not self.bot.s.cloud_cards or not is_timetable(snap.flat, snap.query):
+        screen = await self.board_screen(chat, snap, pending=pending, page=page)
+        if screen is None:
             return False, None
+        return True, await self.delivery.publish(chat, screen, mid, photo)
+
+    async def board_screen(
+        self, chat: int, snap: SearchSnapshot | None, *, pending: int, page: int = 0
+    ) -> Page | None:
+        if not snap or not self.bot.s.cloud_cards or not is_timetable(snap.flat, snap.query):
+            return None
         prefs = await self.prefs(chat)
         if not page:
             snap.flat = fill_board(snap)
             snap.initial_count = snap.shown = len(snap.flat)
-        screen = board_page(snap, prefs, page=page, pending=pending)
-        return True, await self.delivery.publish(chat, screen, mid, photo)
+        return board_page(snap, prefs, page=page, pending=pending)
 
     async def reply(self, chat: int, item: Reply, mid: int | None, photo: bool) -> bool:
         if item.surface == "ticket" and item.offer and item.result_id:

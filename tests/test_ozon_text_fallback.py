@@ -36,7 +36,7 @@ def _q_rt() -> Query:
 
 
 def test_text_only_oneway_kuf_evn_0112():
-    """Разбор text_only_oneway_kuf_evn_0112: минимальная цена 11 631 ₽, карточки без багажа."""
+    """Минимальная цена 11 631 ₽, одна карточка указывает только ручную кладь."""
     snap = Snapshot(
         url="https://www.ozon.ru/travel/flight/search",
         text=TEXT_ONEWAY_0112,
@@ -53,6 +53,7 @@ def test_text_only_oneway_kuf_evn_0112():
     assert all(o.back is None for o in offers)
     assert all(o.url is None for o in offers)
     assert all(o.offer_id == compute_offer_id(o) for o in offers)
+    assert [(o.price, o.carry_on) for o in offers if o.baggage is None] == [(11863, "ручная кладь есть")]
 
     # Проверка первого предложения
     first = offers[0]
@@ -94,6 +95,25 @@ def test_text_only_oneway_kuf_evn_0412_direct_flight():
     assert d.arrive_at == "2026-12-04T17:30"
     assert d.baggage == "без багажа"
     assert d.back is None
+    assert [o.price for o in offers if o.baggage == "с багажом"] == [130151]
+
+
+def test_text_keeps_cheapest_fare_per_baggage_status():
+    text = "\n".join(
+        f"{price} ₽\n{terms}\nАэрофлот\n14:40 – 17:30\nKUF – EVN\nв пути 2ч 50м\nбез пересадок"
+        for price, terms in [
+            (17000, "Багаж 23 кг"), (13000, "Багаж 23 кг +3 638 ₽"), (12000, "Багаж не указан"),
+            (11000, "Ручная кладь 7 кг"), (16000, "Багаж бесплатно\nРучная кладь 7 кг"), (14000, "Без багажа"),
+        ]
+    )
+    snap = Snapshot(url="https://www.ozon.ru/travel/flight/search", text=text, json_payloads=[])
+    offers = parse_ozon_travel(snap, _q_ow())
+    assert [(o.price, o.baggage, o.carry_on) for o in offers] == [
+        (11000, None, "ручная кладь есть"),
+        (13000, "без багажа", None),
+        (16000, "с багажом", "ручная кладь есть"),
+    ]
+    assert len({o.offer_id for o in offers}) == 1
 
 
 def test_text_rt_kuf_evn_0112_0812_round_trip():

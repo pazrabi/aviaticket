@@ -56,7 +56,7 @@ def test_text_only_oneway_mow_led_1012():
     assert all(o.currency == "RUB" for o in offers)
     assert all(o.back is None for o in offers)
     assert all(o.url is None for o in offers)
-    assert all(o.baggage == "без багажа" for o in offers)
+    assert all(o.baggage is None for o in offers)
     assert all(o.offer_id == compute_offer_id(o) for o in offers)
 
     # Проверка первого предложения (S7 Airlines, DME -> LED)
@@ -66,7 +66,7 @@ def test_text_only_oneway_mow_led_1012():
     assert first.arrive_time == "17:45"
     assert first.duration == "1ч 45м"
     assert first.transfers == 0
-    assert first.baggage == "без багажа"
+    assert first.baggage is None
     assert first.carry_on is None
     assert first.depart_at == "2026-12-10T16:00"
     assert first.arrive_at == "2026-12-10T17:45"
@@ -81,7 +81,7 @@ def test_text_only_oneway_mow_led_1012():
     assert second.transfers == 0
     assert second.price == 3894
     assert second.carry_on == "ручная кладь есть"
-    assert second.baggage == "без багажа"
+    assert second.baggage is None
 
     # Проверка состава авиакомпаний
     airlines = [o.airline for o in offers]
@@ -154,8 +154,8 @@ def test_json_priority_over_text(caplog):
     with caplog.at_level(logging.INFO, logger="avia.parsers.yandex_travel"):
         offers = parse_yandex_travel(snap_with_json, q_ala)
 
-    # Должны вернуться 6 офферов из JSON (MOW -> ALA)
-    assert len(offers) == 6
+    # Для шести маршрутов есть ещё пять вариантов с багажом.
+    assert len(offers) == 11
     assert offers[0].price == 17672
     assert "разобрано" not in caplog.text
 
@@ -350,6 +350,7 @@ def test_round_trip_text_parsed_from_real_page():
     offers = parse_yandex_travel(Snapshot(url=d["url"], text=d["text"], json_payloads=[]), q)
     assert len(offers) >= 8
     first = offers[0]
+    assert all(o.baggage is None for o in offers)
     assert first.price == 169912
     assert first.depart_time == "10:15" and first.transfers == 0
     assert first.back is not None and first.back.depart_time == "06:05"

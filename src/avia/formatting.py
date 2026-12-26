@@ -486,7 +486,7 @@ def _trip_head(q: Query) -> list[str]:
 
 def _baggage_filter_line(baggage_mode: str, dropped: int) -> str:
     mode = "только с багажом" if baggage_mode == "with" else "только без багажа"
-    return f"🧳 {mode} · скрыто: {dropped} (без данных о багаже оставлены)"
+    return f"🧳 {mode} · скрыто: {dropped} (включая тарифы без данных о багаже)"
 
 
 def _pending_site_line(site: str) -> str:

@@ -570,6 +570,76 @@ async def test_last_site_does_not_replace_open_ticket(tg, monkeypatch, open_tick
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("during_final", [False, True])
+async def test_cheaper_board_ticket_survives_late_price_and_final_render(tg, monkeypatch, during_final):
+    from avia.config import SiteConfig
+
+    tg.bot.s.card_early = True
+    tg.bot.s.card_early_sites = 1
+    rows = results(MORNING, NIGHT, replace(EVENING, site="tutu", price=6800), replace(DAYTIME, site="ttravel"))
+    tg.bot.s.sites = [SiteConfig(r.site, "https://example.org") for r in rows]
+    sent, improved, resume, rendering = (asyncio.Event() for _ in range(4))
+    real_send = tg.bot._send_early_card
+    real_update = tg.bot._edit_early_price
+    real_screen = tg.bot.cloud.board_screen
+
+    async def early(*args, **kwargs):
+        card = await real_send(*args, **kwargs)
+        sent.set()
+        return card
+
+    async def update(*args, **kwargs):
+        ok = await real_update(*args, **kwargs)
+        improved.set()
+        return ok
+
+    async def screen(*args, **kwargs):
+        if during_final and not kwargs["pending"] and not rendering.is_set():
+            rendering.set()
+            await asyncio.Event().wait()  # открытие билета должно отменить эту правку
+        return await real_screen(*args, **kwargs)
+
+    async def staged(q, s, *, on_site_done, **kwargs):
+        await on_site_done(rows[0])
+        await sent.wait()
+        await on_site_done(rows[1])
+        await resume.wait()
+        for r in rows[2:]:
+            await on_site_done(r)
+        return rows
+
+    monkeypatch.setattr(tg.bot, "_send_early_card", early)
+    monkeypatch.setattr(tg.bot, "_edit_early_price", update)
+    monkeypatch.setattr(tg.bot.cloud, "board_screen", screen)
+    monkeypatch.setattr("avia.bot.search", staged)
+    task = asyncio.create_task(tg.say("Петербург Минводы 21.01"))
+    try:
+        await asyncio.wait_for(improved.wait(), 4)
+        mid = next(body["message_id"] for method, body in tg.sent if method == "sendPhoto")
+        assert tg.method == "editMessageMedia" and tg.body["message_id"] == mid
+        assert "поиск продолжается" in tg.body["media"]["caption"]
+        ticket = tg.button("23:10")["callback_data"]
+        if during_final:
+            resume.set()
+            await asyncio.wait_for(rendering.wait(), 4)
+        index = len(tg.sent)
+        msg = {"chat": {"id": 11, "type": "private"}, "message_id": mid, "photo": [{"file_id": "photo"}]}
+        await tg.bot.handle_callback({"from": {"id": 11}, "message": msg, "id": "q", "data": ticket})
+    finally:
+        resume.set()
+        await asyncio.wait_for(task, 5)
+    photos = [(m, b) for m, b in tg.sent[index:] if m in {"sendPhoto", "editMessageMedia"}]
+    assert len(photos) == 2
+    opened = next(body for method, body in photos if method == "editMessageMedia")
+    assert opened["message_id"] == mid
+    assert any("Подробнее" in b["text"] for r in opened["reply_markup"]["inline_keyboard"] for b in r)
+    final = next(body for method, body in photos if method == "sendPhoto")
+    assert final["message_id"] != mid
+    assert any("18:10" in b["text"] for r in final["reply_markup"]["inline_keyboard"] for b in r)
+    assert not tg.bot._early_boards
+
+
+@pytest.mark.asyncio
 async def test_private_chat_only_for_everyone(tg):
     chat = {"type": "supergroup", "id": -11}
     for uid in (11, 12):

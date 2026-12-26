@@ -309,6 +309,8 @@ async def test_filters_and_baggage_affect_ticket_selection(store, clock, today):
                     Offer(site="site_a", price=4000, currency="RUB", transfers=1, baggage="без багажа"),
                     # прямой рейс, без багажа
                     Offer(site="site_a", price=6000, currency="RUB", transfers=0, baggage="без багажа"),
+                    # Отсутствие сведений о багаже не подтверждает включённый багаж.
+                    Offer(site="site_a", price=6200, currency="RUB", transfers=1),
                     # с пересадкой, с багажом
                     Offer(site="site_a", price=7000, currency="RUB", transfers=1, baggage="с багажом"),
                 ],
@@ -351,6 +353,7 @@ async def test_no_matching_tickets_nothing_recorded(store, clock, today):
                 offers=[
                     # Не подходит: с пересадкой и без багажа
                     Offer(site="site_a", price=4000, currency="RUB", transfers=1, baggage="без багажа"),
+                    Offer(site="site_a", price=4100, currency="RUB", transfers=0, baggage=None),
                 ],
             )
         ]

@@ -1,7 +1,7 @@
 """Ранняя карточка живого поиска (П31, флаг CARD_EARLY): карточка не ждёт самый медленный сайт.
 
 Карточка уходит, как только сайтов с ценами не меньше CARD_EARLY_SITES, или в момент CARD_EARLY_SECONDS, если цены
-к нему уже есть, — что раньше; поиск идёт дальше, в конце та же карточка правится на полную (bot.py).
+к нему уже есть, — что раньше; при снижении подходящей цены карточка обновляется, в конце становится полной.
 Время проверяется один раз: к CARD_EARLY_SECONDS цен нет — по времени ранней карточки не будет, остаётся правило
 сайтов, иначе одна карточка в конце, как без флага. Когда ждать уже некого (ответили все сайты живого поиска),
 ранняя карточка не нужна: полная будет сразу.
@@ -22,28 +22,20 @@ from .offers import filter_by_baggage
 log = logging.getLogger("avia.card_early")
 
 
-def live_site_names(settings: Any) -> list[str]:
-    """Сайты, которые живой поиск опрашивает на самом деле: включённые, без стадии trial (как pipeline.search)."""
-    skip_trial = bool(getattr(settings, "trial_stage", True))
-    return [
-        s.name
-        for s in settings.sites
-        if s.enabled and not (skip_trial and getattr(s, "stage", "live") == "trial")
-    ]
-
-
 def sites_with_prices(results: Iterable[SiteResult]) -> int:
     """Сайтов с ценами — так же считает sites_ok в searches (metrics.record_search)."""
     return sum(1 for r in results if r.ok and r.offers)
 
 
-def min_price(results: Iterable[SiteResult]) -> float | None:
+def min_price(results: Iterable[SiteResult], currency: str) -> int | None:
     """Минимум цены по выдаче; None — цен нет."""
-    prices = [o.price for r in results if r.ok for o in r.offers]
-    return float(min(prices)) if prices else None
+    prices = (o.price for r in results if r.ok for o in r.offers if o.currency == currency and o.price > 0)
+    return min(prices, default=None)
 
 
-def shown_min_price(results: Sequence[SiteResult], criteria: SearchCriteria, baggage_mode: str) -> float | None:
+def shown_min_price(
+    results: Sequence[SiteResult], criteria: SearchCriteria, baggage_mode: str, currency: str,
+) -> float | None:
     """Минимум цены среди того, что увидит человек: после его фильтров и багажа, как в карточке."""
     try:
         by_criteria, _ = apply_criteria(results, criteria)
@@ -51,7 +43,7 @@ def shown_min_price(results: Sequence[SiteResult], criteria: SearchCriteria, bag
     except Exception:
         log.exception("минимум цены для метрики карточки не посчитан")
         return None
-    return min_price(shown)
+    return min_price(shown, currency)
 
 
 @dataclass(frozen=True)
@@ -83,6 +75,7 @@ class EarlyCard:
     sites_ok: int  # сайтов с ценами в карточке (searches.card_sites_ok)
     min_price: float | None  # минимум цены в карточке (searches.card_min_price)
     photo: bool = False
+    board: bool = False
 
 
 def card_metrics(
@@ -91,10 +84,11 @@ def card_metrics(
     results: Sequence[SiteResult],
     criteria: SearchCriteria,
     baggage_mode: str,
+    currency: str,
 ) -> dict[str, Any]:
     """Колонки карточки для searches. Ранней карточки не было (флаг выключен или не пригодилась) — карточка
     и есть полный ответ: card_seconds = total_seconds, card_sites_ok = sites_ok, минимумы равны."""
-    full_min = shown_min_price(results, criteria, baggage_mode)
+    full_min = shown_min_price(results, criteria, baggage_mode, currency)
     if early is None:
         return {
             "card_seconds": total_seconds,
@@ -134,6 +128,12 @@ class SiteWatch:
         self.results = {**self.results, res.site: res}
         self.changed.set()
         await self._inner(res)
+
+    def ordered_results(self) -> list[SiteResult]:
+        """Снимок в том же порядке, что у финального поиска."""
+        return [self.results[name] for name in self.live_sites if name in self.results] + [
+            res for name, res in self.results.items() if name not in self.live_sites
+        ]
 
     def pending(self) -> list[str]:
         """Сайты живого поиска, которые ещё не ответили, в порядке sites.yaml."""

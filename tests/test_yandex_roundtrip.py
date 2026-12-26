@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date
+import json
 from pathlib import Path
 
 from avia.collector import Snapshot
@@ -37,13 +38,18 @@ def make_roundtrip_snapshot(payloads: list[tuple[str, str]] | None = None) -> Sn
 
 
 def test_roundtrip_combined_offers_count_and_min_price():
-    """Проверка объединения трёх порций: 20 офферов, мин. цена 38022, сортировка по возрастанию."""
+    """Проверка объединения трёх порций: 17 офферов, мин. цена 38022, сортировка по возрастанию."""
     q = Query("KUF", "EVN", date(2026, 12, 16), return_date=date(2026, 12, 22))
     snap = make_roundtrip_snapshot()
     offers = parse_yandex_travel(snap, q)
 
-    # 8 тарифов из порции A + 6 тарифов из порции B + 6 тарифов из финальной порции = 20 офферов
-    assert len(offers) == 20
+    # 20 элементов в трёх порциях дают 9 маршрутов без багажа и 8 с багажом.
+    assert offers.total == 20 and offers.skipped == 0
+    assert len(offers) == 17
+    assert [o.price for o in offers if o.baggage == "с багажом"] == [
+        51906, 51906, 56470, 56470, 59179, 59179, 59179, 59179,
+    ]
+    assert len({(compute_offer_id(o), o.baggage) for o in offers}) == len(offers)
 
     # Минимальная цена среди всех тарифов трёх фикстур — 38022
     assert offers[0].price == 38022
@@ -60,7 +66,7 @@ def test_roundtrip_back_leg_fields():
     snap = make_roundtrip_snapshot()
     offers = parse_yandex_travel(snap, q)
 
-    assert len(offers) == 20
+    assert len(offers) == 17
     for o in offers:
         assert o.back is not None
         assert o.back.depart_time is not None and len(o.back.depart_time) == 5
@@ -112,9 +118,10 @@ def test_roundtrip_baggage_all_zero_codes():
     offers_a = parse_yandex_travel(snap_a, q)
 
     # В порции A все минимальные тарифы имеют коды '0p0p0p' на всех рейсах обоих плеч
-    assert len(offers_a) == 8
-    assert all(o.baggage == "без багажа" for o in offers_a)
-    assert all(o.carry_on == "ручная кладь нет" for o in offers_a)
+    assert len(offers_a) == 16
+    assert all(o.baggage == "без багажа" for o in offers_a[:8])
+    assert all(o.carry_on == "ручная кладь нет" for o in offers_a[:8])
+    assert all(o.baggage == "с багажом" for o in offers_a[8:])
 
     # В финальной порции у тарифов 0-3 норма багажа '0d1d23d' (багаж 0 мест, ручная кладь 1 место 23 кг)
     snap_final = make_roundtrip_snapshot([(URL_PORTION_FINAL, load_fixture_text("results_rt_final_kuf_evn.json"))])
@@ -122,6 +129,25 @@ def test_roundtrip_baggage_all_zero_codes():
     assert len(offers_final) == 6
     assert offers_final[0].baggage == "без багажа"
     assert offers_final[0].carry_on == "ручная кладь есть"
+
+
+def test_roundtrip_requires_baggage_on_every_return_segment():
+    q = Query("KUF", "EVN", date(2026, 12, 16), return_date=date(2026, 12, 22))
+    data = json.loads(load_fixture_text("results_rt_a_kuf_evn.json"))
+    fare = data["variants"]["fares"][0]
+    data["variants"]["fares"] = [fare]
+    there = ["1p1p23p", "1p1p23p"]
+    fare["prices"] = [
+        {"tariff": {"value": 45000}, "baggage": [there, []]},
+        {"tariff": {"value": 46000}, "baggage": [there, ["1p1p23p", "0p0p0p"]]},
+        {"tariff": {"value": 47000}, "baggage": [there, ["1p1p23p", "1p1pN"]]},
+    ]
+    snap = make_roundtrip_snapshot([(URL_PORTION_A, json.dumps(data))])
+    offers = parse_yandex_travel(snap, q)
+    assert [(o.price, o.baggage) for o in offers] == [
+        (45000, None), (46000, "без багажа"), (47000, "с багажом"),
+    ]
+    assert all(o.back and len(o.back.flight_numbers) == 2 for o in offers)
 
 
 def test_oneway_query_no_back():
@@ -154,7 +180,7 @@ def test_compute_offer_id_stability_and_distinct_back():
 
     # Стабильность при повторном разборе
     assert ids1 == ids2
-    assert len(ids1) == 20
+    assert len(ids1) == 17
 
     # Проверка различия хэшей для офферов с одинаковым вылетом туда (FV 6949), но разными обратными рейсами
     fv_offers = [o for o in offers_run1 if o.flight_numbers == ["FV 6949"]]

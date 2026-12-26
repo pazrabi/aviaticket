@@ -201,11 +201,12 @@ class SiteCase:
     fixture: str
     page_url: str
     query: Query
-    normal_count: int  # билетов на целой фикстуре (как в тестах владельца)
+    normal_count: int  # тарифов на целой фикстуре
     elements: Callable[[Any], list[dict[str, Any]]]
     drop_price: Callable[[Any, dict[str, Any]], None]
     rename_format: Callable[[Any], None]
     garbage_time: Callable[[Any, dict[str, Any]], None]
+    first_fares: int = 1  # сколько тарифов теряется при порче первого исходного элемента
 
     def data(self) -> Any:
         return _load(self.fixture)
@@ -221,8 +222,8 @@ class SiteCase:
 MOW_ALA = Query("MOW", "ALA", date(2026, 12, 10))
 SITE_CASES = [
     SiteCase("aviasales", "https://www.aviasales.ru/search/v3.2/results?search_id=test",
-             "aviasales/results_mow_ala.json", "https://www.aviasales.ru/search/MOW1012ALA1", MOW_ALA, 4,
-             _aviasales_elements, _aviasales_drop_price, _aviasales_rename, _aviasales_garbage_time),
+             "aviasales/results_mow_ala.json", "https://www.aviasales.ru/search/MOW1012ALA1", MOW_ALA, 8,
+             _aviasales_elements, _aviasales_drop_price, _aviasales_rename, _aviasales_garbage_time, first_fares=2),
     SiteCase("kupibilet", "https://api-rs-lb.kupibilet.ru/frontend_search",
              "kupibilet/search_quick_mow_ala.json", "https://www.kupibilet.ru/search", Query("MOW", "ALA", date(2026, 12, 12)), 8,
              _kupibilet_elements, _kupibilet_drop_price, _kupibilet_rename, _kupibilet_garbage_time),
@@ -236,11 +237,11 @@ SITE_CASES = [
              Query("KUF", "MOW", date(2026, 12, 10)), 60,
              _ttravel_elements, _ttravel_drop_price, _ttravel_rename, _ttravel_garbage_time),
     SiteCase("tutu", "https://offers-api.tutu.ru/avia/offers/v2", "tutu/offers_first_mow_ala.json",
-             "https://avia.tutu.ru/offers/", Query("MOW", "ALA", date(2026, 12, 12)), 4,
-             _tutu_elements, _tutu_drop_price, _tutu_rename, _tutu_garbage_time),
+             "https://avia.tutu.ru/offers/", Query("MOW", "ALA", date(2026, 12, 12)), 8,
+             _tutu_elements, _tutu_drop_price, _tutu_rename, _tutu_garbage_time, first_fares=2),
     SiteCase("yandex_travel", "https://travel.yandex.ru/api/avia/search/results?qid=test_qid&cont=0",
              "yandex_travel/results_cont0_mow_ala.json", "https://travel.yandex.ru/avia/search/result/",
-             Query("MOW", "ALA", date(2026, 12, 12)), 6,
+             Query("MOW", "ALA", date(2026, 12, 12)), 11,
              _yandex_elements, _yandex_drop_price, _yandex_rename, _yandex_garbage_time),
 ]
 CASE_IDS = [c.name for c in SITE_CASES]
@@ -583,7 +584,7 @@ def test_one_element_without_price_is_skipped_rest_kept(case):
 
     offers = case.parse(case.snapshot(data))
 
-    assert len(offers) == case.normal_count - 1
+    assert len(offers) == case.normal_count - case.first_fares
     assert {_offer_key(o) for o in offers} < intact
 
 
@@ -596,8 +597,8 @@ def test_one_element_with_garbage_time_does_not_break_the_rest(case):
     offers = case.parse(case.snapshot(data))
     kept = {_offer_key(o) for o in offers}
 
-    assert len(offers) >= case.normal_count - 1
-    assert len(kept & intact) >= case.normal_count - 1
+    assert len(offers) >= case.normal_count - case.first_fares
+    assert len(kept & intact) >= case.normal_count - case.first_fares
 
 
 @pytest.mark.parametrize("case", SITE_CASES, ids=CASE_IDS)
@@ -614,7 +615,7 @@ async def test_one_element_with_garbage_time_skipped_as_crooked(tmp_path, case, 
         offers, _, _ = await _process_snapshot(settings.sites[0], case.snapshot(data), case.query, settings)
 
     messages = [r.getMessage() for r in caplog.records]
-    assert len(offers) == case.normal_count - 1
+    assert len(offers) == case.normal_count - case.first_fares
     assert {_offer_key(o) for o in offers} < intact
     assert [m for m in messages if "пропущено" in m] == [f"Сайт {case.name}: пропущено 1 из {total} элементов выдачи"]
     assert not [m for m in messages if "неверными датами" in m]
@@ -630,7 +631,7 @@ def test_quick_parse_drops_garbage_time(case):
 
     offers = _quick_parse_offers(site, case.snapshot(data), case.query)
 
-    assert len(offers) == case.normal_count - 1
+    assert len(offers) == case.normal_count - case.first_fares
     assert {_offer_key(o) for o in offers} < intact
 
 
@@ -745,7 +746,7 @@ async def test_one_crooked_element_logs_one_warning_with_site_name(tmp_path, cas
     with caplog.at_level(logging.WARNING):
         offers, _, _ = await _process_snapshot(settings.sites[0], case.snapshot(data), case.query, settings)
 
-    assert len(offers) == case.normal_count - 1
+    assert len(offers) == case.normal_count - case.first_fares
     lines = [r for r in caplog.records if "пропущено" in r.getMessage()]
     assert [(r.levelno, r.getMessage()) for r in lines] == [
         (logging.WARNING, f"Сайт {case.name}: пропущено 1 из {total} элементов выдачи")
@@ -790,9 +791,9 @@ async def test_yandex_route_missing_from_reference_counted_as_skipped(tmp_path, 
     with caplog.at_level(logging.WARNING):
         offers, _, _ = await _process_snapshot(settings.sites[0], case.snapshot(data), case.query, settings)
 
-    assert len(offers) == case.normal_count - 1
+    assert len(offers) == case.normal_count - case.first_fares
     assert [r.getMessage() for r in caplog.records if "пропущено" in r.getMessage()] == [
-        f"Сайт yandex_travel: пропущено 1 из {case.normal_count} элементов выдачи"
+        f"Сайт yandex_travel: пропущено 1 из {len(case.elements(data))} элементов выдачи"
     ]
 
 
@@ -809,9 +810,9 @@ async def test_aviasales_counts_each_delivery_of_a_crooked_ticket(tmp_path, capl
     with caplog.at_level(logging.WARNING):
         offers, _, _ = await _process_snapshot(settings.sites[0], snap, case.query, settings)
 
-    assert len(offers) == case.normal_count - 1
+    assert len(offers) == case.normal_count - case.first_fares
     assert [r.getMessage() for r in caplog.records if "пропущено" in r.getMessage()] == [
-        f"Сайт aviasales: пропущено 2 из {2 * case.normal_count} элементов выдачи"
+        f"Сайт aviasales: пропущено 2 из {2 * len(case.elements(data))} элементов выдачи"
     ]
 
 
@@ -825,7 +826,7 @@ def test_quick_parse_does_not_log_skip_line(case, caplog):
     with caplog.at_level(logging.WARNING):
         offers = _quick_parse_offers(site, case.snapshot(data), case.query)
 
-    assert len(offers) == case.normal_count - 1
+    assert len(offers) == case.normal_count - case.first_fares
     assert not [r for r in caplog.records if "пропущено" in r.getMessage()]
 
 
@@ -838,7 +839,7 @@ async def test_one_crooked_element_run_stays_successful(tmp_path, monkeypatch, c
     result, store = await _search_with_snapshot(tmp_path, monkeypatch, case, case.snapshot(data))
 
     assert result.ok is True
-    assert len(result.offers) == case.normal_count - 1
+    assert len(result.offers) == case.normal_count - case.first_fares
     assert _site_runs(store)[0]["ok"] == 1
 
 

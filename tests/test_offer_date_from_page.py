@@ -529,7 +529,7 @@ def test_offer_links_match_route_and_dates(flag, tmp_path, site, name, q, value)
     assert {u: p for u, p in problems.items() if p} == {}
 
 
-# --- Флаг выключен: на всех снимках как на базе a1fbd8b, байт в байт ---------------------------------------------
+# --- Флаг выключен: сверяем все снимки с эталоном, включая тарифы с разным багажом ----------------------------
 
 def flag0_entries(tmp_path: Path) -> dict[str, dict[str, str]]:
     """Вывод парсера и _process_snapshot на каждом снимке: запрос на дату снимка и на день позже."""
@@ -550,7 +550,7 @@ def flag0_digests(tmp_path: Path) -> dict[str, dict[str, str]]:
 
 @pytest.mark.parametrize("value", [None, "", "0"], ids=["unset", "empty", "zero"])
 def test_flag_off_matches_base_on_all_fixtures(flag, tmp_path, value):
-    """Эталон снят на a1fbd8b до правок src (tests/offer_date_from_page_flag0.json): 27 снимков × 2 запроса."""
+    """Эталон с раздельными тарифами по багажу, 27 снимков × 2 запроса."""
     flag(value)
     golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
 

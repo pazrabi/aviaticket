@@ -90,7 +90,7 @@ async def test_worker_and_queue_agree_on_tutu(monkeypatch, tmp_path, name, targe
     result = await pipeline._run_site(SITE, QUERY, settings, guard=SearchGuard())
     assert requests == [server.socket_path or server.target]
     assert result.device == server.device and result.ok and not result.partial
-    assert len(result.offers) == 8 and result.offers[0].price == 33482
+    assert len(result.offers) == 12 and result.offers[0].price == 33482
 
 
 @pytest.mark.parametrize("value, expected", [
@@ -110,7 +110,7 @@ def test_desktop_unites_pages_and_matches_ticket():
     snap = snapshot(*pages())
     offers = parse_tutu(snap, QUERY)
     assert results_complete(snap)
-    assert len(offers) == 8
+    assert len(offers) == 12
     assert offers[0].price == 33482
     assert all(o.back and o.back.depart_at.startswith("2026-12-13") for o in offers)
 
@@ -128,7 +128,7 @@ def test_one_way_accepts_city_airports_and_checks_the_requested_iata():
     snap.url = build_url(SITE, query, cities)
     offers = parse_tutu(snap, query)
     assert results_complete(snap)
-    assert len(offers) == 4 and offers[0].price == 18754 and all(o.back is None for o in offers)
+    assert len(offers) == 8 and offers[0].price == 18754 and all(o.back is None for o in offers)
     assert not parse_tutu(snap, replace(query, destination="LED"))
     assert not parse_tutu(snap, replace(query, origin="KUF"))
     assert not parse_tutu(snap, replace(query, currency="USD"))
@@ -219,7 +219,7 @@ async def test_partial_does_not_claim_completeness(tmp_path):
     snap = snapshot(a, b)
     assert not results_complete(snap)
     offers, _, partial = await _process_snapshot(SITE, snap, QUERY, Settings(sites=[SITE], storage_dir=tmp_path))
-    assert partial and len(offers) == 8
+    assert partial and len(offers) == 12
 
 
 @pytest.mark.asyncio
@@ -280,7 +280,7 @@ async def test_sort_and_stop_in_real_chromium(monkeypatch, mode):
     snap = await _collect(replace(SITE, settle_ms=0), URL)
     if mode == "ok":
         assert not snap.blocked and results_complete(snap)
-        assert len(parse_tutu(snap, QUERY)) == 8
+        assert len(parse_tutu(snap, QUERY)) == 12
         assert len(events) == 3 and len(snap.json_payloads) == 2
         assert all("?" not in u for u, _ in snap.json_payloads)
     else:

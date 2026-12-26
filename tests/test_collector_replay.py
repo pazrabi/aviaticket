@@ -595,7 +595,7 @@ def test_tutu_parser_on_rt_cheapest_kuf_evn_fixture():
     """Проверка парсера parse_tutu (зарегистрирован как 'tutu') на фикстуре offers_rt_cheapest_kuf_evn.json.
 
     Query('KUF', 'EVN', date(2026, 12, 8), return_date=date(2026, 12, 13))
-    должен вернуть ровно 8 офферов, минимальная цена равна 33 481 руб., у каждого оффера есть back.
+    должен вернуть 12 тарифов для 8 маршрутов, минимальная цена равна 33 481 руб., у каждого оффера есть back.
     """
     fixture_path = ROOT / "tests" / "fixtures" / "tutu" / "offers_rt_cheapest_kuf_evn.json"
     body = fixture_path.read_text(encoding="utf-8")
@@ -617,8 +617,9 @@ def test_tutu_parser_on_rt_cheapest_kuf_evn_fixture():
 
     offers = parser(snap, query)
 
-    # Ровно 8 офферов в разобранной выдаче
-    assert len(offers) == 8
+    # Для четырёх маршрутов доступны тарифы с багажом и без.
+    assert len(offers) == 12
+    assert offers.total == 8 and offers.skipped == 0
 
     # Минимальная цена равна 33481 (минимальная цена среди 8 офферов фикстуры)
     min_price = min(o.price for o in offers)

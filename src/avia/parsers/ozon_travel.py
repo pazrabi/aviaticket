@@ -86,35 +86,35 @@ def _parse_transfers_and_layovers(transfers_list: list[Any] | None) -> tuple[int
     return transfers_count, (layovers if layovers else None)
 
 
+def _luggage_text(luggage_obj: Any) -> str:
+    text = luggage_obj.get("text") if isinstance(luggage_obj, dict) else luggage_obj
+    if not isinstance(text, str):
+        return ""
+    # В виджете Ozon сумма доплаты выделена <b>, в тексте страницы разметки нет.
+    plain = re.sub(r"</?b>", "", text.lower().replace("ё", "е"))
+    return " ".join(plain.split())
+
+
 def _parse_baggage(luggage_obj: Any) -> str | None:
-    """Определяет, включён ли багаж в тариф.
-
-    В Ozon Travel доплата за багаж отображается как 'Багаж 10 кг +6 181 ₽',
-    что означает, что багаж НЕ включён в стоимость билета ('без багажа').
-    """
-    if isinstance(luggage_obj, str):
-        text = luggage_obj
-    elif isinstance(luggage_obj, dict):
-        text = luggage_obj.get("text")
-    else:
-        return None
-    if not text or not isinstance(text, str):
-        return None
-
-    text_clean = text.replace("\xa0", " ").replace("\u2009", " ").strip()
-    text_lower = text_clean.lower()
-
-    if re.search(r"\+\s*\d+", text_clean) or "доплат" in text_lower:
+    """Подтверждённая норма или доплата за багаж. Ручная кладь сама по себе ничего не говорит о багаже."""
+    text = _luggage_text(luggage_obj)
+    if text in {"без багажа", "платный багаж"}:
         return "без багажа"
-    if "не включ" in text_lower or "платн" in text_lower:
-        return "без багажа"
-    if "ручная кладь" in text_lower and "багаж" not in text_lower:
-        return "без багажа"
-    if "без багажа" in text_lower:
-        return "без багажа"
-    if "с багажом" in text_lower or "багаж" in text_lower or "включен" in text_lower or "включён" in text_lower:
+    if text in {"с багажом", "бесплатный багаж", "багаж + ручная кладь", "ручная кладь + багаж"}:
         return "с багажом"
 
+    match = re.fullmatch(r"багаж(?: ([1-9]\d* ?кг))?(?: (.+))?", text)
+    if not match:
+        return None
+    weight, condition = match.groups()
+    if not condition:
+        return "с багажом" if weight else None
+    if condition in {"платно", "платный", "за доплату", "за отдельную плату"} or re.fullmatch(
+        r"не включен(?: в стоимость(?: билета)?)?|\+ ?[1-9]\d*(?: \d{3})* ?₽", condition
+    ):
+        return "без багажа"
+    if condition in {"бесплатно", "без доплаты", "включен", "включен в стоимость", "включен в стоимость билета"}:
+        return "с багажом"
     return None
 
 
@@ -212,16 +212,24 @@ def _split_flight_numbers(numbers: list[str] | None, first_count: int) -> tuple[
 
 
 def _parse_carry_on(luggage_obj: Any) -> str | None:
-    """Ручная кладь: явно указана только в тарифах без багажа ('Ручная кладь 7 кг')."""
-    if isinstance(luggage_obj, str):
-        text = luggage_obj.replace("\xa0", " ").replace("\u2009", " ").lower()
-    elif isinstance(luggage_obj, dict):
-        text = str(luggage_obj.get("text") or "").replace("\xa0", " ").replace("\u2009", " ").lower()
-    else:
-        return None
-    if "ручная кладь" in text:
+    text = _luggage_text(luggage_obj)
+    if text in {"багаж + ручная кладь", "ручная кладь + багаж"} or re.fullmatch(
+        r"ручная кладь(?: [1-9]\d* ?кг)?(?: включена| бесплатно)?", text
+    ):
         return "ручная кладь есть"
+    if text in {"без ручной клади", "ручная кладь не включена"}:
+        return "ручная кладь нет"
     return None
+
+
+def _cheapest_by_baggage(offers: list[Offer]) -> list[Offer]:
+    """У одного рейса могут быть разные условия багажа при одном offer_id."""
+    best: dict[tuple[str, str | None], Offer] = {}
+    for offer in offers:
+        key = (offer.offer_id, offer.baggage)
+        if key not in best or offer.price < best[key].price:
+            best[key] = offer
+    return sorted(best.values(), key=lambda o: o.price)
 
 
 def results_complete(snapshot: Snapshot | None) -> bool:
@@ -368,20 +376,12 @@ def _parse_ozon_travel_text(text: str | None, query: Query | None) -> list[Offer
             i += 1
             continue
 
-        baggage_line: str | None = None
-        for mid_idx in range(i + 1, time_idx - 1):
-            line_mid = lines[mid_idx]
-            clean_mid = re.sub(r"[\s\u2009\u00a0]+", "", line_mid)
-            if PRICE_RE.fullmatch(clean_mid):
-                continue
-            if line_mid.startswith("+") and any(c.isdigit() for c in line_mid):
-                continue
-            if "багаж" in line_mid.lower() or "ручная кладь" in line_mid.lower():
-                baggage_line = line_mid
+        baggage = carry_on = None
+        for line_mid in lines[i + 1 : time_idx - 1]:
+            baggage = _parse_baggage(line_mid) or baggage
+            carry_on = _parse_carry_on(line_mid) or carry_on
 
         airline = airline_line or None
-        baggage = _parse_baggage(baggage_line) if baggage_line else None
-        carry_on = _parse_carry_on(baggage_line) if baggage_line else None
 
         leg1, j = _parse_text_leg(lines, time_idx, depart_base)
         if not leg1:
@@ -434,17 +434,7 @@ def _parse_ozon_travel_text(text: str | None, query: Query | None) -> list[Offer
         offers.append(offer)
         i = j
 
-    offers_by_id: dict[str, Offer] = {}
-    for o in offers:
-        if o.offer_id in offers_by_id:
-            if o.price < offers_by_id[o.offer_id].price:
-                offers_by_id[o.offer_id] = o
-        else:
-            offers_by_id[o.offer_id] = o
-
-    result_offers = list(offers_by_id.values())
-    result_offers.sort(key=lambda o: o.price)
-    return result_offers
+    return _cheapest_by_baggage(offers)
 
 
 @register_parser("ozon_travel")
@@ -613,18 +603,7 @@ def parse_ozon_travel(snapshot: Snapshot, query: Query) -> list[Offer]:
                 continue
 
         if offers:
-            # Дедупликация: при совпадении offer_id сохраняем предложение с минимальной ценой
-            offers_by_id: dict[str, Offer] = {}
-            for o in offers:
-                if o.offer_id in offers_by_id:
-                    if o.price < offers_by_id[o.offer_id].price:
-                        offers_by_id[o.offer_id] = o
-                else:
-                    offers_by_id[o.offer_id] = o
-
-            result_offers = list(offers_by_id.values())
-            result_offers.sort(key=lambda o: o.price)
-            return ParsedOffers(result_offers, total=total, skipped=total - len(offers))
+            return ParsedOffers(_cheapest_by_baggage(offers), total=total, skipped=total - len(offers))
 
     # Запасной разбор по тексту страницы (snapshot.text),
     # срабатывает ТОЛЬКО когда по JSON не получилось ни одного оффера

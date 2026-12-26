@@ -129,6 +129,46 @@ def test_parse_ttravel_rt_sample():
     assert back.arrive_at == "2026-12-17T20:05"
 
 
+@pytest.mark.parametrize("roundtrip", [False, True])
+def test_ttravel_baggage_without_route_flag_requires_all_segments(roundtrip):
+    if roundtrip:
+        snap = _make_rt_snapshot()
+        q = Query("KUF", "SVO", date(2026, 12, 10), return_date=date(2026, 12, 17))
+    else:
+        snap = _make_ow_snapshot()
+        q = Query("KUF", "MOW", date(2026, 12, 10))
+    data = json.loads(snap.json_payloads[0][1])
+    raw = data["payload"]["offers"][0]
+    data["payload"]["offers"] = [raw]
+    del raw["withBaggage"]
+
+    def baggage():
+        snap.json_payloads = [(STREAMING_URL, json.dumps(data))]
+        offer, = parse_ttravel(snap, q)
+        return offer.baggage
+
+    assert baggage() == "с багажом"
+    last_leg = raw["segmentsInfo"][-1]
+    allowance = last_leg[-1]["baggage"][0]
+    allowance["count"] = 0
+    assert baggage() == "без багажа"
+    raw["withBaggage"] = True
+    assert baggage() == "без багажа"
+    del raw["withBaggage"]
+    allowance["count"] = True
+    assert baggage() is None
+    del last_leg[-1]["baggage"]
+    assert baggage() is None
+    last_leg.pop()
+    assert baggage() is None
+    raw["segmentsInfo"] = None
+    assert baggage() is None
+    raw["withBaggage"] = False
+    assert baggage() == "без багажа"
+    raw["withBaggage"] = True
+    assert baggage() == "с багажом"
+
+
 def test_parse_ttravel_corrupted_offer_does_not_break_parsing(caplog):
     """Битый оффер в выдаче пропускается и не ломает разбор остальных."""
     data = json.loads(OW_FIXTURE_PATH.read_text(encoding="utf-8"))

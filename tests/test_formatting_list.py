@@ -4,6 +4,7 @@ from html import escape
 
 from avia.formatting import build_report, format_details, format_report
 from avia.models import Leg, Offer, Query, SiteResult
+from avia.offers import filter_by_baggage
 
 
 def _check_html_tags_balanced(text: str) -> None:
@@ -158,15 +159,16 @@ def test_format_details_two_legs():
 
 
 def test_header_baggage_mode_and_variant_notice():
-    """Шапка отчёта при фильтре багажа и пометка 'багаж не указан' в строке."""
+    """Шапка отчёта учитывает скрытые тарифы с неизвестными условиями."""
     q = Query("MOW", "ALA", date(2026, 12, 10))
     o_with = Offer("site1", 10000, airline="A1", depart_time="10:00", baggage="с багажом")
     o_unknown = Offer("site1", 12000, airline="A2", depart_time="12:00", baggage=None)
 
-    report_with = format_report(q, [SiteResult("site1", True, [o_with, o_unknown])], baggage_mode="with", dropped=2)
+    filtered, dropped = filter_by_baggage([SiteResult("site1", True, [o_with, o_unknown])], "with")
+    report_with = format_report(q, filtered, baggage_mode="with", dropped=dropped)
 
-    assert "только с багажом · скрыто: 2" in report_with
-    assert "багаж не указан" in report_with
+    assert "только с багажом · скрыто: 1 (включая тарифы без данных о багаже)" in report_with
+    assert "A1" in report_with and "A2" not in report_with
 
     # В режиме any пометки в шапке и строке варианта нет
     report_any = format_report(q, [SiteResult("site1", True, [o_unknown])], baggage_mode="any")

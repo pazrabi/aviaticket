@@ -8,7 +8,7 @@ import pytest
 from avia.criteria import SearchCriteria
 from avia.formatting import build_compact_report, offer_card
 from avia.models import Leg, Offer, OfferAlt, Query, SiteResult
-from avia.offers import flight_key, merge_same_flights, normalize_airline, same_flight
+from avia.offers import filter_by_baggage, flight_key, merge_same_flights, normalize_airline, same_flight
 
 
 def test_merge_three_sites_same_flight():
@@ -68,6 +68,30 @@ def test_merge_three_sites_same_flight():
         url="https://aviasales.ru/ticket1",
         url_is_direct=True,
     )
+
+
+def test_seller_links_only_compare_matching_baggage():
+    q = Query("MOW", "AER", date(2027, 2, 14), adults=2)
+    fares = [
+        Offer(site, price, baggage=bag, depart_time="11:00", url=f"https://example.org/{site}")
+        for site, price, bag in [
+            ("city_travel", 38_992, None),
+            ("tutu", 40_000, "без багажа"),
+            ("kupibilet", 46_907, "с багажом"),
+            ("ttravel", 49_742, "с багажом (23 кг)"),
+        ]
+    ]
+    results = [SiteResult(o.site, True, [o]) for o in fares]
+    _, _, pool = build_compact_report(q, results, SearchCriteria())
+    assert [o.site for o in pool] == ["city_travel", "tutu", "kupibilet"]
+    assert not pool[0].alts and not pool[1].alts
+    assert [alt.site for alt in pool[2].alts] == ["ttravel"]
+
+    filtered, dropped = filter_by_baggage(results, "with")
+    _, _, pool = build_compact_report(q, filtered, SearchCriteria(), baggage_mode="with")
+    assert dropped == 2 and len(pool) == 1
+    assert (pool[0].price, pool[0].url) == (46_907, fares[2].url)
+    assert [alt.url for alt in pool[0].alts] == [fares[3].url]
 
 
 def test_different_times_not_merged():

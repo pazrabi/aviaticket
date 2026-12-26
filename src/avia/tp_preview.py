@@ -11,7 +11,7 @@ TP_PREVIEW_TIMEOUT — под шапкой сообщения ожидания �
 поиск кэш не ждёт. В конце поиска задача снимается (stop_preview).
 
 Цены кэша — только в этой строке: в карточку, снимок выдачи, историю цен и метрики сайтов они не идут.
-О багаже кэш не знает (baggage у билетов пуст), поэтому по багажу строку не фильтруем.
+Кэш не подтверждает наличие багажа. При явном фильтре подсказку пропускаем.
 """
 from __future__ import annotations
 
@@ -139,6 +139,8 @@ async def run_preview(
             return None
         finally:
             log.info("tp_preview mode=fresh outcome=%s", outcome)
+    if getattr(target, "baggage_mode", "any") != "any":
+        return None
     try:
         offers = await asyncio.wait_for(
             travelpayouts.fetch_travelpayouts(q, settings.tp_token, settings.tp_marker, limit=PREVIEW_LIMIT),

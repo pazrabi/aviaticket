@@ -95,7 +95,7 @@ def test_baggage_state_parsing():
 
 
 def test_filter_by_baggage_all_modes_and_counter():
-    """Проверка фильтрации во всех режимах (any, with, without) с сохранением None и счётчиком отсеянных."""
+    """Без явного статуса багажа билеты остаются только в общей выдаче."""
     o_with = Offer("s", 1000, baggage="с багажом")
     o_without = Offer("s", 2000, baggage="без багажа")
     o_none = Offer("s", 3000, baggage=None)
@@ -111,25 +111,15 @@ def test_filter_by_baggage_all_modes_and_counter():
     assert res_any[0] is not results[0]
     assert results[0].offers == orig_offers
 
-    # 2. Режим with: оставляет с багажом (True) и неизвестно (None), отсеивает без багажа (False)
     res_with, dropped_with = filter_by_baggage(results, "with")
-    assert dropped_with == 1
-    assert len(res_with[0].offers) == 3
-    assert o_with in res_with[0].offers
-    assert o_none in res_with[0].offers
-    assert o_other in res_with[0].offers
-    assert o_without not in res_with[0].offers
+    assert dropped_with == 3
+    assert res_with[0].offers == [o_with]
     # Исходный список не мутирован
     assert len(results[0].offers) == 4
 
-    # 3. Режим without: оставляет без багажа (False) и неизвестно (None), отсеивает с багажом (True)
     res_without, dropped_without = filter_by_baggage(results, "without")
-    assert dropped_without == 1
-    assert len(res_without[0].offers) == 3
-    assert o_without in res_without[0].offers
-    assert o_none in res_without[0].offers
-    assert o_other in res_without[0].offers
-    assert o_with not in res_without[0].offers
+    assert dropped_without == 3
+    assert res_without[0].offers == [o_without]
     assert len(results[0].offers) == 4
 
     # Некорректный режим

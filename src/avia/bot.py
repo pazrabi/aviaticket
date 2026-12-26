@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from html import escape
 import inspect
@@ -27,7 +28,7 @@ from .card_early import (
     EarlyCard,
     SiteWatch,
     card_metrics,
-    live_site_names,
+    shown_min_price,
     min_price,
     sites_with_prices,
 )
@@ -68,7 +69,7 @@ from .offers import assign_ids, filter_by_baggage
 from .parsing import city_name
 from .phones import PhoneRegistry
 from .admin_service import AdminService, MAINTENANCE
-from .pipeline import search
+from .pipeline import search, search_sites
 from .scheduler import Scheduler
 from .search_outage import log_search_unavailable, search_unavailable
 from .statedb import db_path, db_single_enabled
@@ -196,10 +197,9 @@ class WaitMessageUpdater:
             status = f"Проверено {completed} из {total} сервисов"
             filtered, _ = apply_criteria(list(self.results_by_site.values()), self.criteria)
             matches, _ = filter_by_baggage(filtered, self.baggage_mode)
-            offers = [offer for result in matches if result.ok
-                      for offer in result.offers if offer.currency == self.currency]
-            if offers:
-                status += f" · пока от {money(min(offer.price for offer in offers), self.currency)}"
+            price = min_price(matches, self.currency)
+            if price is not None:
+                status += f" · пока от {money(price, self.currency)}"
             lines.append(status)
         if not total:
             lines.append(self.footer)
@@ -348,7 +348,7 @@ class Bot:
         self.cloud = CloudUI(self)
         self._icon_ids = icon_ids(settings.cloud_icon_ids) if settings.cloud_cards else {}
         self._icons_retry_at = 0.0
-        self._early_boards: dict[int, int | None] = {}
+        self._early_boards: dict[int, tuple[int, asyncio.Task[None]]] = {}
         if getattr(settings, "phones", None) is not None:
             self.phones = settings.phones
         else:
@@ -880,7 +880,7 @@ class Bot:
         # Попытка остаётся списанной, только если хоть один сайт ответил и поиск дошёл до конца без исключения
         keep_charge = False
         try:
-            enabled_sites = [s for s in self.s.sites if s.enabled]
+            enabled_sites = search_sites(self.s, q)
             header = (
                 f"🔍 <b>Ищу билеты</b>\n"
                 f"{escape(city_name(q.origin))} → {escape(city_name(q.destination))}, {date_ru(q.depart)}"
@@ -908,7 +908,7 @@ class Bot:
             if getattr(self.s, "card_early", False):
                 watch = SiteWatch(
                     updater.on_site_done,
-                    live_site_names(self.s),
+                    [site.name for site in enabled_sites],
                     early_seconds=self.s.card_early_seconds,
                     early_sites=self.s.card_early_sites,
                 )
@@ -920,6 +920,7 @@ class Bot:
             timed_out = False
             search_task: asyncio.Task | None = None
             early: EarlyCard | None = None
+            updates: asyncio.Task[None] | None = None
             preview_task: asyncio.Task | None = None  # П32: строка кэша Aviasales в сообщении ожидания
             try:
                 fresh_cache = getattr(self, "fresh_cache", None)
@@ -947,6 +948,9 @@ class Bot:
                     )
                 if watch is not None:
                     early = await self._early_card_phase(chat_id, req, watch, search_task, t_search0, t_loop0)
+                    if early is not None and early.message_id is not None:
+                        updates = asyncio.create_task(self._watch_price_drops(chat_id, req, watch, early))
+                        self._early_boards[chat_id] = (early.message_id, updates)
                 if self.s.live_safety_seconds > 0:
                     safety_left = self.s.live_safety_seconds
                     if watch is not None:  # часть предохранителя ушла на раннюю карточку
@@ -969,6 +973,10 @@ class Bot:
                         pass
             finally:
                 self._active_searches -= 1
+                # Завершение поиска отменяет даже медленную перерисовку до отправки финала.
+                if updates is not None:
+                    updates.cancel()
+                    await asyncio.gather(updates, return_exceptions=True)
                 preview = await stop_preview(preview_task)  # кэш не ответил к концу поиска — строки уже не будет
                 updater.clear_timed_preview()
 
@@ -981,7 +989,7 @@ class Bot:
                 assert search_task is not None
                 results = search_task.result()
             else:
-                answered_sites = dict(updater.results_by_site)
+                answered_sites = dict(watch.results if watch is not None else updater.results_by_site)
                 results = []
                 for s in enabled_sites:
                     if s.name in answered_sites:
@@ -1008,7 +1016,7 @@ class Bot:
                     total_seconds,
                     results,
                     queue_seconds=0.0,
-                    **card_metrics(early, total_seconds, results, req.criteria, baggage_mode),
+                    **card_metrics(early, total_seconds, results, req.criteria, baggage_mode, q.currency),
                     **preview_metrics(preview),
                 )
 
@@ -1092,6 +1100,9 @@ class Bot:
         """
         filtered_crit, dropped_criteria = apply_criteria(results, req.criteria)
         filtered, dropped_baggage = filter_by_baggage(filtered_crit, req.baggage_mode)
+        # Отбор карточек сравнивает суммы без конвертации. Показываем те же цены, что в минимуме.
+        for result in filtered:
+            result.offers = [o for o in result.offers if o.currency == req.query.currency and o.price > 0]
         hint_line = await self._history_hint_line(req.query, filtered)
         extra = {"pending_sites": pending_sites} if pending_sites else {}
         chunks, flat, pool = build_compact_report(
@@ -1194,13 +1205,9 @@ class Bot:
         """Ранняя карточка по ответившим сайтам; None — показать нечего (после фильтров пусто) или не влезла."""
         # момент «пора», до сборки и отправки — как total_seconds без флага: снят до сборки полной карточки
         seconds = time.monotonic() - t_search0
-        answered = watch.results
-        order = [s.name for s in self.s.sites]
-        results = [answered[name] for name in order if name in answered] + [
-            res for name, res in answered.items() if name not in order
-        ]
-        results = list(assign_ids(results))
-        view = await self._compact_view(req, results, pending_sites=watch.pending())
+        results = list(assign_ids(watch.ordered_results()))
+        pending = watch.pending()
+        view = await self._compact_view(req, results, pending_sites=pending)
         if not view.pool or len(view.chunks) != 1:
             log.info("ранняя карточка отложена, chat_id=%s: билетов %d, частей %d",
                      chat_id, len(view.pool), len(view.chunks))
@@ -1211,7 +1218,7 @@ class Bot:
             self._put_view(chat_id, req, view, session.dialog_id)
         except Exception:
             log.exception("Не удалось сохранить предварительные результаты")
-        shown, sent = await self.cloud.board(chat_id, session.dialog_id, None, pending=len(watch.pending()))
+        shown, sent = await self.cloud.board(chat_id, session.dialog_id, None, pending=len(pending))
         if not shown:
             sent = await self.send(chat_id, view.chunks[0], reply_markup=reply_markup)
         # карточка у человека: дальше ничто не должно вернуть None, иначе в конце уйдёт вторая карточка
@@ -1220,13 +1227,61 @@ class Bot:
             dialog_id=session.dialog_id,
             seconds=seconds,
             sites_ok=sites_with_prices(results),
-            min_price=min_price(view.filtered),
+            min_price=min_price(view.filtered, req.query.currency),
+            board=shown,
             photo=bool(isinstance(sent, dict) and sent.get("photo")),
         )
-        if shown and card.message_id is not None:
-            self._early_boards[chat_id] = card.message_id
         log.info("ранняя карточка, chat_id=%s: %.1f с, сайтов с ценами %d", chat_id, seconds, card.sites_ok)
         return card
+
+    async def _watch_price_drops(
+        self, chat_id: int, req: SearchRequest, watch: SiteWatch, early: EarlyCard,
+    ) -> None:
+        """Обновляет только минимум подходящих цен. Поиск и его таймаут не ждут Telegram."""
+        lowest = early.min_price
+        if lowest is None or early.message_id is None:
+            return
+        # Первый снимок читаем сразу. За время отправки первой карточки могли прийти другие сайты.
+        while pending := watch.pending():
+            watch.changed.clear()
+            results = watch.ordered_results()
+            price = shown_min_price(results, req.criteria, req.baggage_mode, req.query.currency)
+            if price is not None and price < lowest:
+                try:
+                    view = await self._compact_view(req, list(assign_ids(results)), pending_sites=pending)
+                    if not watch.pending():
+                        return
+                    if view.flat and len(view.chunks) == 1:
+                        if await self._edit_early_price(chat_id, req, early, view, len(pending)):
+                            lowest = price
+                except Exception:
+                    log.exception("Не удалось обновить промежуточную цену, поиск продолжается")
+            # Если за время правки поступило несколько ответов, смотрим сразу последний снимок.
+            await watch.changed.wait()
+
+    async def _edit_early_price(
+        self, chat_id: int, req: SearchRequest, early: EarlyCard, view: CompactView, pending: int,
+    ) -> bool:
+        mid = early.message_id
+        if mid is None:
+            return False
+        if early.board:
+            current = self.store.get(chat_id)
+            if not current or current.result_id != early.dialog_id:
+                return False
+            # Рисуем по копии. До успешной правки кнопки ведут к прежней выдаче.
+            snap = replace(current, results=view.filtered, flat=view.flat, pool=view.pool,
+                           initial_count=len(view.flat), history_hint=view.history_hint)
+            page = await self.cloud.board_screen(chat_id, snap, pending=pending)
+            if not page or not await self.cloud.delivery.edit_board(chat_id, page, mid, early.photo):
+                return False
+            view = replace(view, flat=snap.flat)
+        else:
+            markup = self._compact_markup(early.dialog_id, view, req)
+            if not await self._edit_card(chat_id, mid, view.chunks[0], markup):
+                return False
+        self._put_view(chat_id, req, view, early.dialog_id)
+        return True
 
     async def _finish_early_card(self, chat_id: int, early: EarlyCard, view: CompactView) -> None:
         """Ранняя карточка → полная: та же карточка правится (клавиатура на ней), что не влезло — после неё.
@@ -1235,9 +1290,22 @@ class Bot:
         """
         if not view.chunks:
             return
-        # Уже открытый билет или пересадка остаются на экране. Полное табло
-        # тогда уходит отдельным сообщением, сохраняя навигацию в обоих.
-        mid = self._early_boards.get(chat_id, early.message_id)
+        # Кнопку могут нажать и во время подготовки финального изображения.
+        # Отменяется только правка старого сообщения, поиск и отправка итога остаются.
+        if early.message_id is not None and chat_id in self._early_boards:
+            edit = asyncio.create_task(self._publish_final_card(chat_id, early, view, early.message_id))
+            self._early_boards[chat_id] = (early.message_id, edit)
+            try:
+                await edit
+                return
+            except asyncio.CancelledError:
+                if chat_id in self._early_boards:
+                    raise
+        await self._publish_final_card(chat_id, early, view, None)
+
+    async def _publish_final_card(
+        self, chat_id: int, early: EarlyCard, view: CompactView, mid: int | None,
+    ) -> None:
         shown, _ = await self.cloud.board(chat_id, early.dialog_id, mid, photo=early.photo)
         if shown:
             return
@@ -1272,7 +1340,7 @@ class Bot:
             if "not modified" in str(e).lower():
                 log.info("ранняя карточка уже такая, правка не нужна, chat_id=%s", chat_id)
                 return True
-            log.warning("ранняя карточка не поправлена, chat_id=%s: %s — полная уйдёт новым сообщением", chat_id, e)
+            log.warning("не удалось изменить карточку, chat_id=%s: %s", chat_id, e)
             return False
         return True
 
@@ -1376,7 +1444,7 @@ class Bot:
         # Попытка остаётся списанной, только если хоть один сайт ответил и поиск дошёл до конца без исключения
         keep_charge = False
         try:
-            enabled_sites = [s for s in self.s.sites if s.enabled]
+            enabled_sites = search_sites(self.s, q)
             header = (
                 f"🔎 <b>Ищу глубже: жду полную выдачу со всех сайтов, это до 2 минут</b>\n"
                 f"{escape(city_name(q.origin))} → {escape(city_name(q.destination))}, {date_ru(q.depart)}"
@@ -2441,8 +2509,11 @@ class Bot:
         if chat_id is None:
             chat_id = user_id
         message_id = msg.get("message_id")
-        if message_id is not None and self._early_boards.get(chat_id) == message_id:
-            self._early_boards[chat_id] = None
+        board = self._early_boards.get(chat_id)
+        if board is not None and board[0] == message_id:
+            # Пользователь открыл билет или другой экран. Не заменяем его новой ценой.
+            self._early_boards.pop(chat_id)
+            board[1].cancel()
 
         if data.startswith(UI_PREFIXES):
             if cq_id:

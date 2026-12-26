@@ -42,9 +42,9 @@ def test_bad_request(site, case):
 
 
 @pytest.fixture(params=[
-    ("aviasales", ["results_partial_mow_ala.json", "results_final_mow_ala.json"], 10, 3),
+    ("aviasales", ["results_partial_mow_ala.json", "results_final_mow_ala.json"], 10, 6),
     ("kupibilet", ["search_quick_mow_ala.json", "search_full_mow_ala.json"], 12, 8),
-    ("yandex_travel", ["results_cont0_mow_ala.json", "results_cont_last_mow_ala.json"], 12, 12),
+    ("yandex_travel", ["results_cont0_mow_ala.json", "results_cont_last_mow_ala.json"], 12, 15),
     ("ozon_travel", ["search_oneway_kuf_evn_0112_widget.json"], 1, 30),
 ], ids=lambda case: case[0])
 def recorded(monkeypatch, request):

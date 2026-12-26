@@ -17,7 +17,7 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         return default
     try:
         return float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -313,16 +313,83 @@ def results_complete(snapshot: Snapshot | None) -> bool:
     return False
 
 
+def _included(count: Any) -> bool | None:
+    """Нулевое количество указано явно. Пропущенное или битое значение неизвестно."""
+    value = _safe_float(count, -1.0)
+    if value < 0 or not value.is_integer():
+        return None
+    return value > 0
+
+
+def _baggage(terms: Any, indices: list[int]) -> str | None:
+    """Багаж должен входить в тариф на всех перелётах в обе стороны."""
+    if not isinstance(terms, dict) or not indices:
+        return None
+    unknown = False
+    for idx in indices:
+        term = terms.get(str(idx), terms.get(idx))
+        has_bag = _included(term.get("total_baggage_count")) if isinstance(term, dict) else None
+        if has_bag is False:
+            return "без багажа"
+        if has_bag is None:
+            unknown = True
+    return None if unknown else "с багажом"
+
+
+def _carry_on(terms: Any, idx: int) -> str | None:
+    """Ручная кладь на первом перелёте туда у выбранного продавца."""
+    if not isinstance(terms, dict):
+        return None
+    term = terms.get(str(idx), terms.get(idx))
+    hand = term.get("handbags") if isinstance(term, dict) else None
+    if not isinstance(hand, dict):
+        return None
+    included = _included(hand.get("count"))
+    if included is None:
+        return None
+    return "ручная кладь есть" if included else "ручная кладь нет"
+
+
+def _cheapest_by_baggage(
+    proposals: list[Any], indices: list[int],
+) -> dict[str | None, tuple[int, dict[str, Any]]]:
+    """Выбираем минимумы по условиям до применения пользовательского фильтра."""
+    best: dict[str | None, tuple[int, dict[str, Any]]] = {}
+    for prop in proposals:
+        if not isinstance(prop, dict) or not isinstance(prop.get("price"), dict):
+            continue
+        try:
+            price = round(_safe_float(prop["price"].get("value")))
+        except (ValueError, OverflowError):
+            continue
+        if price <= 0:
+            continue
+        baggage = _baggage(prop.get("flight_terms"), indices)
+        if baggage not in best or price < best[baggage][0]:
+            best[baggage] = price, prop
+    return best
+
+
+_TicketFares = dict[str | None, tuple[tuple[int, float], Offer]]
+
+
+def _store_fare(fares: _TicketFares, priority: tuple[int, float], offer: Offer) -> None:
+    """Порции обновляют каждый тариф независимо, включая отдельный cheapest_ticket."""
+    previous = fares.get(offer.baggage)
+    if previous is None or priority > previous[0] or (priority == previous[0] and offer.price <= previous[1].price):
+        fares[offer.baggage] = priority, offer
+
+
 @register_parser("aviasales")
 def parse_aviasales(snapshot: Snapshot, query: Query) -> list[Offer]:
     """Разбирает XHR-ответы Aviasales (/search/v3.2/results) из snapshot в список Offer."""
     if not snapshot or not snapshot.json_payloads:
         return []
 
-    # Словарь дедупликации: ticket_key -> (priority, Offer)
+    # Словарь дедупликации: ticket_key -> условия багажа -> (priority, Offer)
     # Приоритет определяется порядком прихода ответа в snapshot.json_payloads,
     # а запасным признаком служит last_update_timestamp (ts == 0 означает финальный).
-    tickets_by_key: dict[str, tuple[tuple[int, float], Offer]] = {}
+    tickets_by_key: dict[str, _TicketFares] = {}
     id_to_ticket_key: dict[str, str] = {}
     unkeyed_offers: list[Offer] = []
     total = made = 0  # билетов в выдаче и сколько из них собрано (кривые пропускаем)
@@ -383,38 +450,11 @@ def parse_aviasales(snapshot: Snapshot, query: Query) -> list[Offer]:
                 if not isinstance(t, dict):
                     continue
                 try:
-                    # 1. Поиск самого дешевого предложения (proposal)
                     proposals = t.get("proposals")
                     if not isinstance(proposals, list) or not proposals:
                         continue
 
-                    cheapest_prop = None
-                    best_price = None
-                    for p in proposals:
-                        if not isinstance(p, dict):
-                            continue
-                        p_price = p.get("price")
-                        if not isinstance(p_price, dict):
-                            continue
-                        raw_val = p_price.get("value")
-                        if isinstance(raw_val, bool):
-                            continue
-                        try:
-                            val_int = int(round(float(raw_val)))
-                        except (TypeError, ValueError):
-                            continue
-                        if val_int <= 0:
-                            continue
-                        if best_price is None or val_int < best_price:
-                            best_price = val_int
-                            cheapest_prop = p
-
-                    if cheapest_prop is None or best_price is None:
-                        continue
-
-                    currency = str(cheapest_prop.get("price", {}).get("currency_code") or query.currency or "RUB").upper()
-
-                    # 2. Сегменты и перелёты
+                    # Маршрут разбирается один раз для всех предложений по билету.
                     segments = t.get("segments")
                     if not isinstance(segments, list):
                         continue
@@ -454,67 +494,9 @@ def parse_aviasales(snapshot: Snapshot, query: Query) -> list[Offer]:
                         back_leg = None
                         all_flight_legs = info0["sorted_legs"]
 
-                    # 3. Багаж
-                    flight_terms = cheapest_prop.get("flight_terms") or {}
-                    b_counts: list[int] = []
-                    if isinstance(flight_terms, dict):
-                        for f_idx, _ in all_flight_legs:
-                            term = flight_terms.get(str(f_idx))
-                            if term is None:
-                                term = flight_terms.get(f_idx)
-                            if isinstance(term, dict):
-                                raw_b = term.get("total_baggage_count", 0)
-                                if isinstance(raw_b, bool):
-                                    b_counts.append(0)
-                                else:
-                                    try:
-                                        b_counts.append(int(raw_b or 0))
-                                    except (TypeError, ValueError):
-                                        b_counts.append(0)
-                            else:
-                                b_counts.append(0)
-
-                    has_baggage = bool(b_counts) and all(c > 0 for c in b_counts)
-                    baggage = "с багажом" if has_baggage else "без багажа"
-
-                    # 4. Ручная кладь по первому перелёту туда
-                    carry_on = None
-                    if isinstance(flight_terms, dict):
-                        first_f_idx = info0["first_f_idx"]
-                        term0 = flight_terms.get(str(first_f_idx))
-                        if term0 is None:
-                            term0 = flight_terms.get(first_f_idx)
-                        if isinstance(term0, dict):
-                            hb = term0.get("handbags")
-                            if isinstance(hb, dict) and "count" in hb:
-                                raw_cnt = hb.get("count")
-                                if not isinstance(raw_cnt, bool) and raw_cnt is not None:
-                                    try:
-                                        cnt = int(raw_cnt)
-                                        carry_on = "ручная кладь есть" if cnt > 0 else "ручная кладь нет"
-                                    except (TypeError, ValueError):
-                                        carry_on = None
-
-                    offer = Offer(
-                        site="aviasales",
-                        price=best_price,
-                        currency=currency,
-                        airline=info0["airline"],
-                        depart_time=info0["depart_time"],
-                        arrive_time=info0["arrive_time"],
-                        duration=info0["duration"],
-                        transfers=info0["transfers"],
-                        baggage=baggage,
-                        url=snapshot.url or None,
-                        flight_numbers=info0["flight_numbers"],
-                        aircraft=info0["aircraft"],
-                        layovers=info0["layovers"],
-                        layover_times=info0["layover_times"],
-                        depart_at=info0["depart_at"],
-                        arrive_at=info0["arrive_at"],
-                        carry_on=carry_on,
-                        back=back_leg,
-                    )
+                    fares = _cheapest_by_baggage(proposals, [idx for idx, _ in all_flight_legs])
+                    if not fares:
+                        continue
 
                     # Дедупликация по signature (или clean_id) + маршруту обоих плеч
                     raw_id = t.get("id")
@@ -544,30 +526,47 @@ def parse_aviasales(snapshot: Snapshot, query: Query) -> list[Offer]:
                         if sig and id_key in id_to_ticket_key:
                             prev_canonical = id_to_ticket_key[id_key]
                             if prev_canonical != ticket_key and prev_canonical in tickets_by_key:
-                                tickets_by_key[ticket_key] = tickets_by_key.pop(prev_canonical)
+                                target = tickets_by_key.setdefault(ticket_key, {})
+                                for priority, old_offer in tickets_by_key.pop(prev_canonical).values():
+                                    _store_fare(target, priority, old_offer)
                             id_to_ticket_key[id_key] = ticket_key
                         elif not sig and id_key in id_to_ticket_key:
                             ticket_key = id_to_ticket_key[id_key]
                         else:
                             id_to_ticket_key[id_key] = ticket_key
 
-                    if ticket_key:
-                        prev = tickets_by_key.get(ticket_key)
-                        if (
-                            prev is None
-                            or current_priority > prev[0]
-                            or (current_priority == prev[0] and offer.price <= prev[1].price)
-                        ):
-                            tickets_by_key[ticket_key] = (current_priority, offer)
-                    else:
-                        unkeyed_offers.append(offer)
+                    for baggage, (price, prop) in fares.items():
+                        offer = Offer(
+                            site="aviasales",
+                            price=price,
+                            currency=str(prop["price"].get("currency_code") or query.currency or "RUB").upper(),
+                            airline=info0["airline"],
+                            depart_time=info0["depart_time"],
+                            arrive_time=info0["arrive_time"],
+                            duration=info0["duration"],
+                            transfers=info0["transfers"],
+                            baggage=baggage,
+                            url=snapshot.url or None,
+                            flight_numbers=info0["flight_numbers"],
+                            aircraft=info0["aircraft"],
+                            layovers=info0["layovers"],
+                            layover_times=info0["layover_times"],
+                            depart_at=info0["depart_at"],
+                            arrive_at=info0["arrive_at"],
+                            carry_on=_carry_on(prop.get("flight_terms"), info0["first_f_idx"]),
+                            back=back_leg,
+                        )
+                        if ticket_key:
+                            _store_fare(tickets_by_key.setdefault(ticket_key, {}), current_priority, offer)
+                        else:
+                            unkeyed_offers.append(offer)
                     made += 1
 
                 except Exception:
                     # Битые билеты пропускаем, не падая
                     continue
 
-    all_offers = [offer for _, offer in tickets_by_key.values()] + unkeyed_offers
+    all_offers = [offer for fares in tickets_by_key.values() for _, offer in fares.values()] + unkeyed_offers
     all_offers.sort(key=lambda o: o.price)
     return ParsedOffers(all_offers, total=total, skipped=total - made)
 

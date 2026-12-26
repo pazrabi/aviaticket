@@ -33,18 +33,14 @@
 - '0p0p0p' — 0 мест багажа и 0 мест ручной клади;
 - '1p1p23p' — 1 место багажа (до 23 кг), 1 место ручной клади;
 - '1p1pN' — 1 место багажа без явного лимита веса.
-Тариф считается 'с багажом', если в выбранном самом дешёвом предложении хотя бы для одного
-сегмента маршрута (`baggage[0]`) число мест багажа > 0 (первая цифра кода > 0). Если поле
-`baggage` отсутствует или пусто, используется флаг `companyTariffs.baggageAllowed` первого рейса.
-Во всех остальных случаях тариф считается 'без багажа'.
+Багаж должен быть включён на всех сегментах в обоих направлениях. При отсутствии кодов
+проверяем companyTariffs каждого рейса. Неизвестные условия отмечаем отдельно.
 
 Дедупликация тарифов и порций:
 ------------------------------
-Каждая порция пагинации содержит свои предложения. При повторной подаче одной и той же порции
-(например, повторные сетевые ответы) порции дедуплицируются по их сигнатуре (cont, progress, fares_sig).
-Внутри каждой порции тарифы группируются по ключу маршрута `route` с сохранением предложения
-с минимальной стоимостью. Между порциями сохраняются предложения обеих порций (что обеспечивает
-строгое соответствие числу тарифов 6 в отдельных фикстурах и 12 при объединении).
+Повторные идентичные ответы пропускаем. Из всех остальных порций выбираем для каждого
+маршрута отдельные минимумы с багажом, без него и без данных о багаже. Если у порции
+с теми же маршрутами изменились тарифы, учитываем и её.
 
 Эмпирический признак полноты выдачи (results_complete):
 ------------------------------------------------------
@@ -56,6 +52,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone, timedelta
+from functools import lru_cache
 import json
 import logging
 import re
@@ -71,67 +68,57 @@ from .travelpayouts import format_duration
 
 logger = logging.getLogger(__name__)
 
-_BAGGAGE_PIECES_RE = re.compile(r"^(\d+)[a-zA-Z]")
+_BAGGAGE_PIECES_RE = re.compile(r"(\d+)[pd]\d+[pd](?:\d+[pd]|N)")
 _CARRY_ON_PIECES_RE = re.compile(r"^\d+[a-zA-Z](\d+)")
+_Route = tuple[tuple[str, ...], ...]
 
 
-def _parse_baggage_pieces(code: str) -> int:
-    """Извлекает число мест багажа из строки тарифа (например, '0d1d15d' -> 0, '1p1p23p' -> 1)."""
-    if not code or not isinstance(code, str):
-        return 0
-    m = _BAGGAGE_PIECES_RE.match(code)
-    if m:
-        try:
-            return int(m.group(1))
-        except (ValueError, TypeError):
-            return 0
-    return 0
+@lru_cache(maxsize=128)
+def _code_includes_baggage(code: str) -> bool | None:
+    match = _BAGGAGE_PIECES_RE.fullmatch(code)
+    return bool(match[1].lstrip("0")) if match else None
 
 
-def _has_baggage(
-    best_price: dict[str, Any],
-    first_flight: dict[str, Any] | None,
-    company_tariffs: dict[Any, dict[str, Any]],
-    is_roundtrip: bool = False,
-) -> bool:
-    """Определяет, включен ли багаж в выбранное ценовое предложение."""
-    baggage_data = best_price.get("baggage")
-    if is_roundtrip:
-        if (
-            isinstance(baggage_data, list)
-            and len(baggage_data) >= 2
-            and isinstance(baggage_data[0], list)
-            and isinstance(baggage_data[1], list)
-            and baggage_data[0]
-            and baggage_data[1]
-        ):
-            for leg in (baggage_data[0], baggage_data[1]):
-                for code in leg:
-                    if not isinstance(code, str) or _parse_baggage_pieces(code) <= 0:
-                        return False
-            return True
-        return False
+def _baggage_label(
+    price: dict[str, Any],
+    route: _Route,
+    flights: dict[str, Any],
+    company_tariffs: dict[str, dict[str, Any]],
+) -> str | None:
+    """Багаж включён в стоимость поездки, только если он есть на каждом рейсе."""
+    data = price.get("baggage")
+    if data is None or data == [] or data == [[], []] or data == [[]]:
+        # У пустой нормы нет условий по сегментам. Проверяем справочник всех рейсов.
+        unknown = False
+        for leg in route:
+            for key in leg:
+                tariff_id = flights.get(key, {}).get("companyTariff")
+                tariff = company_tariffs.get(str(tariff_id)) if type(tariff_id) in (str, int) else None
+                allowed = tariff.get("baggageAllowed") if tariff else None
+                if allowed is False:
+                    return "без багажа"
+                if allowed is not True:
+                    unknown = True
+        return None if unknown else "с багажом"
 
-    if (
-        isinstance(baggage_data, list)
-        and len(baggage_data) > 0
-        and isinstance(baggage_data[0], list)
-        and baggage_data[0]
-    ):
-        for code in baggage_data[0]:
-            if isinstance(code, str) and _parse_baggage_pieces(code) > 0:
-                return True
-        return False
-
-    # Запасной вариант: проверяем companyTariffs первого рейса
-    if first_flight and isinstance(first_flight, dict):
-        tariff_id = first_flight.get("companyTariff")
-        if tariff_id is not None and tariff_id in company_tariffs:
-            ct = company_tariffs[tariff_id]
-            if isinstance(ct, dict) and ct.get("baggageAllowed") is True:
-                return True
-
-    return False
+    if not isinstance(data, list):
+        return None
+    unknown = False
+    for i, leg in enumerate(route):
+        codes = data[i] if i < len(data) else None
+        if not isinstance(codes, list) or len(codes) > len(leg):
+            unknown = True
+            continue
+        if len(codes) < len(leg):
+            # Пропуски не отменяют явный ноль на другом перелёте.
+            unknown = True
+        for code in codes:
+            allowed = _code_includes_baggage(code) if isinstance(code, str) else None
+            if allowed is False:
+                return "без багажа"
+            if allowed is None:
+                unknown = True
+    return None if unknown else "с багажом"
 
 
 def _get_carry_on(best_price: dict[str, Any]) -> str | None:
@@ -526,7 +513,6 @@ def _parse_leg(
     arrive_at = _format_iso_datetime(arr_local)
 
     return {
-        "f0": f0,
         "airline": airline,
         "depart_time": depart_time,
         "arrive_time": arrive_time,
@@ -763,7 +749,7 @@ def _parse_yandex_travel_text_rt(text: str, query: Query) -> list[Offer]:
             arrive_time=leg1["arr_time"],
             duration=leg1["dur"],
             transfers=leg1["transfers"],
-            baggage="без багажа",
+            baggage=None,  # Текстовая карточка не подтверждает условия сдаваемого багажа.
             carry_on=carry_on,
             layovers=leg1["layovers"],
             depart_at=dep_at,
@@ -925,7 +911,7 @@ def _parse_yandex_travel_text(text: str | None, query: Query | None) -> list[Off
             arrive_time=arr_time,
             duration=dur_str,
             transfers=transfers_count,
-            baggage="без багажа",
+            baggage=None,  # Текстовая карточка не подтверждает условия сдаваемого багажа.
             carry_on=carry_on,
             url=None,
             flight_numbers=None,
@@ -953,16 +939,17 @@ def parse_yandex_travel(snapshot: Snapshot, query: Query) -> list[Offer]:
     flights_ref: dict[str, Any] = {}
     companies_ref: dict[Any, dict[str, Any]] = {}
     avia_companies_ref: dict[Any, dict[str, Any]] = {}
-    company_tariffs_ref: dict[Any, dict[str, Any]] = {}
+    company_tariffs_ref: dict[str, dict[str, Any]] = {}
     stations_ref: dict[Any, dict[str, Any]] = {}
     settlements_ref: dict[Any, dict[str, Any]] = {}
 
-    valid_chunks: list[dict[str, Any]] = []
-    seen_portions: set[Any] = set()
+    fares: list[Any] = []
+    seen_bodies: set[str] = set()
 
     for url, body in (snapshot.json_payloads or []):
-        if "/api/avia/search/results" not in url:
+        if "/api/avia/search/results" not in url or not isinstance(body, str) or body in seen_bodies:
             continue
+        seen_bodies.add(body)
         try:
             raw_data = json.loads(body)
         except Exception:
@@ -1006,14 +993,13 @@ def parse_yandex_travel(snapshot: Snapshot, query: Query) -> list[Offer]:
                             avia_companies_ref[ac.get("id", k)] = ac
 
                 company_tariffs = ref.get("companyTariffs")
-                if isinstance(company_tariffs, list):
-                    for ct in company_tariffs:
-                        if isinstance(ct, dict) and "id" in ct:
-                            company_tariffs_ref[ct["id"]] = ct
-                elif isinstance(company_tariffs, dict):
-                    for k, ct in company_tariffs.items():
-                        if isinstance(ct, dict):
-                            company_tariffs_ref[ct.get("id", k)] = ct
+                if isinstance(company_tariffs, (list, dict)):
+                    items = (company_tariffs.items() if isinstance(company_tariffs, dict)
+                             else ((None, ct) for ct in company_tariffs))
+                    for k, ct in items:
+                        tariff_id = ct.get("id", k) if isinstance(ct, dict) else None
+                        if type(tariff_id) in (str, int):
+                            company_tariffs_ref[str(tariff_id)] = ct
 
                 stations = ref.get("stations")
                 if isinstance(stations, list):
@@ -1035,207 +1021,83 @@ def parse_yandex_travel(snapshot: Snapshot, query: Query) -> list[Offer]:
                         if isinstance(se, dict):
                             settlements_ref[se.get("id", k)] = se
 
-            # Дедупликация повторной подачи одной и той же порции
-            cont = data.get("cont")
-            prog = data.get("progress") if isinstance(data.get("progress"), dict) else {}
-            fares_raw = (
-                data.get("variants", {}).get("fares")
-                if isinstance(data.get("variants"), dict)
-                else None
-            )
-
-            fares_sig_list: list[tuple[tuple[str, ...], ...]] = []
-            if isinstance(fares_raw, list):
-                for fare in fares_raw:
-                    if not isinstance(fare, dict):
-                        continue
-                    route = fare.get("route")
-                    if isinstance(route, list):
-                        legs: list[tuple[str, ...]] = []
-                        for leg in route:
-                            if isinstance(leg, list):
-                                legs.append(tuple(str(k) for k in leg if k is not None))
-                        fares_sig_list.append(tuple(legs))
-            fares_sig = tuple(fares_sig_list)
-
-            # Безопасное формирование идентификатора порции с защитой от unhashable типов
-            cur_prog = prog.get("current")
-            all_prog = prog.get("all")
-            cur_str = str(cur_prog) if cur_prog is not None else None
-            all_str = str(all_prog) if all_prog is not None else None
-            portion_id = (str(cont) if cont is not None else None, cur_str, all_str, fares_sig)
-
-            if portion_id in seen_portions:
-                continue
-            seen_portions.add(portion_id)
-            valid_chunks.append(data)
+            variants = data.get("variants")
+            if isinstance(variants, dict) and isinstance(variants.get("fares"), list):
+                fares.extend(variants["fares"])
         except Exception:
             continue
 
     is_roundtrip = query.return_date is not None
+    total = skipped = 0
+    # Маршрут разбираем один раз, даже если его вернули несколько раз с разными ценами.
+    best: dict[_Route, dict[str | None, tuple[int, dict[str, Any]]]] = {}
+    counts: dict[_Route, int] = {}
+    for fare in fares:
+        total += 1
+        if not isinstance(fare, dict):
+            skipped += 1
+            continue
+        route = fare.get("route")
+        prices = fare.get("prices")
+        if not isinstance(route, list) or not isinstance(prices, list):
+            skipped += 1
+            continue
+        if not route or not route[0] or (is_roundtrip and (len(route) < 2 or not route[1])):
+            skipped += 1
+            continue
+        if any(not isinstance(leg, list) or None in leg for leg in route):
+            skipped += 1
+            continue
+        route_key = tuple(tuple(str(k) for k in leg) for leg in route)
+        requested_legs = route_key[:2] if is_roundtrip else route_key[:1]
+        accepted = False
+        for p in prices:
+            if not isinstance(p, dict) or not isinstance(p.get("tariff"), dict):
+                continue
+            value = p["tariff"].get("value")
+            if isinstance(value, bool):
+                continue
+            try:
+                price = int(round(float(value)))
+            except (ValueError, TypeError, OverflowError):
+                continue
+            if price <= 0:
+                continue
+            baggage = _baggage_label(p, requested_legs, flights_ref, company_tariffs_ref)
+            choices = best.setdefault(route_key, {})
+            if baggage not in choices or price < choices[baggage][0]:
+                choices[baggage] = (price, p)
+            accepted = True
+        if accepted:
+            counts[route_key] = counts.get(route_key, 0) + 1
+        else:
+            skipped += 1
+
     offers: list[Offer] = []
-    total = skipped = 0  # тарифов в выдаче и сколько пропущено (кривые)
-
-    for data in valid_chunks:
-        variants = data.get("variants")
-        if not isinstance(variants, dict):
-            continue
-        fares = variants.get("fares")
-        if not isinstance(fares, list):
-            continue
-        total += len(fares)
-        accepted = 0
-
-        # Внутри порции дедуплицируем тарифы по ключу route (учитывая оба плеча),
-        # сохраняя предложение с наименьшей ценой
-        best_fares_for_chunk: dict[tuple, tuple[int, dict[str, Any], tuple[tuple[str, ...], ...]]] = {}
-
-        for fare in fares:
-            if not isinstance(fare, dict):
+    references = (flights_ref, companies_ref, avia_companies_ref, stations_ref, settlements_ref)
+    for route_key, choices in best.items():
+        try:
+            out_info = _parse_leg(route_key[0], *references)
+            back_info = _parse_leg(route_key[1], *references) if is_roundtrip else None
+            if not out_info or (is_roundtrip and not back_info):
+                skipped += counts[route_key]
                 continue
-            try:
-                route = fare.get("route")
-                if not isinstance(route, list) or not route:
-                    continue
-
-                legs_key: list[tuple[str, ...]] = []
-                for leg in route:
-                    if isinstance(leg, list):
-                        filtered_leg = tuple(str(k) for k in leg if k is not None)
-                        legs_key.append(filtered_leg)
-
-                if is_roundtrip:
-                    if len(legs_key) < 2 or not legs_key[0] or not legs_key[1]:
-                        continue
-                else:
-                    if not legs_key or not legs_key[0]:
-                        continue
-
-                route_key = tuple(legs_key)
-
-                prices = fare.get("prices")
-                if not isinstance(prices, list) or not prices:
-                    continue
-
-                best_prop: dict[str, Any] | None = None
-                best_price: int | None = None
-                for p in prices:
-                    if not isinstance(p, dict):
-                        continue
-                    tariff = p.get("tariff")
-                    if not isinstance(tariff, dict):
-                        continue
-                    val = tariff.get("value")
-                    if val is None or isinstance(val, bool):
-                        continue
-                    try:
-                        val_int = int(round(float(val)))
-                    except (ValueError, TypeError):
-                        continue
-                    if val_int <= 0:
-                        continue
-                    if best_price is None or val_int < best_price:
-                        best_price = val_int
-                        best_prop = p
-
-                if best_price is None or best_prop is None:
-                    continue
-
-                if (
-                    route_key not in best_fares_for_chunk
-                    or best_price < best_fares_for_chunk[route_key][0]
-                ):
-                    best_fares_for_chunk[route_key] = (best_price, best_prop, route_key)
-                accepted += 1
-            except Exception:
-                continue
-
-        built_from = len(offers)
-        for (price, best_prop, route_key) in best_fares_for_chunk.values():
-            try:
-                out_leg = route_key[0]
-                out_info = _parse_leg(
-                    out_leg,
-                    flights_ref,
-                    companies_ref,
-                    avia_companies_ref,
-                    stations_ref,
-                    settlements_ref,
-                )
-                if not out_info:
-                    continue
-
-                back_leg_obj: Leg | None = None
-                if is_roundtrip:
-                    back_leg = route_key[1]
-                    back_info = _parse_leg(
-                        back_leg,
-                        flights_ref,
-                        companies_ref,
-                        avia_companies_ref,
-                        stations_ref,
-                        settlements_ref,
-                    )
-                    if not back_info:
-                        continue
-                    back_leg_obj = Leg(
-                        airline=back_info["airline"],
-                        depart_time=back_info["depart_time"],
-                        arrive_time=back_info["arrive_time"],
-                        duration=back_info["duration"],
-                        transfers=back_info["transfers"],
-                        flight_numbers=back_info["flight_numbers"],
-                        aircraft=back_info["aircraft"],
-                        layovers=back_info["layovers"],
-                        layover_times=back_info["layover_times"],
-                        depart_at=back_info["depart_at"],
-                        arrive_at=back_info["arrive_at"],
-                    )
-
-                curr = best_prop.get("tariff", {}).get("currency")
-                if str(curr).upper() in ("RUR", "RUB"):
-                    currency = "RUB"
-                else:
-                    currency = str(curr or query.currency or "RUB").upper()
-
-                baggage = (
-                    "с багажом"
-                    if _has_baggage(
-                        best_prop,
-                        out_info["f0"],
-                        company_tariffs_ref,
-                        is_roundtrip=is_roundtrip,
-                    )
-                    else "без багажа"
-                )
-                carry_on = _get_carry_on(best_prop)
-
+            for baggage, (price, proposal) in choices.items():
+                curr = str(proposal["tariff"].get("currency") or query.currency or "RUB").upper()
                 offers.append(
                     Offer(
                         site="yandex_travel",
                         price=price,
-                        currency=currency,
-                        airline=out_info["airline"],
-                        depart_time=out_info["depart_time"],
-                        arrive_time=out_info["arrive_time"],
-                        duration=out_info["duration"],
-                        transfers=out_info["transfers"],
+                        currency="RUB" if curr == "RUR" else curr,
                         baggage=baggage,
-                        url=None,
-                        flight_numbers=out_info["flight_numbers"],
-                        aircraft=out_info["aircraft"],
-                        layovers=out_info["layovers"],
-                        layover_times=out_info["layover_times"],
-                        depart_at=out_info["depart_at"],
-                        arrive_at=out_info["arrive_at"],
-                        carry_on=carry_on,
-                        back=back_leg_obj,
+                        carry_on=_get_carry_on(proposal),
+                        back=Leg(**back_info) if back_info else None,
+                        **out_info,
                     )
                 )
-            except Exception:
-                continue
-        # кривые тарифы порции + маршруты, из которых не собрался билет
-        skipped += len(fares) - accepted + len(best_fares_for_chunk) - (len(offers) - built_from)
+        except Exception:
+            # Статистика пропусков считает исходные элементы fares, а не варианты багажа.
+            skipped += counts[route_key]
 
     if offers:
         offers.sort(key=lambda o: o.price)

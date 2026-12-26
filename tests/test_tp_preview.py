@@ -56,6 +56,7 @@ TP_FETCH = "avia.parsers.travelpayouts.fetch_travelpayouts"
 class Answer:
     at: float  # секунд прода от старта поиска
     kind: str = "price"  # price — цены; empty — без билетов; error — ошибка сайта
+    baggage: str | None = None
 
 
 # первый сайт — к 10 с: кэш (1 с) заведомо раньше; aviasales — последний и самый дешёвый
@@ -106,7 +107,7 @@ RT_PAYLOAD = {
 
 def site_result(site: str, answer: Answer) -> SiteResult:
     if answer.kind == "price":
-        return SiteResult(site, True, [Offer(site, PRICES[site], airline=f"{site}air")], elapsed=answer.at)
+        return SiteResult(site, True, [Offer(site, PRICES[site], airline=f"{site}air", baggage=answer.baggage)], elapsed=answer.at)
     if answer.kind == "empty":
         return SiteResult(site, True, [], elapsed=answer.at)
     return SiteResult(site, False, [], error="таймаут", elapsed=answer.at)
@@ -693,15 +694,18 @@ async def test_filters_leave_nothing_in_cache_no_line(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_baggage_not_filtered_cache_has_no_baggage_data(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["with", "without"])
+async def test_explicit_baggage_skips_unverified_cache(tmp_path, monkeypatch, mode):
     bot = make_bot(tmp_path, preview=True)
 
-    await run(bot, monkeypatch, PLAN, FakeCache(at=1), baggage_mode="with")
+    cache = FakeCache(at=1)
+    label = "с багажом" if mode == "with" else "без багажа"
+    plan = {**PLAN, "aviasales": Answer(45, baggage=label)}
+    await run(bot, monkeypatch, plan, cache, baggage_mode=mode)
+    assert last_search_row(tmp_path)["full_min_price"] == PRICES["aviasales"]
 
-    assert all(o.baggage is None for o in CACHE)  # о багаже кэш не знает
-    shown = preview_shown(bot)
-    assert shown and money(CACHE_MIN, "RUB") in shown[0][1][shown[0][2]]
-    assert last_search_row(tmp_path)["preview_min_price"] == CACHE_MIN
+    assert not cache.calls and not preview_shown(bot)
+    assert last_search_row(tmp_path)["preview_min_price"] is None
     assert_search_closed(bot)
 
 

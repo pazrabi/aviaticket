@@ -41,16 +41,11 @@ def test_parse_tutu_first_fixture_count_and_fields():
     snap = make_snapshot([(API_URL, load_fixture_text("offers_first_mow_ala.json"))])
     offers = parse_tutu(snap, q)
 
-    # В фикстуре ровно 4 предложения
-    assert len(offers) == 4
-
-    # Цены в рублях проверены вручную по amount/100 из фикстуры:
-    # 1875400 / 100 = 18754
-    # 1899100 / 100 = 18991
-    # 1942300 / 100 = 19423
-    # 2324000 / 100 = 23240
-    assert [o.price for o in offers] == [18754, 18991, 19423, 23240]
-    assert [o.price for o in offers] == sorted([o.price for o in offers])
+    # Четыре маршрута. Из 13 тарифов остаётся по минимуму с багажом и без него.
+    assert len(offers) == 8
+    assert [o.price for o in offers if o.baggage == "без багажа"] == [18754, 18991, 19423, 23240]
+    assert [o.price for o in offers if o.baggage == "с багажом"] == [22162, 22701, 25566, 27188]
+    assert [o.price for o in offers] == sorted(o.price for o in offers)
 
     # Первое предложение (самое дешёвое, S7 Airlines)
     first = offers[0]
@@ -88,10 +83,10 @@ def test_parse_tutu_last_fixture_count_and_fields():
     snap = make_snapshot([(API_URL, load_fixture_text("offers_last_mow_ala.json"))])
     offers = parse_tutu(snap, q)
 
-    assert len(offers) == 4
-    # Цены вручную: 19423, 26178, 29110, 31687
-    assert [o.price for o in offers] == [19423, 26178, 29110, 31687]
-    assert [o.price for o in offers] == sorted([o.price for o in offers])
+    assert len(offers) == 8
+    assert [o.price for o in offers if o.baggage == "без багажа"] == [19423, 26178, 29110, 31687]
+    assert [o.price for o in offers if o.baggage == "с багажом"] == [22162, 30035, 32956, 40643]
+    assert [o.price for o in offers] == sorted(o.price for o in offers)
 
     # Первое предложение (SCAT Air)
     first = offers[0]
@@ -108,8 +103,8 @@ def test_parse_tutu_last_fixture_count_and_fields():
         "&pin=11b87c7c4a18b6da0521677fb6950fd4-b9cdc7c035a35fabee421917ba2dcf33"
     )
 
-    # Четвёртое предложение (Победа с 2 пересадками, 3 сегмента)
-    fourth = offers[3]
+    # Четвёртый маршрут (Победа с 2 пересадками, 3 сегмента)
+    fourth = offers[5]
     assert fourth.price == 31687
     assert fourth.airline == "Победа"
     assert fourth.depart_time == "23:25"
@@ -120,34 +115,47 @@ def test_parse_tutu_last_fixture_count_and_fields():
 
 
 def test_parse_tutu_baggage_detection():
-    """Проверка определения багажа: 'без багажа' по умолчанию и 'с багажом' при baggageKg/baggagePc > 0."""
+    """На маршруте с пересадкой проверяем оба сегмента даже при билете в одну сторону."""
     q = Query("MOW", "ALA", date(2026, 12, 12))
     data = json.loads(load_fixture_text("offers_first_mow_ala.json"))
-
-    # В исходной фикстуре все самые дешёвые варианты без багажа
-    snap_orig = make_snapshot([(API_URL, json.dumps(data))])
-    offers_orig = parse_tutu(snap_orig, q)
-    assert all(o.baggage == "без багажа" for o in offers_orig)
-
-    # Модифицируем условия тарифа для первого сегмента первого предложения, чтобы включить багаж
     chunk = data[0]
-    # Находим condition_id для первого тарифа
-    actual_offers = chunk["offers"]["actual"]
-    first_offer = next(iter(actual_offers.values()))
-    first_variant = first_offer["offerVariants"][0]
-    first_fa_hash = next(iter(first_variant["fareApplications"].values()))[0]
-    cond_id = chunk["dictionary"]["common"]["fareApplications"][first_fa_hash]["segmentConditions"]
+    first = next(iter(chunk["offers"]["actual"].values()))
+    basic, plus = first["offerVariants"]
+    first["offerVariants"] = [plus]
+    fares = plus["fareApplications"]
+    segment, other = fares
 
-    # Устанавливаем 23 кг багажа
-    chunk["dictionary"]["avia"]["conditions"][cond_id]["baggageKg"] = {"defined": True, "value": 23}
-    chunk["dictionary"]["avia"]["conditions"][cond_id]["baggagePc"] = {"defined": True, "value": 1}
+    def baggage():
+        snap = make_snapshot([(API_URL, json.dumps(data))])
+        return next(o.baggage for o in parse_tutu(snap, q) if o.price == 22162)
 
-    snap_with_luggage = make_snapshot([(API_URL, json.dumps(data))])
-    offers_luggage = parse_tutu(snap_with_luggage, q)
+    assert baggage() == "с багажом"
+    del fares[segment]
+    assert baggage() is None
+    fares[segment] = basic["fareApplications"][segment]
+    assert baggage() == "без багажа"
+    del fares[other]
+    assert baggage() == "без багажа"
+    del plus["fareApplications"]
+    assert baggage() is None
 
-    matching = [o for o in offers_luggage if o.price == 19423]
-    assert len(matching) == 1
-    assert matching[0].baggage == "с багажом"
+
+def test_parse_tutu_undefined_baggage_preserves_confirmed_fare():
+    q = Query("MOW", "ALA", date(2026, 12, 12))
+    data = json.loads(load_fixture_text("offers_first_mow_ala.json"))
+    chunk = data[0]
+    direct = next(o for o in chunk["offers"]["actual"].values() if len(o["offerVariants"]) == 5)
+    basic = direct["offerVariants"][0]
+    fare_id = next(iter(basic["fareApplications"].values()))[0]
+    condition_id = chunk["dictionary"]["common"]["fareApplications"][fare_id]["segmentConditions"]
+    condition = chunk["dictionary"]["avia"]["conditions"][condition_id]
+    condition["baggageKg"] = {"defined": False, "value": 0}
+    condition["baggagePc"] = {"defined": False, "value": 1}
+
+    offers = parse_tutu(make_snapshot([(API_URL, json.dumps(data))]), q)
+    assert [(o.price, o.baggage) for o in offers if o.transfers == 0] == [
+        (18991, None), (22701, "с багажом")
+    ]
 
 
 def test_parse_tutu_url_pinlink():
@@ -163,12 +171,9 @@ def test_parse_tutu_url_pinlink():
     snap = make_snapshot([(API_URL, json.dumps(data))])
     offers = parse_tutu(snap, q)
 
-    # Предложение с некорректным URL должно получить url = None
-    target_offer = next(o for o in offers if o.price == 19423)
-    assert target_offer.url is None
-
-    # Остальные предложения сохраняют валидные URL
-    valid_offers = [o for o in offers if o.price != 19423]
+    # Оба тарифа маршрута используют один pinLink.
+    assert [o.price for o in offers if o.url is None] == [19423, 22162]
+    valid_offers = [o for o in offers if o.price not in (19423, 22162)]
     assert all(o.url is not None and o.url.startswith("https://avia.tutu.ru") for o in valid_offers)
 
 
@@ -188,7 +193,7 @@ def test_two_responses_selection():
         (API_URL, json.dumps(data2)),
     ])
     offers1 = parse_tutu(snap1, q)
-    assert [o.price for o in offers1] == [19423, 26178, 29110, 31687]
+    assert [o.price for o in offers1] == [19423, 22162, 26178, 29110, 30035, 31687, 32956, 40643]
 
     # Порядок 2: data2 (87) затем data1 (50) -> побеждает data2 (с большим offersCurrentAmount)
     snap2 = make_snapshot([
@@ -196,7 +201,7 @@ def test_two_responses_selection():
         (API_URL, json.dumps(data1)),
     ])
     offers2 = parse_tutu(snap2, q)
-    assert [o.price for o in offers2] == [19423, 26178, 29110, 31687]
+    assert [o.price for o in offers2] == [o.price for o in offers1]
 
     # Порядок 3: оба имеют одинаковый offersCurrentAmount (87) -> побеждает более поздний
     data1[0]["summary"]["offersCurrentAmount"] = 87
@@ -207,7 +212,7 @@ def test_two_responses_selection():
         (API_URL, json.dumps(data1)),
     ])
     offers3 = parse_tutu(snap3, q)
-    assert [o.price for o in offers3] == [18754, 18991, 19423, 23240]
+    assert [o.price for o in offers3] == [18754, 18991, 19423, 22162, 22701, 23240, 25566, 27188]
 
 
 def test_results_complete():
@@ -274,7 +279,7 @@ def test_empty_and_broken_json():
         (API_URL, first_json),
     ])
     offers = parse_tutu(snap_mixed, q)
-    assert len(offers) == 4
+    assert len(offers) == 8
 
 
 def test_broken_offers_and_variants_skipped():
@@ -314,8 +319,8 @@ def test_broken_offers_and_variants_skipped():
     snap = make_snapshot([(API_URL, json.dumps(data))])
     offers = parse_tutu(snap, q)
     # Все 4 исходных валидных предложения остались, битые отброшены
-    assert len(offers) == 4
-    assert [o.price for o in offers] == [18754, 18991, 19423, 23240]
+    assert len(offers) == 8
+    assert [o.price for o in offers] == [18754, 18991, 19423, 22162, 22701, 23240, 25566, 27188]
 
 
 def test_results_complete_when_current_equals_total():

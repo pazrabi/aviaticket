@@ -40,8 +40,9 @@ def test_parse_aviasales_roundtrip_count_and_min_price():
     snap = make_snapshot()
     offers = parse_aviasales(snap, q)
 
-    # 5 уникальных билетов в фикстуре
-    assert len(offers) == 5
+    # 5 маршрутов и 4 дополнительных тарифа с багажом.
+    assert len(offers) == 9
+    assert len({compute_offer_id(o) for o in offers}) == 5
     # Минимальная цена 42898 за оба плеча (билет FLYONE Armenia)
     assert offers[0].price == 42898
     assert offers[0].currency == "RUB"
@@ -128,9 +129,8 @@ def test_parse_aviasales_roundtrip_baggage():
     snap = make_snapshot()
     offers = parse_aviasales(snap, q)
 
-    # В реальной фикстуре ни у одного билета нет полного включения багажа на всех перелётах
-    for o in offers:
-        assert o.baggage == "без багажа"
+    assert [o.price for o in offers if o.baggage == "без багажа"] == [42898, 42987, 44350, 44582, 45388]
+    assert [o.price for o in offers if o.baggage == "с багажом"] == [58340, 59066, 59568, 60909]
 
     # Синтетический чанк: багаж есть на всех плечах vs багаж есть только на одном плече
     chunk = {
@@ -192,14 +192,53 @@ def test_parse_aviasales_roundtrip_baggage():
     assert both_bag.baggage == "с багажом"
 
 
+@pytest.mark.parametrize("return_term", [None, {}, {"total_baggage_count": True}, {"total_baggage_count": -1},
+                                          {"total_baggage_count": 0.5}, {"total_baggage_count": "?"}])
+def test_missing_or_invalid_return_terms_keep_baggage_unknown(return_term):
+    q = Query("KUF", "EVN", date(2026, 12, 16), return_date=date(2026, 12, 20))
+    bag = {"total_baggage_count": 1}
+    terms = {"0": bag}
+    if return_term is not None:
+        terms["1"] = return_term
+    ticket = {
+        "id": "roundtrip",
+        "segments": [{"flights": [0]}, {"flights": [1]}],
+        "proposals": [
+            {"price": {"value": 100}, "flight_terms": terms},
+            {"price": {"value": 150}, "flight_terms": {"0": bag, "1": {"total_baggage_count": 0}}},
+            {"price": {"value": 200}, "flight_terms": {"0": bag, "1": bag}},
+        ],
+    }
+    snap = make_snapshot([(RESULTS_URL, json.dumps({"flight_legs": [{}, {}], "tickets": [ticket]}))])
+    offers = parse_aviasales(snap, q)
+    assert [(o.price, o.baggage) for o in offers] == [(100, None), (150, "без багажа"), (200, "с багажом")]
+    assert (offers.total, offers.skipped) == (1, 0)
+
+
+@pytest.mark.parametrize("zero_leg", ["0", "1"])
+def test_zero_baggage_on_one_leg_takes_precedence_over_missing_terms(zero_leg):
+    q = Query("KUF", "EVN", date(2026, 12, 16), return_date=date(2026, 12, 20))
+    ticket = {
+        "id": "roundtrip",
+        "segments": [{"flights": [0]}, {"flights": [1]}],
+        "proposals": [
+            {"price": {"value": 100}},
+            {"price": {"value": 150}, "flight_terms": {zero_leg: {"total_baggage_count": 0}}},
+        ],
+    }
+    snap = make_snapshot([(RESULTS_URL, json.dumps({"flight_legs": [{}, {}], "tickets": [ticket]}))])
+    offers = parse_aviasales(snap, q)
+    assert [(o.price, o.baggage) for o in offers] == [(100, None), (150, "без багажа")]
+
+
 def test_parse_aviasales_oneway_query_without_return_date():
     """Тот же файл фикстуры, Query без return_date -> туда-плечо, back=None."""
     q_oneway = Query(origin="KUF", destination="EVN", depart=date(2026, 12, 16))
     snap = make_snapshot()
     offers = parse_aviasales(snap, q_oneway)
 
-    # 5 офферов, у всех back=None
-    assert len(offers) == 5
+    # По 5 маршрутам остаётся 9 тарифов, у всех back=None.
+    assert len(offers) == 9
     for o in offers:
         assert o.back is None
         assert o.depart_time

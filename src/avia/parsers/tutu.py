@@ -46,10 +46,9 @@
 сопоставлением с полем `offerHash.Price` (содержит ту же итоговую сумму) и `OriginalHash`,
 в котором объединены тарифные хэши обоих маршрутов. Копейки (`fraction: 100`) учитываются
 целочисленным делением `amount // fraction`. Дополнительного суммирования цен между плечами не требуется;
-парсер выбирает минимальную общую стоимость среди `offerVariants`.
-Норма багажа: в режиме туда-обратно тариф считается «с багажом» только если условия ВСЕХ сегментов
-обоих маршрутов (туда и обратно) имеют `baggageKg > 0` или `baggagePc > 0`. Иначе — «без багажа».
-В одностороннем режиме сохраняется исходная логика (достаточно одного сегмента).
+парсер выбирает минимальную общую стоимость отдельно для каждого условия провоза багажа.
+Для любого направления багаж должен быть подтверждён на всех сегментах. Явный ноль хотя бы
+на одном сегменте означает «без багажа». При неполных данных без нулей статус неизвестен.
 
 Ограничение по объёму выдачи:
 ------------------------------
@@ -236,12 +235,11 @@ def _segment_has_baggage(
     fare_applications: dict[str, Any],
     fare_apps_dict: dict[str, Any],
     conditions_dict: dict[str, Any],
-) -> bool:
-    """Проверяет наличие багажа (baggageKg > 0 или baggagePc > 0) для конкретного сегмента."""
+) -> bool | None:
+    """Норма может быть указана в килограммах или в местах."""
     hashes = fare_applications.get(seg_id)
-    if not hashes:
-        return False
     hash_list = hashes if isinstance(hashes, list) else [hashes]
+    state = None
     for fh in hash_list:
         if not isinstance(fh, str):
             continue
@@ -249,74 +247,43 @@ def _segment_has_baggage(
         if not isinstance(fa, dict):
             continue
         cond_id = fa.get("segmentConditions")
-        if not cond_id or not isinstance(cond_id, str):
+        if not isinstance(cond_id, str):
             continue
         cond = conditions_dict.get(cond_id)
         if not isinstance(cond, dict):
             continue
 
-        for field_name in ("baggageKg", "baggagePc"):
-            b_val = cond.get(field_name)
-            val = None
-            if isinstance(b_val, dict):
-                val = b_val.get("value")
-            elif isinstance(b_val, (int, float)) and not isinstance(b_val, bool):
-                val = b_val
-            if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
-                return True
-    return False
+        for field in ("baggageKg", "baggagePc"):
+            value = cond.get(field)
+            if isinstance(value, dict):
+                if value.get("defined", True) is not True:
+                    continue
+                value = value.get("value")
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                if value > 0:
+                    return True
+                if value == 0:
+                    state = False
+    return state
 
 
-def _has_baggage(
+def _baggage(
     variant: dict[str, Any],
     fare_apps_dict: dict[str, Any],
     conditions_dict: dict[str, Any],
-    required_segment_ids: list[str] | None = None,
-) -> bool:
-    """Определяет, включён ли багаж в тариф.
-
-    В режиме туда-обратно (когда передан required_segment_ids) багаж считается включённым
-    только если условия ВСЕХ сегментов обоих плеч дают baggageKg/baggagePc > 0.
-    В одностороннем режиме сохраняется прежняя логика: True, если хотя бы один сегмент с багажом.
-    """
+    segment_ids: list[str],
+) -> str | None:
     fare_applications = variant.get("fareApplications")
-    if not isinstance(fare_applications, dict):
-        return False
+    if not isinstance(fare_applications, dict) or not segment_ids:
+        return None
 
-    if required_segment_ids is not None:
-        if not required_segment_ids:
-            return False
-        return all(
-            _segment_has_baggage(sid, fare_applications, fare_apps_dict, conditions_dict)
-            for sid in required_segment_ids
-        )
-
-    for _seg_id, hashes in fare_applications.items():
-        hash_list = hashes if isinstance(hashes, list) else [hashes]
-        for fh in hash_list:
-            if not isinstance(fh, str):
-                continue
-            fa = fare_apps_dict.get(fh)
-            if not isinstance(fa, dict):
-                continue
-            cond_id = fa.get("segmentConditions")
-            if not cond_id or not isinstance(cond_id, str):
-                continue
-            cond = conditions_dict.get(cond_id)
-            if not isinstance(cond, dict):
-                continue
-
-            for field_name in ("baggageKg", "baggagePc"):
-                b_val = cond.get(field_name)
-                val = None
-                if isinstance(b_val, dict):
-                    val = b_val.get("value")
-                elif isinstance(b_val, (int, float)) and not isinstance(b_val, bool):
-                    val = b_val
-                if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
-                    return True
-
-    return False
+    states = [
+        _segment_has_baggage(sid, fare_applications, fare_apps_dict, conditions_dict)
+        for sid in segment_ids
+    ]
+    if False in states:
+        return "без багажа"
+    return "с багажом" if all(states) else None
 
 
 def _get_carry_on(
@@ -901,10 +868,7 @@ def parse_tutu(snapshot: Snapshot, query: Query) -> list[Offer]:
                     depart_at=back_info["depart_at"],
                     arrive_at=back_info["arrive_at"],
                 )
-                all_segment_ids: list[str] | None = (
-                    out_info["segment_ids"] + back_info["segment_ids"]
-                )
-                dedup_key = (route_ids[0], route_ids[1])
+                all_segment_ids = out_info["segment_ids"] + back_info["segment_ids"]
             else:
                 if not route_ids[0]:
                     continue
@@ -920,18 +884,19 @@ def parse_tutu(snapshot: Snapshot, query: Query) -> list[Offer]:
                 if out_info is None:
                     continue
                 back_leg = None
-                all_segment_ids = None
-                dedup_key = tuple(route_ids)
+                all_segment_ids = out_info["segment_ids"]
 
             variants = offer.get("offerVariants")
             if not isinstance(variants, list) or not variants:
                 continue
 
-            # Для каждого предложения берём САМЫЙ ДЕШЁВЫЙ из offerVariants
-            best_var_price = float("inf")
-            best_variant: dict[str, Any] | None = None
-            currency = str((query.currency if query is not None else "RUB") or "RUB")
-
+            pin_link = offer.get("pinLink")
+            url = (
+                pin_link
+                if isinstance(pin_link, str) and pin_link.startswith("https://avia.tutu.ru")
+                else None
+            )
+            valid_variant = False
             for v in variants:
                 if not isinstance(v, dict):
                     continue
@@ -964,72 +929,37 @@ def parse_tutu(snapshot: Snapshot, query: Query) -> list[Offer]:
                     or "RUB"
                 )
 
-                if p < best_var_price:
-                    best_var_price = p
-                    best_variant = v
-                    currency = curr
+                # Минимум по маршруту для каждого условия багажа, до фильтрации.
+                baggage = _baggage(v, fare_apps_dict, conditions_dict, all_segment_ids)
+                dedup_key = (*route_ids, baggage)
+                valid_variant = True
+                if dedup_key in offers_by_key and offers_by_key[dedup_key].price <= p:
+                    continue
 
-            if best_variant is None or best_var_price == float("inf"):
-                continue
-
-            price = int(best_var_price)
-
-            # Багаж
-            baggage = (
-                "с багажом"
-                if _has_baggage(
-                    best_variant,
-                    fare_apps_dict,
-                    conditions_dict,
-                    required_segment_ids=all_segment_ids,
+                carry_on = _get_carry_on(v, out_info["first_seg_id"], fare_apps_dict, conditions_dict)
+                offers_by_key[dedup_key] = Offer(
+                    site="tutu",
+                    price=p,
+                    currency=curr,
+                    airline=out_info["airline"],
+                    depart_time=out_info["depart_time"],
+                    arrive_time=out_info["arrive_time"],
+                    duration=out_info["duration"],
+                    transfers=out_info["transfers"],
+                    baggage=baggage,
+                    url=url,
+                    flight_numbers=out_info["flight_numbers"],
+                    aircraft=out_info["aircraft"],
+                    layovers=out_info["layovers"],
+                    layover_times=out_info["layover_times"],
+                    depart_at=out_info["depart_at"],
+                    arrive_at=out_info["arrive_at"],
+                    carry_on=carry_on,
+                    back=back_leg,
                 )
-                else "без багажа"
-            )
 
-            # Ручная кладь
-            carry_on = _get_carry_on(
-                best_variant,
-                out_info["first_seg_id"],
-                fare_apps_dict,
-                conditions_dict,
-            )
-
-            # Ссылка на предложение
-            pin_link = offer.get("pinLink")
-            url = (
-                pin_link
-                if isinstance(pin_link, str) and pin_link.startswith("https://avia.tutu.ru")
-                else None
-            )
-
-            offer_obj = Offer(
-                site="tutu",
-                price=price,
-                currency=currency,
-                airline=out_info["airline"],
-                depart_time=out_info["depart_time"],
-                arrive_time=out_info["arrive_time"],
-                duration=out_info["duration"],
-                transfers=out_info["transfers"],
-                baggage=baggage,
-                url=url,
-                flight_numbers=out_info["flight_numbers"],
-                aircraft=out_info["aircraft"],
-                layovers=out_info["layovers"],
-                layover_times=out_info["layover_times"],
-                depart_at=out_info["depart_at"],
-                arrive_at=out_info["arrive_at"],
-                carry_on=carry_on,
-                back=back_leg,
-            )
-
-            # Дедупликация: сохраняем самый дешёвый вариант для данного ключа маршрута
-            if dedup_key in offers_by_key:
-                if price < offers_by_key[dedup_key].price:
-                    offers_by_key[dedup_key] = offer_obj
-            else:
-                offers_by_key[dedup_key] = offer_obj
-            made += 1
+            if valid_variant:
+                made += 1
         except Exception:
             # Битые предложения пропускать, не падать
             continue

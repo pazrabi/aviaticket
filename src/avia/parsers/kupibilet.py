@@ -501,15 +501,17 @@ def parse_kupibilet(snapshot: Snapshot, query: Query) -> list[Offer]:
 
             # Багаж (на уровне варианта)
             baggage_info = variant.get("baggage")
-            baggage_count = 0
-            if isinstance(baggage_info, dict):
-                raw_cnt = baggage_info.get("count")
-                if raw_cnt is not None and not isinstance(raw_cnt, bool):
-                    try:
-                        baggage_count = int(raw_cnt)
-                    except (ValueError, TypeError):
-                        baggage_count = 0
-            baggage = "с багажом" if baggage_count > 0 else "без багажа"
+            count = baggage_info.get("count") if isinstance(baggage_info, dict) else None
+            if isinstance(count, str) and count.strip().isdecimal():
+                try:
+                    count = int(count)
+                except ValueError:
+                    count = None
+            elif isinstance(count, float) and count.is_integer():
+                count = int(count)
+            baggage = None
+            if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                baggage = "с багажом" if count else "без багажа"
 
             # Ручная кладь (на уровне варианта)
             carry_on = "ручной клади нет"

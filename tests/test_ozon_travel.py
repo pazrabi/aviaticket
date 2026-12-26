@@ -345,10 +345,60 @@ def test_offer_id_stability_and_uniqueness():
     assert len(set(ids1)) == 30
 
 
+@pytest.mark.parametrize(("phrase", "expected"), [
+    ("Багаж бесплатно", "с багажом"),
+    ("Бесплатный багаж", "с багажом"),
+    ("Багаж 23 кг без доплаты", "с багажом"),
+    ("Багаж включён в стоимость билета", "с багажом"),
+    ("Багаж за доплату", "без багажа"),
+    ("Багаж платный", "без багажа"),
+    ("Без багажа", "без багажа"),
+    ("Багаж не указан", None),
+    ("Багаж 10 кг не указан", None),
+    ("Багаж", None),
+    ("Багаж уточняйте у продавца", None),
+    ("Багаж +1 место", None),
+    ("Багаж 0 кг", None),
+    ("Включено", None),
+    ("Ручная кладь бесплатно", None),
+    ("Ручная кладь не включена", None),
+    ("Ручная кладь 7 кг +2 900 ₽", None),
+    ("Ручная кладь не указана", None),
+])
+def test_baggage_only_from_confirmed_checked_luggage_terms(phrase, expected):
+    card = json.loads(WIDGET_JSON)["state"]["flights"][0]
+    card["luggageText"] = {"text": phrase}
+    payload = json.dumps({"state": {"flights": [card]}})
+    offer, = parse_ozon_travel(make_snapshot([(WIDGET_URL, payload)]), _q())
+    assert offer.baggage == expected
+
+
+def test_widget_keeps_cheapest_fare_per_baggage_status():
+    card = json.loads(WIDGET_JSON)["state"]["flights"][0]
+    cards = [
+        {**card, "price": {"price": [{"text": f"{price} ₽", "textStyle": "PRICE"}]},
+         "luggageText": {"text": text}}
+        for price, text in [
+            (18000, "Багаж 23 кг"), (14000, "Без багажа"), (12000, "Багаж не указан"),
+            (17000, "Багаж бесплатно"), (13000, "Багаж 10 кг <b>+4 000 ₽</b>"), (11000, "Ручная кладь 7 кг"),
+        ]
+    ]
+    for flights in (cards, cards[::-1]):
+        payload = json.dumps({"state": {"flights": flights}})
+        offers = parse_ozon_travel(make_snapshot([(WIDGET_URL, payload)]), _q())
+        assert [(o.price, o.baggage) for o in offers] == [
+            (11000, None), (13000, "без багажа"), (17000, "с багажом"),
+        ]
+        assert len({o.offer_id for o in offers}) == 1
+        assert offers[0].carry_on == "ручная кладь есть"
+        assert (offers.total, offers.skipped) == (6, 0)
+
+
 def test_carry_on_only_tariff():
     offers = _rt_offers()
     with_carry = [o for o in offers if o.carry_on]
-    assert with_carry and all(o.carry_on == "ручная кладь есть" and o.baggage == "без багажа" for o in with_carry)
+    assert len(with_carry) == 14
+    assert all(o.carry_on == "ручная кладь есть" and o.baggage is None for o in with_carry)
 
 
 def test_criteria_filters_work_on_ozon_round_trip():
@@ -372,5 +422,5 @@ def test_criteria_filters_work_on_ozon_round_trip():
 
     with_bag, _ = filter_by_baggage(res, "with")
     assert with_bag[0].offers == []
-    without, _ = filter_by_baggage(res, "without")
-    assert len(without[0].offers) == len(offers)
+    without, dropped = filter_by_baggage(res, "without")
+    assert len(without[0].offers) == 16 and dropped == 14

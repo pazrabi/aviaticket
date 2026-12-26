@@ -3,8 +3,13 @@ from datetime import date
 import json
 from pathlib import Path
 
+import pytest
+
 from avia.collector import Snapshot
-from avia.models import Query
+from avia.config import Settings, SiteConfig
+from avia.models import Query, SiteResult
+from avia.offers import filter_by_baggage
+from avia.pipeline import _process_snapshot
 from avia.parsers import PARSERS
 from avia.parsers.yandex_travel import (
     _calculate_duration,
@@ -41,13 +46,13 @@ def test_parser_registered():
 
 
 def test_parse_first_fixture_cont0():
-    """Проверка первой порции: число тарифов 6, мин. цена 17672, сортировка, поля первого тарифа."""
+    """Проверка первой порции: 6 маршрутов, мин. цена 17672, сортировка, поля первого тарифа."""
     q = Query("MOW", "ALA", date(2026, 12, 12))
     snap = make_snapshot([(API_URL, load_fixture_text("results_cont0_mow_ala.json"))])
     offers = parse_yandex_travel(snap, q)
 
-    # В первой фикстуре ровно 6 тарифов
-    assert len(offers) == 6
+    assert offers.total == 6 and offers.skipped == 0
+    assert len(offers) == 11
 
     # Цены вручную проверены по фикстуре:
     # Fare 0: N4 77 + RT 715 -> 17672
@@ -56,7 +61,7 @@ def test_parse_first_fixture_cont0():
     # Fare 3: S7 2513 + S7 5501 -> 19101
     # Fare 4: S7 2503 + S7 5501 -> 19101
     # Fare 5: S7 2509 + S7 5501 -> 19101
-    expected_prices = [17672, 18056, 18951, 19101, 19101, 19101]
+    expected_prices = [17672, 18056, 18951, 19101, 19101, 19101, 21515, 21571, 26041, 26041, 26041]
     assert [o.price for o in offers] == expected_prices
     assert [o.price for o in offers] == sorted([o.price for o in offers])
     assert offers[0].price == 17672
@@ -91,12 +96,12 @@ def test_parse_first_fixture_cont0():
 
 
 def test_parse_last_fixture_cont_last():
-    """Проверка последней порции: число тарифов 6, мин. цена 16403, сортировка, пересадки."""
+    """Проверка последней порции: 6 маршрутов, мин. цена 16403, сортировка, пересадки."""
     q = Query("MOW", "ALA", date(2026, 12, 12))
     snap = make_snapshot([(API_URL, load_fixture_text("results_cont_last_mow_ala.json"))])
     offers = parse_yandex_travel(snap, q)
 
-    assert len(offers) == 6
+    assert len(offers) == 7
 
     # Цены вручную по второй фикстуре:
     # Fare 0: 16403 (Nordwind + ЮВТ Аэро)
@@ -105,7 +110,7 @@ def test_parse_last_fixture_cont_last():
     # Fare 3: 17241 (Победа, 3 пересадки)
     # Fare 4: 17865 (SCAT, прямой)
     # Fare 5: 17981 (ЮТэйр, 3 пересадки)
-    expected_prices = [16403, 17241, 17241, 17241, 17865, 17981]
+    expected_prices = [16403, 17241, 17241, 17241, 17865, 17981, 20909]
     assert [o.price for o in offers] == expected_prices
     assert [o.price for o in offers] == sorted([o.price for o in offers])
     assert offers[0].price == 16403
@@ -136,7 +141,7 @@ def test_parse_last_fixture_cont_last():
 
 
 def test_parse_both_fixtures_combined():
-    """Проверка объединения двух фикстур: число тарифов 12, сортировка по возрастанию цены."""
+    """При объединении порций берём минимумы отдельно с багажом и без него."""
     q = Query("MOW", "ALA", date(2026, 12, 12))
     snap = make_snapshot([
         ("https://travel.yandex.ru/api/avia/search/results?qid=test&cont=0", load_fixture_text("results_cont0_mow_ala.json")),
@@ -144,8 +149,15 @@ def test_parse_both_fixtures_combined():
     ])
     offers = parse_yandex_travel(snap, q)
 
-    # 6 тарифов из cont0 + 6 тарифов из cont_last = 12 тарифов
-    assert len(offers) == 12
+    # Два маршрута повторяются. DV 1008 стал дешевле для обоих вариантов багажа.
+    assert len(offers) == 15
+    assert offers.total == 12 and offers.skipped == 0
+    assert [(o.price, o.baggage) for o in offers if o.flight_numbers == ["DV 1008"]] == [
+        (17865, "без багажа"), (20909, "с багажом"),
+    ]
+    filtered, _ = filter_by_baggage([SiteResult("yandex_travel", True, offers)], "with")
+    assert [o.price for o in filtered[0].offers] == [20909, 21571, 26041, 26041, 26041]
+    assert all(o.url is None for o in offers)
 
     # Минимальная цена во всей выборке — 16403
     assert offers[0].price == 16403
@@ -166,9 +178,8 @@ def test_deduplication_repeated_portion():
     ])
     offers = parse_yandex_travel(snap_dup, q)
 
-    # Должно остаться ровно 6 тарифов, а не 12
-    assert len(offers) == 6
-    assert [o.price for o in offers] == [17672, 18056, 18951, 19101, 19101, 19101]
+    assert offers.total == 6 and offers.skipped == 0
+    assert offers == parse_yandex_travel(make_snapshot(), q)
 
     # Аналогично при повторной подаче последней порции
     last_text = load_fixture_text("results_cont_last_mow_ala.json")
@@ -177,7 +188,8 @@ def test_deduplication_repeated_portion():
         (API_URL, last_text),
     ])
     offers_last = parse_yandex_travel(snap_last_dup, q)
-    assert len(offers_last) == 6
+    assert len(offers_last) == 7
+    assert offers_last.total == 6 and offers_last.skipped == 0
 
 
 def test_route_deduplication_within_portion():
@@ -195,7 +207,7 @@ def test_route_deduplication_within_portion():
 
     snap = make_snapshot([(API_URL, json.dumps(data))])
     offers = parse_yandex_travel(snap, q)
-    assert len(offers) == 6
+    assert len(offers) == 11
     assert offers[0].price == 17672
 
     # Теперь добавляем тот же маршрут, но с меньшей ценой (15000 вместо 17672).
@@ -208,7 +220,7 @@ def test_route_deduplication_within_portion():
 
     snap2 = make_snapshot([(API_URL, json.dumps(data))])
     offers2 = parse_yandex_travel(snap2, q)
-    assert len(offers2) == 6
+    assert len(offers2) == 11
     assert offers2[0].price == 15000
 
 
@@ -333,7 +345,7 @@ def test_malformed_and_empty_payloads():
 
     snap_corrupt = make_snapshot([(API_URL, json.dumps(data))])
     offers = parse_yandex_travel(snap_corrupt, q)
-    assert len(offers) == 6
+    assert len(offers) == 11
 
 
 def test_wrapped_data_payload():
@@ -344,38 +356,92 @@ def test_wrapped_data_payload():
 
     snap = make_snapshot([(API_URL, json.dumps(wrapped))])
     offers = parse_yandex_travel(snap, q)
-    assert len(offers) == 6
+    assert len(offers) == 11
     assert offers[0].price == 17672
 
 
-def test_baggage_detection():
-    """Проверка детекции багажа по кодам '0d1d15d', '0p0p0p', '1p1p23p' и fallback companyTariffs."""
+def test_changed_prices_at_same_pagination_position_are_kept():
+    """Второй ответ на тот же cont может дополнить или удешевить один из тарифов."""
     q = Query("MOW", "ALA", date(2026, 12, 12))
     data = json.loads(load_fixture_text("results_cont0_mow_ala.json"))
+    data["variants"]["fares"] = [data["variants"]["fares"][1]]
+    fare = data["variants"]["fares"][0]
+    fare["prices"] = [{"tariff": {"value": 5000}, "baggage": [["0p0p0p"], []]}]
+    first = json.dumps(data)
+    fare["prices"] = [
+        {"tariff": {"value": 6500}, "baggage": [["0d1dN"], []]},
+        {"tariff": {"value": 7000}, "baggage": [["1p0p23p"], []]},
+        {"tariff": {"value": 6000}, "baggage": [["1p1pN"], []]},
+        {"tariff": {"value": 4500}, "baggage": [["invalid"], []]},
+    ]
+    second = json.dumps(data)
+    for bodies in ((first, second), (second, first)):
+        offers = parse_yandex_travel(make_snapshot([(API_URL, body) for body in bodies]), q)
+        assert [(o.price, o.baggage, o.carry_on) for o in offers] == [
+            (4500, None, None),
+            (5000, "без багажа", "ручная кладь нет"),
+            (6000, "с багажом", "ручная кладь есть"),
+        ]
 
-    # По умолчанию у всех cheapest предложений багаж отсутствует
-    snap_orig = make_snapshot([(API_URL, json.dumps(data))])
-    offers_orig = parse_yandex_travel(snap_orig, q)
-    assert all(o.baggage == "без багажа" for o in offers_orig)
 
-    # 1. Изменяем код багажа первого предложения на 1p1p23p (1 место багажа)
-    data["variants"]["fares"][0]["prices"][0]["baggage"] = [["1p1p23p", "0d1d10d"], []]
-    snap_with_luggage = make_snapshot([(API_URL, json.dumps(data))])
-    offers_luggage = parse_yandex_travel(snap_with_luggage, q)
-    first_with_luggage = next(o for o in offers_luggage if o.price == 17672)
-    assert first_with_luggage.baggage == "с багажом"
+@pytest.mark.parametrize(("codes", "expected"), [
+    (["1p1p23p", "1p1pN"], "с багажом"),
+    (["1p1p23p", "0d1d10d"], "без багажа"),
+    (["0p0p0p"], "без багажа"),
+    (["0p0p0p", None], "без багажа"),
+    ([None, "0p0p0p"], "без багажа"),
+    ([None, None], None),
+    (["1p1p23p"], None),
+    (["1p1p23p", "1broken"], None),
+    (["1p1p23p", {}], None),
+])
+def test_baggage_requires_all_flights(codes, expected):
+    q = Query("MOW", "ALA", date(2026, 12, 12))
+    data = json.loads(load_fixture_text("results_cont0_mow_ala.json"))
+    data["variants"]["fares"][0]["prices"][0]["baggage"] = [codes, []]
+    offers = parse_yandex_travel(make_snapshot([(API_URL, json.dumps(data))]), q)
+    assert offers[0].price == 17672
+    assert offers[0].baggage == expected
 
-    # 2. Проверяем запасной вариант по companyTariffs.baggageAllowed первого рейса
-    data2 = json.loads(load_fixture_text("results_cont0_mow_ala.json"))
-    del data2["variants"]["fares"][0]["prices"][0]["baggage"]
-    # Включаем baggageAllowed в соответствующем тарифе (id: 184)
-    for ct in data2["reference"]["companyTariffs"]:
-        if ct["id"] == 184:
-            ct["baggageAllowed"] = True
 
-    snap_ct_luggage = make_snapshot([(API_URL, json.dumps(data2))])
-    offers_ct = parse_yandex_travel(snap_ct_luggage, q)
-    assert offers_ct[0].baggage == "с багажом"
+def test_company_tariff_fallback_checks_all_flights():
+    q = Query("MOW", "ALA", date(2026, 12, 12))
+    data = json.loads(load_fixture_text("results_cont0_mow_ala.json"))
+    del data["variants"]["fares"][0]["prices"][0]["baggage"]
+    flights = {f["key"]: f for f in data["reference"]["flights"]}
+    first, second = data["variants"]["fares"][0]["route"][0]
+    flights[first]["companyTariff"] = 1001
+    flights[second]["companyTariff"] = 1002
+    data["reference"]["companyTariffs"] = [{"id": 1001, "baggageAllowed": True}]
+
+    def cheapest():
+        return parse_yandex_travel(make_snapshot([(API_URL, json.dumps(data))]), q)[0]
+
+    assert cheapest().baggage is None
+    data["reference"]["companyTariffs"].append({"id": 1002, "baggageAllowed": False})
+    assert cheapest().baggage == "без багажа"
+    data["reference"]["companyTariffs"][-1]["baggageAllowed"] = True
+    assert cheapest().baggage == "с багажом"
+
+    # В JSON ключ словаря всегда строка, даже если ссылка у рейса числовая.
+    data["reference"]["companyTariffs"] = {"1001": {"baggageAllowed": True}, "1002": {"baggageAllowed": True}}
+    assert cheapest().baggage == "с багажом"
+    data["reference"]["companyTariffs"] = {"1002": {"baggageAllowed": False}}
+    assert cheapest().baggage == "без багажа"
+    data["reference"]["companyTariffs"] = {}
+    assert cheapest().baggage is None
+
+
+@pytest.mark.asyncio
+async def test_baggage_fares_keep_search_url(tmp_path):
+    q = Query("MOW", "ALA", date(2026, 12, 12))
+    snap = make_snapshot()
+    site = SiteConfig("yandex_travel", snap.url, parser="yandex_travel")
+    settings = Settings(sites=[site], storage_dir=tmp_path)
+    offers, url, _ = await _process_snapshot(site, snap, q, settings)
+    assert url == snap.url
+    assert any(o.baggage == "с багажом" for o in offers)
+    assert all(o.url == snap.url and not o.url_is_direct for o in offers)
 
 
 def test_helper_functions_edge_cases():

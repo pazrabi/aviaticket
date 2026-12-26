@@ -41,23 +41,19 @@ def baggage_state(o: Offer) -> bool | None:
 
 
 def filter_by_baggage(results: Sequence[SiteResult], mode: str) -> tuple[list[SiteResult], int]:
-    """Фильтрует результаты по наличию багажа, не мутируя исходные объекты."""
+    """При заданном фильтре оставляет только подтверждённые условия провоза багажа."""
     if mode not in {"any", "with", "without"}:
         raise ValueError(f"Неизвестный режим фильтрации багажа: {mode}")
 
     new_results: list[SiteResult] = []
     dropped_count = 0
 
+    required = mode == "with"
     for r in results:
-        if mode == "any":
-            kept_offers = list(r.offers)
-        elif mode == "with":
-            kept_offers = [o for o in r.offers if baggage_state(o) is not False]
-            dropped_count += len(r.offers) - len(kept_offers)
-        elif mode == "without":
-            kept_offers = [o for o in r.offers if baggage_state(o) is not True]
-            dropped_count += len(r.offers) - len(kept_offers)
-
+        kept_offers = list(r.offers) if mode == "any" else [
+            o for o in r.offers if baggage_state(o) is required
+        ]
+        dropped_count += len(r.offers) - len(kept_offers)
         new_results.append(dataclasses.replace(r, offers=kept_offers))
 
     return new_results, dropped_count
@@ -143,7 +139,8 @@ def merge_same_flights(offers: Sequence[Offer]) -> list[Offer]:
 
     orig_idx = {id(o): i for i, o in enumerate(offers)}
 
-    # 1. Группировка по ключу времени (flight_key). Билеты без времени вылета не склеиваются.
+    # У альтернативных продавцов нет своего описания багажа в карточке.
+    # Сравниваем только тарифы с тем же статусом багажа, что у основного билета.
     groups_by_key: dict[tuple, list[Offer]] = {}
     unmergeable: list[Offer] = []
 
@@ -152,7 +149,7 @@ def merge_same_flights(offers: Sequence[Offer]) -> list[Offer]:
         if k is None:
             unmergeable.append(o)
         else:
-            groups_by_key.setdefault(k, []).append(o)
+            groups_by_key.setdefault((k, baggage_state(o)), []).append(o)
 
     merged_entries: list[tuple[Offer, int]] = []
 

@@ -19,6 +19,7 @@ from .droidhub import (
     DroidhubError,
     PreemptedError,
     PreferenceList,
+    RetryBudgetExceeded,
     candidates,
     fetch_page_snapshot_any,
     phone_enabled,
@@ -140,6 +141,32 @@ def _hit_time_cap(priority: int, cur_stats: dict[str, Any], wait_seconds: Any) -
     return cap > 0 and fetched >= cap * 0.8
 
 
+def _retry_cap(settings: Settings, deep: bool) -> float:
+    default = 150.0 if deep else 90.0
+    value = getattr(settings, "deep_safety_seconds" if deep else "live_safety_seconds", default)
+    return float(value) if value is not None else default
+
+
+def _expected_retry_seconds(
+    settings: Settings, site_name: str, device: str, wait_seconds: Any, now: float | None = None,
+) -> float:
+    """Время сбора на конкретном устройстве, без ожидания в очереди."""
+    try:
+        from .speed import get_speed_table
+
+        st = get_speed_table(settings).get_stats(site_name, device, "live", now=now)
+        expected = st.cost if st.cost is not None else st.median_fetch
+        if expected is not None and expected > 0:
+            return float(expected)
+    except Exception:
+        pass
+    wake = float(getattr(settings, "phone_wake_seconds", 5.0) or 5.0)
+    try:
+        return wake + float(wait_seconds or 0.0)
+    except (TypeError, ValueError):
+        return wake
+
+
 def _can_retry_on_phone(
     priority: int,
     cur_stats: dict[str, Any],
@@ -150,11 +177,12 @@ def _can_retry_on_phone(
     search_started: float | None = None,
     now: float | None = None,
     deep: bool = False,
+    delay: float = 0.0,
 ) -> bool:
     """Проверяет, разрешён ли повтор на следующем телефоне для живого поиска.
 
-    Повтор на следующем телефоне разрешён, если «сколько уже прошло с начала поиска +
-    ожидаемое время (медиана) этой пары сайт/телефон следующего кандидата» <= live_safety_seconds (или deep_safety_seconds при deep=True).
+    Хотя бы один кандидат должен успеть до конца поиска с учётом паузы перед повтором.
+    Перед фактическим запуском очередь перепроверит выбранное устройство.
     Если search_started is None, используется старое поведение _hit_time_cap.
     Фон и подписки (priority != 0) не меняются (всегда разрешён повтор при наличии кандидатов).
     """
@@ -167,39 +195,18 @@ def _can_retry_on_phone(
     if not remaining_cands:
         return False
 
-    cap_attr = "deep_safety_seconds" if deep else "live_safety_seconds"
-    default_cap = 150.0 if deep else 90.0
-    cap_val = getattr(settings, cap_attr, default_cap)
-    safety_cap = float(cap_val) if cap_val is not None else default_cap
+    safety_cap = _retry_cap(settings, deep)
     if safety_cap <= 0:
         return True
 
-    next_phone = remaining_cands[0]
-
-    expected_sec: float | None = None
-    try:
-        from .speed import get_speed_table
-
-        table = get_speed_table(settings)
-        st = table.get_stats(site_name, next_phone, "live", now=now)
-        exp = st.cost if st.cost is not None else st.median_fetch
-        if exp is not None and exp > 0:
-            expected_sec = float(exp)
-    except Exception:
-        expected_sec = None
-
-    if expected_sec is None:
-        wake = float(getattr(settings, "phone_wake_seconds", 5.0) or 5.0)
-        try:
-            site_wait = float(wait_seconds or 0.0)
-        except (TypeError, ValueError):
-            site_wait = 0.0
-        expected_sec = wake + site_wait
-
     current_ts = time.monotonic() if now is None else now
-    elapsed = max(0.0, current_ts - search_started)
-
-    return (elapsed + expected_sec) <= safety_cap
+    remaining = safety_cap - max(0.0, current_ts - search_started) - delay
+    if safety_cap > 20.0 and remaining < 15.0:
+        return False
+    return any(
+        _expected_retry_seconds(settings, site_name, dev, wait_seconds, now) <= remaining
+        for dev in remaining_cands
+    )
 
 
 _can_retry = _can_retry_on_phone
@@ -377,6 +384,16 @@ def _api_site_enabled(site: SiteConfig, q: Query, settings: Settings, priority: 
     return True
 
 
+def search_sites(settings: Settings, q: Query, priority: int = 0) -> list[SiteConfig]:
+    """Общий список для запуска, прогресса и незавершённых сайтов при таймауте."""
+    skip_trial = priority == 0 and getattr(settings, "trial_stage", True)
+    return [
+        s for s in settings.sites
+        if s.enabled and not (skip_trial and getattr(s, "stage", "live") == "trial")
+        and _api_site_enabled(s, q, settings, priority)
+    ]
+
+
 async def resolve_extra(site: SiteConfig, q: Query) -> dict[str, str] | None:
     """Доп. подстановки для url_template (id городов у tutu/yandex)."""
     extra: dict[str, str] | None = None
@@ -446,8 +463,17 @@ async def _process_snapshot(
             else:
                 offers = parser(snap, q)
         total = getattr(offers, "total", 0) or len(offers)
-        good_time = [o for o in offers if not _has_bad_time(o)]
-        skipped = getattr(offers, "skipped", 0) + len(offers) - len(good_time)
+        # У тарифов одного рейса общее расписание. Привычный offer_id склеит разные
+        # ошибки часов и ISO-даты и не рассчитан на поля с некорректным типом.
+        bad_times: set[str] = set()
+        good_time = []
+        for o in offers:
+            if _has_bad_time(o):
+                bad_times.add(repr((o.airline, o.flight_numbers, o.depart_time, o.arrive_time,
+                                    o.depart_at, o.arrive_at, o.back)))
+            else:
+                good_time.append(o)
+        skipped = getattr(offers, "skipped", 0) + len(bad_times)
         offers = good_time
         if skipped:
             log.warning("Сайт %s: пропущено %d из %d элементов выдачи", site.name, skipped, total)
@@ -835,10 +861,17 @@ async def _from_browser(
                 if pool_guard is not None:
                     fetch_kwargs["load_server"] = load_server
                 if priority == 0 and search_started is not None:
-                    cap_attr = "deep_safety_seconds" if deep else "live_safety_seconds"
-                    cap_val = float(getattr(settings, cap_attr, 150.0 if deep else 90.0) or 0.0)
-                    if cap_val > 20.0:
-                        fetch_kwargs["retry_deadline"] = search_started + cap_val - 15.0
+                    cap_val = _retry_cap(settings, deep)
+                    if cap_val > 0:
+                        deadline = search_started + cap_val
+
+                        def retry_deadline_for(dev: str) -> float:
+                            return deadline - _expected_retry_seconds(settings, site.name, dev, wait_seconds, now)
+
+                        fetch_kwargs["retry_deadline_for"] = retry_deadline_for
+                        fetch_kwargs["is_retry"] = attempt_tracker[0] > 0 or bool(exclude_devices) or role == "hedge"
+                        if cap_val > 20.0:
+                            fetch_kwargs["retry_deadline"] = deadline - 15.0
 
                 snap, finished = await fetch_page_snapshot_any(
                     settings,
@@ -846,6 +879,11 @@ async def _from_browser(
                     url,
                     **fetch_kwargs,
                 )
+            except RetryBudgetExceeded:
+                # Очередь не запустила сбор. Не записываем фиктивную попытку.
+                if last_exc is not None:
+                    raise last_exc
+                raise
             except PreemptedError:
                 raise
             except Exception as exc:
@@ -876,6 +914,11 @@ async def _from_browser(
                 )
                 raise
 
+            # Удаляем снимок пустой выдачи, только если очередь действительно
+            # дала повторную загрузку и мы получили следующий снимок.
+            if isinstance(last_exc, ParserEmptyError):
+                _drop_debug_snapshot(last_exc)
+            last_exc = None
             cur_stats["finished"] = bool(finished)
             if stats is not None:
                 stats.update(cur_stats)
@@ -911,7 +954,11 @@ async def _from_browser(
                 )
                 if pool_guard is not None:
                     raise DroidhubError("сайт показал капчу или блокировку, сбор приостановлен")
-                if remaining_cands:
+                if remaining_cands and (search_started is None or _can_retry_on_phone(
+                    priority, cur_stats, wait_seconds, remaining_cands, settings, site.name,
+                    search_started=search_started, now=now, deep=deep,
+                )):
+                    last_exc = RuntimeError("сайт показал капчу на телефоне")
                     try:
                         from .droidhub import _record_failure
                         _record_failure(
@@ -981,11 +1028,7 @@ async def _from_browser(
                         )
                     except Exception:
                         pass
-                    if exc.snapshot_path and exc.snapshot_path.exists():
-                        try:
-                            exc.snapshot_path.unlink()
-                        except OSError:
-                            pass
+                    last_exc = exc
                     log.warning(
                         "Сайт %s: неполная/пустая выдача без офферов на телефоне %s (%s), пробуем следующий телефон",
                         site.name,
@@ -1225,8 +1268,10 @@ async def _run_site(
             and getattr(settings, "hedge", True)
             and phone_enabled(settings, site)
             and exclude is None
+            and attempt_tracker[0] == 0
         )
         if enable_hedge:
+            copies: list[asyncio.Task] = []
             try:
                 from .hedge import hedge_risky, get_hedge_stats, HedgeTracker
                 from .droidhub import try_acquire_free, release
@@ -1258,7 +1303,6 @@ async def _run_site(
                         already_acq: bool,
                     ) -> tuple[list[Offer], str | None, bool, dict[str, Any]]:
                         c_stats: dict[str, Any] = {}
-                        tr = [0]
                         d_order = [target_d] if target_d else device_order
                         try:
                             o, u, p = await _from_browser(
@@ -1270,7 +1314,8 @@ async def _run_site(
                                 stats=c_stats,
                                 device_order=d_order,
                                 search_id=search_id,
-                                attempt_tracker=tr,
+                                # После ошибки основной копии обычный запуск тоже считается повтором.
+                                attempt_tracker=attempt_tracker,
                                 search_started=search_started,
                                 now=now,
                                 deep=deep,
@@ -1289,23 +1334,10 @@ async def _run_site(
                     primary_task = asyncio.create_task(
                         _run_copy(primary_dev, role="primary", already_acq=False)
                     )
-
-                    hedge_started = False
-                    hedge_task = None
-                    hedge_dev = None
+                    copies.append(primary_task)
 
                     if delay > 0:
-                        try:
-                            done, _ = await asyncio.wait([primary_task], timeout=delay)
-                            if primary_task in done:
-                                exc = primary_task.exception()
-                                if exc is None:
-                                    o, u, p, c_st = primary_task.result()
-                                    if o:
-                                        stats.update(c_st)
-                                        return o, u, p
-                        except Exception:
-                            pass
+                        await asyncio.wait([primary_task], timeout=delay)
 
                     # Если основная копия уже завершилась успешно с офферами — возвращаем её
                     if primary_task.done() and primary_task.exception() is None:
@@ -1320,39 +1352,23 @@ async def _run_site(
                         if hedge_dev is None:
                             await ht.release(site.name)
                         else:
-                            hedge_started = True
-                            hedge_task = asyncio.create_task(
+                            copies.append(asyncio.create_task(
                                 _run_copy(hedge_dev, role="hedge", already_acq=True)
-                            )
+                            ))
 
-                    if not hedge_started:
+                    if len(copies) == 1:
                         o, u, p, c_st = await primary_task
                         stats.update(c_st)
                         return o, u, p
 
-                    tasks = {primary_task, hedge_task}
-                    first_done, remaining = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    first_done, remaining = await asyncio.wait(copies, return_when=asyncio.FIRST_COMPLETED)
 
-                    winner_data = None
-                    winner_task = None
                     for t in first_done:
                         if t.exception() is None:
                             o, u, p, c_st = t.result()
                             if o:
-                                winner_data = (o, u, p, c_st)
-                                winner_task = t
-                                break
-
-                    if winner_data is not None:
-                        loser = (tasks - {winner_task}).pop()
-                        loser.cancel()
-                        try:
-                            await loser
-                        except (asyncio.CancelledError, Exception):
-                            pass
-                        o, u, p, c_st = winner_data
-                        stats.update(c_st)
-                        return o, u, p
+                                stats.update(c_st)
+                                return o, u, p
 
                     # Если первая копия закончилась ошибкой/пусто — ждём вторую
                     if remaining:
@@ -1369,6 +1385,13 @@ async def _run_site(
                 raise
             except Exception as e:
                 log.warning("Сбой в логике хеджей для %s: %s, откат на обычный запуск", site.name, e)
+            finally:
+                # asyncio.wait не отменяет сбор при остановке всего поиска по таймауту.
+                for task in copies:
+                    if not task.done():
+                        task.cancel()
+                if copies:
+                    await asyncio.gather(*copies, return_exceptions=True)
         try:
             if exclude:
                 return await _from_browser(
@@ -1442,6 +1465,7 @@ async def _run_site(
             try:
                 return await _fetch_browser()
             except ParserEmptyError as exc:
+                retry_on_other_phone = False
                 if phone_enabled(settings, site):
                     cand_list = [
                         c
@@ -1461,11 +1485,10 @@ async def _run_site(
                         search_started=search_started,
                         now=now,
                         deep=deep,
+                        delay=EMPTY_RETRY_DELAY,
                     ):
                         raise
-                    # снимок удаляем, только когда повтор точно пойдёт на другой телефон; иначе он остаётся владельцу
-                    if cand_list:
-                        _drop_debug_snapshot(exc)
+                    retry_on_other_phone = bool(cand_list)
                 elif _hit_time_cap(priority, stats, actual_wait_sec):
                     # упёрлись в лимит ожидания: повтор потратит столько же времени и даст то же
                     raise
@@ -1481,7 +1504,13 @@ async def _run_site(
                     bad_dev,
                 )
                 await asyncio.sleep(EMPTY_RETRY_DELAY)
-                return await _fetch_browser({bad_dev} if bad_dev else None)
+                try:
+                    result = await _fetch_browser({bad_dev} if bad_dev else None)
+                except RetryBudgetExceeded:
+                    raise exc
+                if retry_on_other_phone:
+                    _drop_debug_snapshot(exc)
+                return result
 
     try:
         (offers, page_url, partial), from_cache = await g.run(
@@ -1587,24 +1616,7 @@ async def search(
     if search_id is None:
         search_id = uuid.uuid4().hex[:8]
     search_started = now if now is not None else time.monotonic()
-    trial_stage_enabled = True
-    try:
-        trial_stage_enabled = bool(getattr(settings, "trial_stage", True))
-    except Exception as e:
-        log.warning("Ошибка чтения trial_stage: %s", e)
-
-    try:
-        if priority == 0 and trial_stage_enabled:
-            sites = [
-                s for s in settings.sites
-                if s.enabled and getattr(s, "stage", "live") != "trial"
-            ]
-        else:
-            sites = [s for s in settings.sites if s.enabled]
-    except Exception as e:
-        log.warning("Ошибка фильтрации trial-сайтов: %s", e)
-        sites = [s for s in settings.sites if s.enabled]
-    sites = [s for s in sites if _api_site_enabled(s, q, settings, priority)]
+    sites = search_sites(settings, q, priority)
     # живой поиск идёт всеми сайтами сразу (телефоны сами делят работу через очередь хаба);
     # подписки и фон остаются осторожными: не больше 2 сайтов разом
     limit = settings.search_parallel_live if priority == 0 else settings.search_parallel_bg

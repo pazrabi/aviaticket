@@ -22,7 +22,7 @@ class Delivery:
         self.covers: dict[str, str] = {}
         self.render_slots = asyncio.Semaphore(2)
 
-    async def _photo(self, chat: int, page: Page, mid: int | None):
+    async def _photo(self, chat: int, page: Page, mid: int | None, *, retries: int | None = None):
         key = page.cover_key
         cached = self.covers.get(key)
         for attempt in range(2 if cached else 1):
@@ -43,7 +43,7 @@ class Delivery:
                 if cached:
                     params["photo"] = cached
             try:
-                result = await self.bot.call(method, **params)
+                result = await self.bot.call(method, retries=retries, **params)
             except RuntimeError as err:
                 description = str(err).lower()
                 if "not modified" in description:
@@ -58,6 +58,15 @@ class Delivery:
                 if file_id:
                     self.covers[key] = file_id
             return result
+
+    async def edit_board(self, chat: int, page: Page, mid: int, photo: bool) -> bool:
+        """Промежуточная цена. Только правка на месте, без досылки и ожидания повторов."""
+        if not photo:
+            return await self.bot._edit_card(chat, mid, page.text, page.markup)
+        if not page.render:
+            return False
+        await self._photo(chat, page, mid, retries=0)
+        return True
 
     async def publish(self, chat: int, page: Page, mid: int | None = None, photo: bool = False):
         """Фото→фото и текст→фото можно править на месте. Фото→текст отправляем отдельно."""

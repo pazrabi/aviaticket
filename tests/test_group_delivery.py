@@ -88,6 +88,7 @@ async def test_one_search_serves_private_and_group_with_independent_filters(bot)
     search = AsyncMock(
         return_value=results(
             replace(OFFER, price=27_000, transfers=1),
+            replace(OFFER, price=28_000, baggage=None),
             replace(OFFER, price=30_000, baggage="без багажа"),
             replace(OFFER, price=36_400),
         )

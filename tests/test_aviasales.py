@@ -6,6 +6,7 @@ import pytest
 from avia.collector import Snapshot
 from avia.formatting import format_report
 from avia.models import Offer, Query, SiteResult
+from avia.offers import filter_by_baggage
 from avia.parsers import PARSERS
 from avia.parsers.aviasales import parse_aviasales, results_complete
 
@@ -39,8 +40,13 @@ def test_parse_aviasales_count_and_min_price():
     snap = make_snapshot()
     offers = parse_aviasales(snap, q)
 
-    # 4 билета в фикстуре
-    assert len(offers) == 4
+    # У всех четырёх билетов есть и тариф с багажом, и тариф без багажа.
+    assert (offers.total, offers.skipped, len(offers)) == (4, 0, 8)
+    with_baggage, dropped = filter_by_baggage([SiteResult("aviasales", True, offers)], "with")
+    assert dropped == 4
+    assert [o.price for o in with_baggage[0].offers] == [27192, 27962, 27995, 38476]
+    assert [o.price for o in offers if o.baggage == "без багажа"] == [20147, 23842, 23875, 35306]
+    assert all(o.url == snap.url and not o.url_is_direct for o in offers)
     # Отсортированы по возрастанию цены: минимальная цена 20147
     assert offers[0].price == 20147
     assert offers[0].currency == "RUB"
@@ -135,6 +141,33 @@ def test_parse_aviasales_baggage_inclusion():
     with_bag = next(o for o in offers if o.price == 15000)
     assert no_bag.baggage == "без багажа"
     assert with_bag.baggage == "с багажом"
+
+
+def test_fares_update_independently_when_signature_appears():
+    q = Query("MOW", "ALA", date(2026, 12, 10))
+
+    def fare(price, bags, carry):
+        return {
+            "price": {"value": price},
+            "flight_terms": {"0": {"total_baggage_count": bags, "handbags": {"count": carry}}},
+        }
+
+    def payload(ticket):
+        ticket["segments"] = [{"flights": [0]}]
+        return RESULTS_URL, json.dumps({"flight_legs": [{}], "tickets": [ticket]})
+
+    snap = make_snapshot([
+        payload({"id": "out", "proposals": [fare(100, 0, 0), fare(130, 1, 0), fare(120, "1", 1)]}),
+        payload({"signature": "sig", "proposals": [fare(115, 0, 1)]}),
+        payload({"id": "out", "signature": "sig", "proposals": [fare(80, None, None)]}),
+    ])
+    offers = parse_aviasales(snap, q)
+    assert (offers.total, offers.skipped) == (3, 0)
+    assert [(o.price, o.baggage, o.carry_on) for o in offers] == [
+        (80, None, None),
+        (115, "без багажа", "ручная кладь есть"),
+        (120, "с багажом", "ручная кладь есть"),
+    ]
 
 
 def test_parse_aviasales_deduplication():
@@ -623,8 +656,8 @@ def test_parse_aviasales_cheapest_ticket_and_no_duplicates():
 
     offers = parse_aviasales(snap, q)
 
-    # В фикстуре всего 3 уникальных билета (Scat 15443, Scat 17981, Аэрофлот 19148)
-    assert len(offers) == 3
+    # Три уникальных билета по два тарифа, включая дубли в cheapest_ticket.
+    assert len(offers) == 6
 
     # Билет cheapest_ticket (15443) присутствует и является минимальным
     min_offer = offers[0]
@@ -637,7 +670,7 @@ def test_parse_aviasales_cheapest_ticket_and_no_duplicates():
 
     # Проверяем отсутствие дублей (все цены уникальны и отсортированы)
     prices = [o.price for o in offers]
-    assert prices == [15443, 17981, 19148]
+    assert prices == [15443, 17981, 18471, 19148, 21105, 22933]
 
 
 def test_parse_aviasales_partial_then_final_takes_final():
@@ -650,12 +683,12 @@ def test_parse_aviasales_partial_then_final_takes_final():
     snap = make_snapshot([(RESULTS_URL, partial_text), (RESULTS_URL, final_text)])
     offers = parse_aviasales(snap, q)
 
-    assert len(offers) == 3
+    assert len(offers) == 6
     assert offers[0].price == 15443
-    # Проверяем, что второй билет взят из final (17981), а не из partial (17988)
-    scat_morning = next(o for o in offers if o.depart_time == "10:10")
-    assert scat_morning.price == 17981
-    assert not any(o.price == 17988 for o in offers)
+    assert [(o.baggage, o.price) for o in offers if o.depart_time == "10:10"] == [
+        ("без багажа", 17981), ("с багажом", 21105),
+    ]
+    assert not any(o.price in (17988, 21115) for o in offers)
 
 
 def test_parse_aviasales_payload_arrival_order_dedup():

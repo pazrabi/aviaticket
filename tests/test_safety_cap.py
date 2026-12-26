@@ -11,10 +11,13 @@ import asyncio
 from datetime import date
 from pathlib import Path
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from avia import droidhub, pipeline
+from avia.collector import Snapshot
 from avia.config import Settings, SiteConfig
 from avia.guard import SearchGuard
 from avia.models import Offer, Query, SiteResult
@@ -72,6 +75,14 @@ def test_retry_forbidden_when_time_exceeded(tmp_path):
         now=170.0,
     )
     assert can_retry is False
+
+
+def test_retry_includes_delay_before_second_attempt(tmp_path):
+    settings = make_settings(tmp_path)
+    args = (0, {}, 20, ["phone2"], settings, "testsite")
+    # Осталось 27 с. Сбор занимает 25 с, пауза до повтора ещё 3 с.
+    assert _can_retry_on_phone(*args, search_started=100, now=163)
+    assert not _can_retry_on_phone(*args, search_started=100, now=163, delay=3)
 
 
 def test_without_search_started_uses_old_hit_time_cap(tmp_path):
@@ -318,3 +329,124 @@ async def test_pipeline_no_retry_when_safety_cap_exceeded(tmp_path, monkeypatch)
     assert len(results) == 1
     assert results[0].ok is False
     assert attempts == ["phone_a"], "Не должен был пытаться phone_b из-за предохранителя"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap, priority, expected", [
+    (90, 0, ["a", "fast"]),  # 20 с на повтор, slow не успеет
+    (10, 0, ["a"]),          # короткий лимит тоже ограничивает повторы
+    (0, 0, ["a", "slow"]),   # предохранитель отключён
+    (10, 1, ["a", "slow"]),  # подписка
+    (10, 2, ["a", "slow"]),  # фон
+])
+async def test_live_hub_retry_uses_each_device_cost(tmp_path, monkeypatch, cap, priority, expected):
+    site = SiteConfig("testsite", "https://test/{origin}", phone="a,slow,fast")
+    settings = Settings(
+        sites=[site], storage_dir=tmp_path, droidhub_url="https://hub.test", droidhub_token="dummy",
+        speed_routing=False, fast_stop=False, price_timeline=False, live_safety_seconds=cap,
+    )
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(droidhub, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(pipeline, "_expected_retry_seconds", lambda s, n, d, w, t: 30 if d == "slow" else 10)
+    calls = []
+
+    async def fetch(settings, dev, url, **kwargs):
+        calls.append(dev)
+        if dev == "a":
+            clock.now = 170.0
+            raise droidhub.DroidhubError("502", status_code=502)
+        return Snapshot(url=url, text="ok"), True
+
+    async def process(site, snap, *args, **kwargs):
+        return [Offer(site.name, 6000)], snap.url, False
+
+    monkeypatch.setattr(droidhub, "_fetch_device_snapshot", fetch)
+    monkeypatch.setattr(pipeline, "_process_snapshot", process)
+    query = Query("MOW", "LED", date(2026, 12, 10))
+    if expected == ["a"]:
+        with pytest.raises(droidhub.DroidhubError, match="502"):
+            await pipeline._from_browser(site, query, settings, search_started=100.0, priority=priority)
+    else:
+        await pipeline._from_browser(site, query, settings, search_started=100.0, priority=priority)
+    assert calls == expected
+    assert not droidhub._busy_devices
+
+
+@pytest.mark.asyncio
+async def test_retry_rechecks_device_after_waiting_in_queue(tmp_path, monkeypatch):
+    settings = make_settings(tmp_path)
+    real_acquire = droidhub.acquire
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(droidhub, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    calls = []
+
+    async def acquire(*args, **kwargs):
+        device = await real_acquire(*args, **kwargs)
+        if device == "slow":
+            clock.now = 115.0  # slow уже не успеет, fast ещё может
+        return device
+
+    async def fetch(settings, dev, url, **kwargs):
+        calls.append(dev)
+        if dev == "a":
+            raise droidhub.DroidhubError("502", status_code=502)
+        return Snapshot(url=url, text="ok"), True
+
+    monkeypatch.setattr(droidhub, "acquire", acquire)
+    monkeypatch.setattr(droidhub, "_fetch_device_snapshot", fetch)
+    stats = {}
+    await droidhub.fetch_page_snapshot_any(
+        settings, ["a", "slow", "fast"], "https://test/", prefer_order=True, stats=stats,
+        retry_deadline_for={"slow": 110.0, "fast": 120.0}.__getitem__,
+    )
+    assert calls == ["a", "fast"]
+    assert stats["attempts"] == 2 and stats["queue_wait"] == 15
+    assert not droidhub._busy_devices and not droidhub._active_loads
+
+
+@pytest.mark.asyncio
+async def test_empty_result_preserved_when_retry_misses_queue_deadline(tmp_path, monkeypatch):
+    site = SiteConfig("testsite", "https://test/{origin}", phone="a,b", phone_wait_seconds=20)
+    settings = Settings(
+        sites=[site], storage_dir=tmp_path, droidhub_url="https://hub.test", droidhub_token="dummy",
+        speed_routing=False, fast_stop=False,
+    )
+    saved = tmp_path / "empty.json"
+    saved.write_text("{}")
+    calls = []
+
+    async def fetch(settings, candidates, url, **kwargs):
+        calls.append(kwargs["is_retry"])
+        if kwargs["is_retry"]:
+            raise droidhub.RetryBudgetExceeded("очередь")
+        kwargs["stats"].update(device="a", tried=["a"])
+        return Snapshot(url=url, text="empty"), True
+
+    async def process(*args, **kwargs):
+        raise ParserEmptyError("пустая выдача", page_url="https://test/", snapshot_path=saved)
+
+    monkeypatch.setattr(pipeline, "fetch_page_snapshot_any", fetch)
+    monkeypatch.setattr(pipeline, "_process_snapshot", process)
+    tracker = [0]
+    with pytest.raises(ParserEmptyError, match="пустая выдача"):
+        await pipeline._from_browser(
+            site, Query("MOW", "LED", date(2026, 12, 10)), settings,
+            search_started=time.monotonic(), attempt_tracker=tracker,
+        )
+    assert calls == [False, True]
+    assert tracker == [1] and saved.exists()
+
+
+@pytest.mark.asyncio
+async def test_parser_retry_leaves_queue_when_budget_expires(tmp_path):
+    settings = make_settings(tmp_path)
+    held = await droidhub.acquire(["busy"])
+    try:
+        with pytest.raises(droidhub.RetryBudgetExceeded):
+            await asyncio.wait_for(droidhub.fetch_page_snapshot_any(
+                settings, ["busy"], "https://test/", is_retry=True, retry_deadline=time.monotonic() + 0.05,
+            ), timeout=1.0)
+        assert not droidhub._waiters
+        assert droidhub._busy_devices == {"busy"}
+    finally:
+        await droidhub.release(held)

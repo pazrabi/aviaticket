@@ -260,6 +260,41 @@ def _parse_flight_leg(
     }
 
 
+def _segment_baggage(segment: Any) -> bool | None:
+    items = segment.get("baggage") if isinstance(segment, dict) else None
+    if not isinstance(items, list):
+        return None
+    state = None
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        count = item.get("count")
+        allowance = item.get("baggage")
+        amount = allowance.get("amount") if isinstance(allowance, dict) else None
+        if type(count) not in (int, float):
+            count = None
+        if type(amount) not in (int, float):
+            amount = None
+        if count == 0 or amount == 0:
+            state = False
+        elif count is not None and count > 0 and amount is not None and amount > 0:
+            return True
+    return state
+
+
+def _baggage(with_baggage: Any, legs: list[Any], segment_counts: list[int]) -> str | None:
+    """Без общего признака тарифа проверяем каждый сегмент, включая обратный путь."""
+    if with_baggage is False:
+        return "без багажа"
+    states = [_segment_baggage(seg) for leg in legs if isinstance(leg, list) for seg in leg]
+    if False in states:
+        return "без багажа"
+    if with_baggage is True:
+        return "с багажом"
+    counts = [len(leg) if isinstance(leg, list) else 0 for leg in legs]
+    return "с багажом" if counts == segment_counts and all(states) else None
+
+
 def results_complete(snapshot: Snapshot | None) -> bool:
     """Проверяет полноту выдачи Т-Путешествий (ответ startStreaming получен и содержит офферы)."""
     if not snapshot or not snapshot.json_payloads:
@@ -397,28 +432,18 @@ def parse_ttravel(snapshot: Snapshot, query: Query) -> list[Offer]:
                     )
 
                 # Багаж
-                with_baggage = offer_raw.get("withBaggage")
-                if with_baggage is True:
-                    baggage = "с багажом"
-                elif with_baggage is False:
-                    baggage = "без багажа"
-                else:
-                    has_b = False
-                    for leg_segs in offer_raw.get("segmentsInfo", []):
-                        if isinstance(leg_segs, list):
-                            for s_info in leg_segs:
-                                if isinstance(s_info, dict):
-                                    for b in s_info.get("baggage", []):
-                                        if isinstance(b, dict) and b.get("count", 0) > 0:
-                                            b_inner = b.get("baggage", {})
-                                            if isinstance(b_inner, dict) and (b_inner.get("amount", 0) or 0) > 0:
-                                                has_b = True
-                    baggage = "с багажом" if has_b else "без багажа"
+                legs = offer_raw.get("segmentsInfo")
+                if not isinstance(legs, list):
+                    legs = []
+                segment_counts = [len(flight_there["flightSegments"])]
+                if flight_back:
+                    segment_counts.append(len(flight_back["flightSegments"]))
+                baggage = _baggage(offer_raw.get("withBaggage"), legs, segment_counts)
 
                 # Ручная кладь
                 carry_on = None
                 has_hb = False
-                for leg_segs in offer_raw.get("segmentsInfo", []):
+                for leg_segs in legs:
                     if isinstance(leg_segs, list):
                         for s_info in leg_segs:
                             if isinstance(s_info, dict):

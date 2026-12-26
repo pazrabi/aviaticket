@@ -210,6 +210,74 @@ async def test_hedge_fast_wins_loser_cancelled_phone_freed(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_failed_primary_does_not_restart_without_retry_budget(tmp_path, monkeypatch):
+    """После ошибки параллельного поиска обычный сбор тоже должен уложиться в остаток времени."""
+    from avia import droidhub
+
+    site = SiteConfig("site1", "https://site1.test", phone="dev1,dev2", phone_wait_seconds=20)
+    settings = Settings(
+        sites=[site], storage_dir=tmp_path, droidhub_url="https://hub.test", droidhub_token="tok",
+        speed_routing=False, live_assignment=False, fast_stop=False, hedge=True, hedge_delay_seconds=0,
+        live_safety_seconds=5,
+    )
+    calls = []
+
+    async def fetch(settings, dev, url, **kwargs):
+        calls.append(dev)
+        raise droidhub.DroidhubError("502", status_code=502)
+
+    monkeypatch.setattr("avia.hedge.hedge_risky", lambda *a, **kw: True)
+    monkeypatch.setattr("avia.hedge.get_hedge_stats", lambda *a, **kw: {"is_fail_risky": True})
+    monkeypatch.setattr(droidhub, "_fetch_device_snapshot", fetch)
+    [result] = await search(Query("MOW", "LED", date(2026, 12, 10)), settings)
+    assert not result.ok
+    assert calls == ["dev1"]
+    assert not _busy_devices and not droidhub._active_loads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay", [0.0, 60.0], ids=["both-running", "waiting-for-hedge"])
+async def test_cancel_search_releases_each_reserved_device_once(tmp_path, monkeypatch, delay):
+    """По таймауту поиска ни одна копия не должна продолжать занимать телефон."""
+    from avia import droidhub
+
+    site = SiteConfig("site1", "https://site1.test", phone="dev1,dev2")
+    settings = Settings(
+        sites=[site], storage_dir=tmp_path, droidhub_url="https://hub.test", droidhub_token="tok",
+        speed_routing=False, live_assignment=False, fast_stop=False, hedge=True, hedge_delay_seconds=delay,
+    )
+    expected = {"dev1"} if delay else {"dev1", "dev2"}
+    started = set()
+    ready = asyncio.Event()
+    released = []
+    real_release = droidhub.release
+
+    async def fetch(settings, dev, url, **kwargs):
+        started.add(dev)
+        if started == expected:
+            ready.set()
+        await asyncio.Event().wait()
+
+    async def release(dev):
+        released.append(dev)
+        await real_release(dev)
+
+    monkeypatch.setattr("avia.hedge.hedge_risky", lambda *a, **kw: True)
+    monkeypatch.setattr("avia.hedge.get_hedge_stats", lambda *a, **kw: {"is_fail_risky": True})
+    monkeypatch.setattr(droidhub, "_fetch_device_snapshot", fetch)
+    monkeypatch.setattr(droidhub, "release", release)
+    task = asyncio.create_task(search(Query("MOW", "LED", date(2026, 12, 10)), settings))
+    try:
+        await asyncio.wait_for(ready.wait(), 2)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert sorted(released) == sorted(expected)
+    assert not _busy_devices and not droidhub._active_loads
+
+
+@pytest.mark.asyncio
 async def test_hedge_does_not_start_without_free_phone(tmp_path, monkeypatch):
     """Если пара рискованная, но второй телефон занят — хедж не стартует."""
     db_path = tmp_path / "metrics.sqlite"

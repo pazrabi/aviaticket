@@ -5,7 +5,7 @@
 
 Флаг выключен — одна карточка после всех сайтов, как в kt1-all.
 Флаг включён — карточка уходит, как только сайтов с ценами не меньше CARD_EARLY_SITES (и кто-то ещё ищет),
-или в CARD_EARLY_SECONDS, если к этому моменту цены есть; неответившие — «⏳ <сайт> ещё ищет». Поиск идёт дальше,
+или в CARD_EARLY_SECONDS, если к этому моменту цены есть. Поиск идёт дальше, новый минимум обновляет карточку,
 в конце та же карточка правится на полную (editMessageText с клавиатурой). Цен к CARD_EARLY_SECONDS нет —
 одна карточка в конце, как сейчас.
 """
@@ -368,9 +368,155 @@ async def test_early_card_at_30s_with_two_sites(tmp_path, monkeypatch):
     early_text = html_to_plain(cards[0].params["text"])
     assert "Проверено 2 из 5 сервисов · поиск продолжается" in early_text
     edits = card_edits(bot)
-    assert len(edits) == 1 and edits[0].t >= 70
-    assert [edits[0].params["text"]] == full_chunks(search)
-    assert puts == [["kupibilet", "tutu"], sorted(LIVE)]
+    assert len(edits) == 2
+    improved, final = edits
+    assert 60 <= improved.t < 70 <= final.t
+    assert improved.params["message_id"] == final.params["message_id"] == 302
+    assert money(PRICES["aviasales"], "RUB") in improved.params["text"]
+    assert "поиск продолжается" in improved.params["text"]
+    assert [final.params["text"]] == full_chunks(search)
+    assert puts == [["kupibilet", "tutu"], ["aviasales", "kupibilet", "tutu"], sorted(LIVE)]
+    row = last_search_row(tmp_path)
+    assert row["card_min_price"] == PRICES["kupibilet"]
+    assert row["full_min_price"] == PRICES["aviasales"]
+    assert_search_closed(bot)
+
+
+@pytest.mark.asyncio
+async def test_live_price_sequence_on_one_card(tmp_path, monkeypatch):
+    """Порядок ответов из рабочего поиска. Каждый следующий минимум приходит до финала."""
+    bot = make_bot(tmp_path, early=True, safety=500)
+    bot.s.card_early_sites = 2
+    prices = [
+        ("yandex_travel", 193708), ("google_flights", 184834), ("city_travel", 107541),
+        ("aviasales", 72754), ("ozon_travel", 100829), ("aviakassa", 71262),
+        ("ttravel", 129381), ("tutu", 111349), ("kupibilet", None),
+    ]
+    bot.s.sites = [SiteConfig(name, "https://example.org") for name, _ in prices]
+    ready = asyncio.Event()
+    real_put = bot.store.put
+
+    def put(*args, **kwargs):
+        snap = real_put(*args, **kwargs)
+        ready.set()
+        return snap
+
+    async def staged(q, s, *, on_site_done, **kwargs):
+        results = []
+        for site, price in prices:
+            row = SiteResult(site, price is not None, [Offer(site, price)] if price else [])
+            results.append(row)
+            await on_site_done(row)
+            if price in {184834, 107541, 72754, 71262}:
+                await asyncio.wait_for(ready.wait(), 1)
+                ready.clear()
+        return results
+
+    monkeypatch.setattr(bot.store, "put", put)
+    monkeypatch.setattr("avia.bot.search", staged)
+    bot.dialog.sessions[PERSON_ID] = Session(step=Step.SEARCHING, dialog_id=DIALOG_ID)
+    await bot._run_search(PERSON_ID, SearchRequest(query=QUERY))
+    assert len(cards_sent(bot)) == 1
+    early, *edits = cards_sent(bot) + card_edits(bot)
+    assert [c.params["message_id"] for c in edits] == [302] * 4
+    for c, price in zip([early, *edits], [184834, 107541, 72754, 71262, 71262], strict=True):
+        assert money(price, "RUB") in html_to_plain(c.params["text"])
+        assert ("поиск продолжается" in c.params["text"]) == (c is not edits[-1])
+    row = last_search_row(tmp_path)
+    assert (row["card_min_price"], row["full_min_price"]) == (184834, 71262)
+    assert_search_closed(bot)
+
+
+@pytest.mark.asyncio
+async def test_card_waits_for_matching_currency_and_filters_out_invalid_prices(tmp_path, monkeypatch):
+    bot = make_bot(tmp_path, early=True)
+    bot.s.card_early_sites = 1
+    ready = asyncio.Event()
+    real_send = bot._send_early_card
+
+    async def early(*args, **kwargs):
+        card = await real_send(*args, **kwargs)
+        if card is not None:
+            ready.set()
+        return card
+
+    async def staged(q, s, *, on_site_done, **kwargs):
+        first = SiteResult("tutu", True, [Offer("tutu", 99, "USD"), Offer("tutu", 0)])
+        second = site_result("kupibilet", Answer(1))
+        await on_site_done(first)
+        await on_site_done(second)
+        await asyncio.wait_for(ready.wait(), 1)
+        last = site_result("aviasales", Answer(2))
+        await on_site_done(last)
+        return [first, second, last]
+
+    monkeypatch.setattr(bot, "_send_early_card", early)
+    monkeypatch.setattr("avia.bot.search", staged)
+    bot.dialog.sessions[PERSON_ID] = Session(step=Step.SEARCHING, dialog_id=DIALOG_ID)
+    await bot._run_search(PERSON_ID, SearchRequest(query=QUERY))
+    assert money(10100, "RUB") in cards_sent(bot)[0].params["text"]
+    assert [o.price for o in bot.store.get(PERSON_ID).pool] == [9000, 10100]
+    row = last_search_row(tmp_path)
+    assert (row["card_min_price"], row["full_min_price"]) == (10100, 9000)
+    assert_search_closed(bot)
+
+
+@pytest.mark.asyncio
+async def test_price_updates_only_for_matching_fares(tmp_path, monkeypatch):
+    bot = make_bot(tmp_path, early=True)
+    bot.s.card_early_sites = 1
+    plan = {
+        "ozon_travel": Answer(3, baggage="с багажом"),
+        "aviasales": Answer(15),  # дешевле остальных, багаж неизвестен
+        "kupibilet": Answer(25, baggage="без багажа"),
+        "tutu": Answer(40, baggage="с багажом"),
+        "yandex_travel": Answer(60, baggage="с багажом"),
+    }
+    await run(bot, monkeypatch, plan, baggage_mode="with")
+    improved, final = card_edits(bot)
+    assert 40 <= improved.t < 60 <= final.t
+    assert money(PRICES["tutu"], "RUB") in improved.params["text"]
+    row = last_search_row(tmp_path)
+    assert (row["card_min_price"], row["full_min_price"]) == (10400, 10200)
+    assert_search_closed(bot)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slow", [False, True])
+async def test_failed_or_slow_edit_keeps_last_shown_snapshot_and_final(tmp_path, monkeypatch, slow):
+    bot = make_bot(tmp_path, early=True)
+    bot.s.card_early_sites = 1
+    puts = spy_store(bot)
+    call = bot.call
+    attempts = []
+    cancelled = False
+
+    async def flaky(method, **params):
+        nonlocal cancelled
+        if method == "editMessageText" and params.get("reply_markup") and "поиск продолжается" in params["text"]:
+            attempts.append(params["text"])
+            if slow:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled = True
+            if len(attempts) == 1:
+                raise RuntimeError(NOT_FOUND)
+        return await call(method, **params)
+
+    monkeypatch.setattr(bot, "call", flaky)
+    plan = {
+        "kupibilet": Answer(3), "aviasales": Answer(15), "tutu": Answer(30),
+        "yandex_travel": Answer(45), "ozon_travel": Answer(60),
+    }
+    search = await run(bot, monkeypatch, plan)
+    assert cancelled == slow
+    assert len(attempts) == (1 if slow else 2)
+    assert all(money(PRICES["aviasales"], "RUB") in text for text in attempts)
+    assert puts == [["kupibilet"], *([] if slow else [sorted(LIVE[:3])]), sorted(LIVE)]
+    assert len(cards_sent(bot)) == 1
+    assert [card_edits(bot)[-1].params["text"]] == full_chunks(search)
+    assert not bot._early_boards
     assert_search_closed(bot)
 
 
@@ -421,8 +567,11 @@ async def test_all_sites_answered_before_trigger_one_card(tmp_path, monkeypatch)
 @pytest.mark.asyncio
 async def test_safety_after_early_card_edits_to_what_answered(tmp_path, monkeypatch):
     bot = make_bot(tmp_path, early=True)
+    # Внутренний маршрут. Даже при таймауте не считаем отключённый для него API отсутствующим.
+    bot.s.serpapi_key = "test"
+    bot.s.sites.append(SiteConfig("google_flights", "https://example.org", source="api", parser="google_flights"))
     puts = spy_store(bot)
-    plan = {**PLAN_MAIN, "aviasales": Answer(NEVER)}
+    plan = {**PLAN_MAIN, "aviasales": Answer(NEVER), "google_flights": Answer(NEVER)}
 
     search = await run(bot, monkeypatch, plan)
 
@@ -434,6 +583,7 @@ async def test_safety_after_early_card_edits_to_what_answered(tmp_path, monkeypa
     assert 90 <= edits[0].t < 140  # предохранитель 90 с
     full_text = html_to_plain(edits[0].params["text"])
     assert "Проверено 4 из 5 сервисов" in full_text
+    assert last_search_row(tmp_path)["sites_total"] == 5
     assert "ещё ищет" not in full_text
     assert puts == [sorted(LIVE[1:]), sorted(LIVE[1:])]
     assert_search_closed(bot)

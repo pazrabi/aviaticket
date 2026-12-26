@@ -76,6 +76,24 @@ def test_parse_kupibilet_baggage():
     assert with_baggage.baggage == "с багажом"
 
 
+@pytest.mark.parametrize("value, expected", [
+    (None, None), ({}, None), ({"count": False}, None), ({"count": "?"}, None),
+    ({"count": -1}, None), ({"count": 0.5}, None),
+    ({"count": "0"}, "без багажа"), ({"count": "1"}, "с багажом"), ({"count": 1.0}, "с багажом"),
+])
+def test_kupibilet_baggage_requires_explicit_count(value, expected):
+    data = json.loads(load_fixture_text("search_quick_mow_ala.json"))
+    data["variants"] = data["variants"][:1]
+    variant = data["variants"][0]
+    if value is None:
+        del variant["baggage"]
+    else:
+        variant["baggage"] = value
+    snap = make_snapshot([(SEARCH_URL, json.dumps(data))])
+    offer, = parse_kupibilet(snap, Query("MOW", "ALA", date(2026, 12, 12)))
+    assert offer.baggage == expected
+
+
 def test_parse_kupibilet_full_transfers():
     """Проверка пересадок на варианте с двумя перелётами в full-фикстуре."""
     q = Query("MOW", "ALA", date(2026, 12, 12))

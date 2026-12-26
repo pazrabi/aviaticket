@@ -391,7 +391,7 @@ def test_tutu_parser_merges_replayed_payload_without_duplication():
         json_payloads=[(API_URL, json.dumps(data_page1))],
     )
     offers_single = parse_tutu(snap_single, q)
-    assert len(offers_single) == 4
+    assert len(offers_single) == 8
 
     snap_with_replay = Snapshot(
         url="https://avia.tutu.ru",
@@ -403,8 +403,8 @@ def test_tutu_parser_merges_replayed_payload_without_duplication():
     )
     offers_merged = parse_tutu(snap_with_replay, q)
 
-    # Должно быть ровно 5 офферов (4 исходных + 1 новый), дубликат не удвоился
-    assert len(offers_merged) == 5
+    # Пять маршрутов по два тарифа, дубликат не удвоился.
+    assert len(offers_merged) == 10
     prices = [o.price for o in offers_merged]
     assert 15000 in prices  # Новый оффер со второй страницы присутствует
     assert prices == sorted(prices)

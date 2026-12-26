@@ -16,6 +16,7 @@ import httpx
 
 from .collector import Snapshot
 from .config import Settings, SiteConfig
+from .metrics import run_metrics_io
 from .statedb import db_path
 
 logger = logging.getLogger(__name__)
@@ -141,6 +142,10 @@ _last_preempt: dict[str, float] = {}
 
 class JobsUnsupported(DroidhubError):
     """Хаб не поддерживает задания fetch_jobs (404/405)."""
+
+
+class RetryBudgetExceeded(DroidhubError):
+    """До конца живого поиска не осталось времени на повтор."""
 
 
 class JobEmptyError(DroidhubError):
@@ -1300,6 +1305,8 @@ async def fetch_page_snapshot_any(
     replay_post: dict | None = None,
     load_server: Callable[[str], Awaitable[Snapshot | None]] | None = None,
     retry_deadline: float | None = None,
+    retry_deadline_for: Callable[[str], float] | None = None,
+    is_retry: bool = False,
 ) -> tuple[Snapshot, bool]:
     """Открывает страницу на любом свободном телефоне из candidates.
 
@@ -1308,7 +1315,9 @@ async def fetch_page_snapshot_any(
     и есть другие непробованные кандидаты — повторяет на следующем свободном устройстве.
     Каждое устройство опрашивается максимум один раз за вызов.
     Ошибки авторизации (401/403) пробрасываются сразу.
-    При капче на устройстве запрос повторяется на следующем кандидате.
+    Предельное время старта повтора проверяем до и после очереди. Первичный
+    сбор свободен от этих ограничений, даже когда его кандидат единственный.
+    При already_acquired вызывающий код сам освобождает заранее занятый слот.
     """
     clean_candidates = _clean_candidates(candidates)
     if not clean_candidates:
@@ -1338,12 +1347,31 @@ async def fetch_page_snapshot_any(
     pref_base = preferred_count or 1
     pref_set = set(clean_candidates[:pref_base])
 
+    async def retry_limits(devices: list[str]) -> dict[str, float]:
+        common = retry_deadline if retry_deadline is not None else float("inf")
+        if retry_deadline_for is None or time.monotonic() >= common:
+            return dict.fromkeys(devices, common)
+        # Обновление таблицы скоростей может потребовать чтения SQLite.
+        return await run_metrics_io(lambda: {d: min(common, retry_deadline_for(d)) for d in devices})
+
+    async def fallback_allowed(dev: str) -> bool:
+        latest = await retry_limits([dev])
+        return time.monotonic() < latest[dev]
+
     global _jobs_unsupported
 
     while len(tried) < len(clean_candidates):
         remaining = [c for c in clean_candidates if c not in tried]
         if not remaining:
             break
+
+        limits = {}
+        if (is_retry or tried) and (retry_deadline_for is not None or retry_deadline is not None):
+            limits = await retry_limits(remaining)
+            now = time.monotonic()
+            remaining = [d for d in remaining if now < limits[d]]
+            if not remaining:
+                raise last_exc or RetryBudgetExceeded("не осталось времени на повторный сбор")
 
         rem_pref = sum(1 for c in remaining if c in pref_set)
         acq_patience = patience_val if rem_pref > 0 else 0.0
@@ -1354,7 +1382,7 @@ async def fetch_page_snapshot_any(
             dev = remaining[0]
             t_acq = 0.0
         else:
-            dev = await acquire(
+            slot = acquire(
                 remaining,
                 priority=priority,
                 weight=weight,
@@ -1363,8 +1391,22 @@ async def fetch_page_snapshot_any(
                 preferred_count=acq_pref,
                 settings=settings,
             )
+            if limits:
+                # После последнего допустимого старта снимаем ожидание из очереди.
+                try:
+                    dev = await asyncio.wait_for(slot, timeout=max(limits.values()) - time.monotonic())
+                except asyncio.TimeoutError:
+                    raise last_exc or RetryBudgetExceeded("не осталось времени на повторный сбор")
+            else:
+                dev = await slot
             t_acq = time.monotonic() - t_acq_start
         total_queue_wait += t_acq
+        if limits and time.monotonic() >= limits[dev]:
+            # Устройство освободилось слишком поздно. Другой кандидат ещё может успеть.
+            if already_acquired:
+                raise RetryBudgetExceeded("не осталось времени на повторный сбор")
+            await release(dev)
+            continue
         attempts += 1
         tried.add(dev)
 
@@ -1444,6 +1486,8 @@ async def fetch_page_snapshot_any(
                         empty_jobs += 1
                         pause_sec = JOBS_BAD_FIRST_SECONDS if len(strikes) == 1 else JOBS_BAD_SITE_SECONDS
                         _jobs_bad_sites[bad_name] = now + pause_sec
+                        if not await fallback_allowed(dev):
+                            raise JobEmptyError("empty")
                         logger.warning(
                             "Задание хаба для %s не отдало ответов (ударов: %d), переходим на fetch_page на %d с (до починки хаба)",
                             bad_name,
@@ -1478,6 +1522,8 @@ async def fetch_page_snapshot_any(
                     return snap, finished
                 except JobsUnsupported:
                     _jobs_unsupported = True
+                    if not await fallback_allowed(dev):
+                        raise
                     snap, finished = await _fetch_device_snapshot(
                         settings,
                         dev,
@@ -1549,7 +1595,8 @@ async def fetch_page_snapshot_any(
             logger.warning("Устройство %s вернуло ошибку (%s), пробуем следующее устройство", dev, log_exc)
         finally:
             _active_loads.pop(dev, None)
-            await release(dev)
+            if not already_acquired:
+                await release(dev)
 
     if last_exc is not None:
         raise last_exc

@@ -32,6 +32,33 @@ def clean_jobs_state():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("unsupported", [False, True])
+async def test_same_phone_fallback_respects_retry_budget(monkeypatch, unsupported):
+    settings = Settings(sites=[], fast_stop=True)
+    calls = []
+
+    async def job(settings, dev, url, **kwargs):
+        calls.append(dev)
+        if unsupported:
+            raise droidhub.JobsUnsupported("unsupported")
+        return Snapshot(url=url, text="empty"), True, {"stop_reason": "job_done"}
+
+    async def fetch(*args, **kwargs):
+        pytest.fail("Повторная загрузка на том же телефоне уже не успеет")
+
+    monkeypatch.setattr(droidhub, "_fetch_device_job", job)
+    monkeypatch.setattr(droidhub, "_fetch_device_snapshot", fetch)
+    expected_error = droidhub.JobsUnsupported if unsupported else droidhub.JobEmptyError
+    with pytest.raises(expected_error):
+        await fetch_page_snapshot_any(
+            settings, ["a"], "https://test/", site_name="test", capture_json=["api.test"],
+            evaluate=asyncio.sleep, retry_deadline_for=lambda dev: time.monotonic() - 1,
+        )
+    assert calls == ["a"]
+    assert not droidhub._busy_devices
+
+
+@pytest.mark.asyncio
 async def test_retry_on_second_phone_when_first_empty(monkeypatch, tmp_path):
     """(а) Первый телефон отдаёт пустое задание, второй нормальное:
 
